@@ -724,10 +724,31 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
   wc.on('context-menu', (_e, params) => {
     const menuItems: Electron.MenuItemConstructorOptions[] = [];
+    if (params.mediaType === 'image' && params.srcURL) {
+      menuItems.push({
+        label: 'Save Image to My PC',
+        click: () => wc.downloadURL(params.srcURL),
+      });
+      menuItems.push({
+        label: 'Copy Image',
+        click: () => wc.copyImageAt(params.x, params.y),
+      });
+      menuItems.push({ type: 'separator' });
+    } else if ((params.mediaType === 'video' || params.mediaType === 'audio') && params.srcURL) {
+      menuItems.push({
+        label: 'Save Media to My PC',
+        click: () => wc.downloadURL(params.srcURL),
+      });
+      menuItems.push({ type: 'separator' });
+    }
     if (params.linkURL) {
       menuItems.push({
         label: 'Open Link in Popup',
         click: () => openPopupWindow(params.linkURL, service.sessionPartition),
+      });
+      menuItems.push({
+        label: 'Save Link to My PC',
+        click: () => wc.downloadURL(params.linkURL),
       });
       menuItems.push({
         label: 'Copy Link Address',
