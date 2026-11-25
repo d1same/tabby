@@ -571,6 +571,44 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     emitRuntimeStatus(service.id);
   });
 
+  wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return; // -3 is ERR_ABORTED (normal redirect)
+    const s = getOrCreateRuntimeStatus(service);
+    s.loading = false;
+    emitRuntimeStatus(service.id);
+
+    const esc = (str: string) =>
+      str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const safeUrl = esc(validatedURL || service.url);
+    const safeErr = esc(`${errorDescription || 'LOAD_FAILED'} (${errorCode})`);
+    const isLocalMdns = /\.local\b/i.test(validatedURL || service.url);
+    const hint = isLocalMdns
+      ? 'mDNS (.local) hostnames do not resolve inside Docker bridge networking. Click "Edit App" in the top bar and enter your LAN IP (e.g. http://192.168.1.x:8123) or your Pangolin HTTPS URL.'
+      : 'Check that this URL is reachable from your Docker host, or click "Edit App" in the top bar to update the address.';
+
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+      body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0c0f14;color:#eef2f7;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}
+      .card{max-width:520px;background:#141922;border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:26px}
+      h1{font-size:18px;margin:0 0 8px}
+      p{font-size:13.5px;color:#9aa6b8;line-height:1.5;margin:0 0 12px}
+      code{display:block;background:#0c0f14;border:1px solid rgba(255,255,255,.1);border-radius:8px;padding:9px 11px;font-size:12px;color:#f59e0b;word-break:break-all;margin-bottom:12px}
+      .err{color:#f87171;font-size:12px;font-family:monospace;margin-bottom:14px}
+    </style></head><body><div class="card">
+      <h1>Could not load ${esc(service.name)}</h1>
+      <code>${safeUrl}</code>
+      <div class="err">${safeErr}</div>
+      <p>${esc(hint)}</p>
+      <p>Use the <strong>↻ Reload</strong> or <strong>Edit App</strong> button in the top bar to retry.</p>
+    </div></body></html>`;
+
+    wc.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
+  });
+
   wc.on('page-favicon-updated', (_e, favicons) => {
     if (favicons.length > 0) {
       const s = getOrCreateRuntimeStatus(service);
@@ -962,6 +1000,33 @@ ipcMain.handle(
     return data;
   }
 );
+
+function isPrivateLanHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.lan') ||
+      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Allow self-signed TLS certificates ONLY for private LAN self-hosted services (e.g. Home Assistant, Unraid, Proxmox)
+app.on('certificate-error', (event, _wc, url, _error, _cert, callback) => {
+  if (isPrivateLanHost(url)) {
+    event.preventDefault();
+    callback(true);
+    return;
+  }
+  callback(false);
+});
 
 app.whenReady().then(createMainWindow);
 

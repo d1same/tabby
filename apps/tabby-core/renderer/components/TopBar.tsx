@@ -104,6 +104,13 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
         </button>
         <button
           className="icon-btn"
+          onClick={() => onAction('devtools')}
+          title="Open DevTools inspector for this app"
+        >
+          ⚙
+        </button>
+        <button
+          className="icon-btn"
           onClick={() => onAction('hibernate')}
           title="Sleep tab to free memory (keeps login cookies)"
         >
