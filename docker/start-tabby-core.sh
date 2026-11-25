@@ -15,11 +15,24 @@ for _ in $(seq 1 40); do
 done
 
 # Give Openbox a brief moment to register
-sleep 0.8
+sleep 0.6
 
 cd /app/apps/tabby-core
 ELECTRON_BIN="/app/node_modules/.bin/electron"
 if [ ! -x "$ELECTRON_BIN" ]; then
   ELECTRON_BIN="/app/apps/tabby-core/node_modules/.bin/electron"
 fi
-exec "$ELECTRON_BIN" . --no-sandbox --disable-dev-shm-usage --disable-gpu
+
+# Auto-detect Intel/AMD GPU passthrough (/dev/dri) on Unraid; otherwise avoid slow software WebGL emulation
+GPU_FLAGS=(--disable-gpu --disable-gpu-compositing)
+if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+  echo "[tabby-core] Hardware GPU detected (/dev/dri/renderD128) — enabling accelerated rendering"
+  GPU_FLAGS=(--enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist)
+fi
+
+exec "$ELECTRON_BIN" . \
+  --no-sandbox \
+  --disable-dev-shm-usage \
+  --disable-smooth-scrolling \
+  --disable-blink-features=AutomationControlled \
+  "${GPU_FLAGS[@]}"

@@ -471,8 +471,7 @@ body,
   align-items: center;
   justify-content: center;
   padding: 20px;
-  background: rgba(8, 10, 15, 0.78);
-  backdrop-filter: blur(5px);
+  background: rgba(8, 10, 15, 0.82);
 }
 
 .modal-panel {

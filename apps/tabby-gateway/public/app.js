@@ -159,15 +159,18 @@ function hideConnectBanner() {
 
 function applyQualityPreset(preset) {
   if (!state.rfb) return;
-  if (preset === 'crisp') {
+  if (preset === 'fast') {
+    state.rfb.qualityLevel = 5;
+    state.rfb.compressionLevel = 0;
+  } else if (preset === 'crisp') {
     state.rfb.qualityLevel = 9;
-    state.rfb.compressionLevel = 1;
+    state.rfb.compressionLevel = 0;
   } else if (preset === 'saver') {
-    state.rfb.qualityLevel = 4;
-    state.rfb.compressionLevel = 6;
+    state.rfb.qualityLevel = 3;
+    state.rfb.compressionLevel = 2;
   } else {
     state.rfb.qualityLevel = 7;
-    state.rfb.compressionLevel = 2;
+    state.rfb.compressionLevel = 1;
   }
 }
 

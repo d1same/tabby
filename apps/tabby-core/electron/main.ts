@@ -33,7 +33,9 @@ if (process.env.TABBY_DOCKER === '1') {
   app.commandLine.appendSwitch('no-sandbox');
   app.commandLine.appendSwitch('disable-dev-shm-usage');
   app.commandLine.appendSwitch('disable-gpu-sandbox');
+  app.commandLine.appendSwitch('disable-smooth-scrolling');
 }
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 
 function buildChromeUserAgent(): string {
   const chromeVersion = process.versions.chrome || '130.0.6723.118';
@@ -47,6 +49,17 @@ function buildChromeUserAgent(): string {
 }
 
 const CHROME_UA = buildChromeUserAgent();
+const FIREFOX_UA = 'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0';
+app.userAgentFallback = CHROME_UA;
+
+function isGoogleAuthUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === 'accounts.google.com' || host === 'accounts.youtube.com';
+  } catch {
+    return false;
+  }
+}
 
 function createStarterState(): TabbyWorkspaceState {
   const now = new Date().toISOString();
