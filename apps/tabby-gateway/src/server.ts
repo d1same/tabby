@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -40,21 +39,6 @@ function resolveRequestBaseUrl(req: Request, config: GatewayConfig): string {
   const proto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
   const host = (req.get('x-forwarded-host') || req.get('host') || `localhost:${config.port}`).split(',')[0].trim();
   return `${proto}://${host}`;
-}
-
-function checkTcpReachable(host: string, port: number, timeoutMs = 600): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = net.createConnection({ host, port });
-    const done = (ok: boolean) => {
-      socket.removeAllListeners();
-      socket.destroy();
-      resolve(ok);
-    };
-    socket.setTimeout(timeoutMs);
-    socket.once('connect', () => done(true));
-    socket.once('error', () => done(false));
-    socket.once('timeout', () => done(false));
-  });
 }
 
 function resolveNoVncDir(): string | null {
@@ -154,9 +138,10 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     next();
   };
 
-  // --- Minimal Healthcheck (no auth internals leaked) ---
-  app.get('/api/health', async (_req, res) => {
-    const displayOnline = await checkTcpReachable(config.vncHost, config.vncPort);
+  // --- Minimal Healthcheck (no auth internals leaked; never probes Xtigervnc TCP to avoid VNC blacklisting) ---
+  app.get('/api/health', (_req, res) => {
+    const displayNum = (process.env.DISPLAY || ':1').replace(/^:/, '').split('.')[0] || '1';
+    const displayOnline = fs.existsSync(`/tmp/.X11-unix/X${displayNum}`);
     res.json({
       status: 'ok',
       displayOnline,
