@@ -687,6 +687,30 @@ body {
   border-top: 1px solid var(--border-subtle);
 }
 
+.clipboard-image-box {
+  margin-bottom: 14px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  text-align: center;
+}
+
+.clipboard-image-box img {
+  max-width: 100%;
+  max-height: 220px;
+  border-radius: 6px;
+  object-fit: contain;
+  display: block;
+  margin: 0 auto 10px;
+}
+
+.clipboard-image-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
 @media (max-width: 680px) {
   .dock-label {
     display: none;

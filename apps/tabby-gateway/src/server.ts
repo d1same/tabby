@@ -9,6 +9,7 @@ import cookieParser from 'cookie-parser';
 import Busboy from 'busboy';
 import type { UserRole, VaultFileItem } from '@tabby/shared';
 import { AuthManager } from './auth.js';
+import { X11ClipboardBridge, MAX_CLIPBOARD_IMAGE_BYTES } from './clipboard.js';
 import { loadGatewayConfig, type GatewayConfig } from './config.js';
 import { FileVaultManager } from './files.js';
 import { ShareManager } from './shares.js';
@@ -80,6 +81,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   const auth = new AuthManager(config);
   const files = new FileVaultManager(config.filesDir);
   const shares = new ShareManager(config.configDir);
+  const clipboardBridge = new X11ClipboardBridge(process.env.DISPLAY || ':1');
 
   const app = express();
   app.disable('x-powered-by');
@@ -94,7 +96,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
     );
     if (req.secure || req.get('x-forwarded-proto') === 'https') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -103,7 +105,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   });
 
   app.use(cookieParser());
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   // CSRF & Cross-Site Origin guard for all state-changing API requests
   app.use('/api', (req, res, next) => {
@@ -555,6 +557,77 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       return;
     }
     res.json({ ok: true });
+  });
+
+  // --- Bi-directional X11 Clipboard Bridge (UTF-8 Text, PNG Images & File Vault URIs) ---
+  app.get('/api/clipboard', requireAuth, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const result = await clipboardBridge.readClipboard();
+      if (result.kind === 'image') {
+        res.setHeader('Content-Type', 'image/png');
+        res.setHeader('X-Tabby-Clipboard-Kind', 'image');
+        res.send(result.data);
+        return;
+      }
+      res.setHeader('X-Tabby-Clipboard-Kind', result.kind);
+      res.json(result);
+    } catch {
+      res.json({ kind: 'empty' });
+    }
+  });
+
+  app.post('/api/clipboard/text', requireAuth, async (req, res) => {
+    const { text } = (req.body ?? {}) as { text?: string };
+    if (typeof text !== 'string') {
+      res.status(400).json({ error: 'Missing text string' });
+      return;
+    }
+    try {
+      await clipboardBridge.setText(text);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to write clipboard text' });
+    }
+  });
+
+  app.post(
+    '/api/clipboard/image',
+    requireAuth,
+    express.raw({ type: 'image/png', limit: MAX_CLIPBOARD_IMAGE_BYTES }),
+    async (req, res) => {
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Expected PNG image body' });
+        return;
+      }
+      try {
+        await clipboardBridge.setPngImage(req.body);
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to write clipboard image' });
+      }
+    }
+  );
+
+  app.post('/api/clipboard/files', requireAuth, async (req, res) => {
+    const { paths } = (req.body ?? {}) as { paths?: string[] };
+    if (!Array.isArray(paths) || paths.length === 0 || paths.length > 25) {
+      res.status(400).json({ error: 'Provide between 1 and 25 File Vault paths' });
+      return;
+    }
+    try {
+      const resolvedAbs: string[] = [];
+      for (const rel of paths) {
+        if (typeof rel !== 'string') throw new Error('Invalid path');
+        const info = files.getFileInfo(rel);
+        if (!info) throw new Error('File not found in File Vault');
+        resolvedAbs.push(info.absPath);
+      }
+      await clipboardBridge.setFileUris(resolvedAbs);
+      res.json({ ok: true, count: resolvedAbs.length });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid file paths' });
+    }
   });
 
   // --- Public Share Download Routes ---

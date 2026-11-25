@@ -2,6 +2,9 @@ import RFB from '/vendor/novnc/core/rfb.js';
 
 const $ = (id) => document.getElementById(id);
 
+const XK_CONTROL_L = 0xffe3;
+const XK_V = 0x0076;
+
 const state = {
   auth: null,
   rfb: null,
@@ -12,7 +15,10 @@ const state = {
   vaultEventSource: null,
   shareTargetPath: null,
   lastRemoteClipboard: '',
+  lastRemoteImageBlob: null,
+  lastRemoteImageUrl: null,
   dockPinned: false,
+  clipboardSyncBusy: false,
 };
 
 function showToast(message, type = 'success') {
@@ -57,6 +63,213 @@ async function apiJson(url, options = {}) {
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
+}
+
+function isPortalInputFocused() {
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active.isContentEditable;
+}
+
+function isWorkspaceInteractive() {
+  if (!state.auth?.authenticated || state.auth?.locked || !state.rfb) return false;
+  if (!$('vault-drawer').classList.contains('hidden')) return false;
+  if (!$('clipboard-modal').classList.contains('hidden')) return false;
+  if (!$('share-modal').classList.contains('hidden')) return false;
+  if (!$('security-modal').classList.contains('hidden')) return false;
+  return !isPortalInputFocused();
+}
+
+function sendRemoteCtrlV() {
+  if (!state.rfb) return;
+  state.rfb.focus();
+  state.rfb.sendKey(XK_CONTROL_L, 'ControlLeft', true);
+  state.rfb.sendKey(XK_V, 'KeyV', true);
+  state.rfb.sendKey(XK_V, 'KeyV', false);
+  state.rfb.sendKey(XK_CONTROL_L, 'ControlLeft', false);
+}
+
+async function blobToPngBlob(blob) {
+  if (blob.type === 'image/png') return blob;
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(bitmap, 0, 0);
+  bitmap.close?.();
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((out) => (out ? resolve(out) : reject(new Error('Failed to encode PNG'))), 'image/png');
+  });
+}
+
+async function pushTextToRemoteClipboard(text) {
+  await apiJson('/api/clipboard/text', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
+  // Also keep RFB cutbuffer updated for ASCII fallback
+  if (state.rfb) {
+    try {
+      state.rfb.clipboardPasteFrom(text);
+    } catch {
+      // ignore RFB fallback errors
+    }
+  }
+}
+
+async function pushImageToRemoteClipboard(imageBlob) {
+  const pngBlob = await blobToPngBlob(imageBlob);
+  const res = await fetch('/api/clipboard/image', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'image/png' },
+    body: pngBlob,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Failed to sync image clipboard');
+  }
+}
+
+async function uploadAndPushFilesToRemoteClipboard(fileList, autoPaste = true) {
+  if (!fileList || !fileList.length) return;
+  const filesArr = Array.from(fileList);
+
+  // Single image pasted -> send directly as image/png clipboard so chats paste it inline!
+  if (filesArr.length === 1 && filesArr[0].type.startsWith('image/')) {
+    showToast('Pasting image into Tabby…');
+    await pushImageToRemoteClipboard(filesArr[0]);
+    if (autoPaste) sendRemoteCtrlV();
+    showToast('Image pasted!');
+    return;
+  }
+
+  // Videos, PDFs, ZIPs, or multiple files -> upload to File Vault & load as X11 file URIs!
+  const uploaded = await uploadFiles(filesArr, false);
+  if (uploaded && uploaded.length > 0) {
+    await apiJson('/api/clipboard/files', {
+      method: 'POST',
+      body: JSON.stringify({ paths: uploaded.map((f) => f.path) }),
+    });
+    if (autoPaste) sendRemoteCtrlV();
+    showToast(`Uploaded ${uploaded.length} file(s) & pasted into Tabby (also in Shared Files/Uploads)`);
+  }
+}
+
+function updateClipboardImagePreview(blob) {
+  if (state.lastRemoteImageUrl) {
+    URL.revokeObjectURL(state.lastRemoteImageUrl);
+    state.lastRemoteImageUrl = null;
+  }
+  state.lastRemoteImageBlob = blob;
+  const box = $('clipboard-image-box');
+  if (!blob) {
+    box.classList.add('hidden');
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  state.lastRemoteImageUrl = url;
+  $('clipboard-image-preview').src = url;
+  $('download-image-btn').href = url;
+  box.classList.remove('hidden');
+}
+
+async function pullRemoteClipboardToLocal(showNotifications = false) {
+  if (!state.auth?.authenticated || state.auth?.locked) return;
+  try {
+    const res = await fetch('/api/clipboard', { credentials: 'same-origin' });
+    if (!res.ok) return;
+    const kind = res.headers.get('x-tabby-clipboard-kind');
+    if (kind === 'image') {
+      const blob = await res.blob();
+      updateClipboardImagePreview(blob);
+      if (navigator.clipboard && window.ClipboardItem && document.hasFocus()) {
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          if (showNotifications) showToast('Copied image from Tabby to your device clipboard!');
+          return;
+        } catch {
+          if (showNotifications) showToast('Image loaded in Clipboard panel — click Copy Image');
+          return;
+        }
+      }
+      if (showNotifications) showToast('Image pulled from Tabby!');
+      return;
+    }
+
+    const data = await res.json().catch(() => ({ kind: 'empty' }));
+    if (data.kind === 'text' && typeof data.text === 'string') {
+      updateClipboardImagePreview(null);
+      state.lastRemoteClipboard = data.text;
+      $('clipboard-text').value = data.text;
+      if (navigator.clipboard && document.hasFocus()) {
+        try {
+          await navigator.clipboard.writeText(data.text);
+          if (showNotifications) showToast('Copied text from Tabby to your device clipboard!');
+          return;
+        } catch {
+          // Browser restricted background clipboard write
+        }
+      }
+      if (showNotifications) showToast('Text pulled from Tabby into Clipboard panel');
+    } else if (showNotifications) {
+      showToast('Tabby clipboard is currently empty');
+    }
+  } catch {
+    // ignore transient sync failures
+  }
+}
+
+async function handleSeamlessLocalToRemotePaste() {
+  if (state.clipboardSyncBusy) return;
+  state.clipboardSyncBusy = true;
+  try {
+    // Prefer modern Async Clipboard API (supports screenshots, images & full UTF-8 text on HTTPS)
+    if (navigator.clipboard?.read) {
+      try {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith('image/'));
+          if (imgType) {
+            const imgBlob = await item.getType(imgType);
+            await pushImageToRemoteClipboard(imgBlob);
+            sendRemoteCtrlV();
+            return;
+          }
+        }
+        for (const item of items) {
+          if (item.types.includes('text/plain')) {
+            const txtBlob = await item.getType('text/plain');
+            const text = await txtBlob.text();
+            if (text) {
+              await pushTextToRemoteClipboard(text);
+            }
+            sendRemoteCtrlV();
+            return;
+          }
+        }
+      } catch {
+        // Permission denied or unsupported -> try readText fallback below
+      }
+    }
+
+    if (navigator.clipboard?.readText) {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          await pushTextToRemoteClipboard(text);
+        }
+      } catch {
+        // Fallback: still send Ctrl+V for in-Tabby copy/paste
+      }
+    }
+
+    sendRemoteCtrlV();
+  } finally {
+    state.clipboardSyncBusy = false;
+  }
 }
 
 function setAuthError(msg) {
@@ -130,7 +343,6 @@ function renderAuthState(auth) {
     return;
   }
 
-  // Authorized & unlocked!
   $('dock-user-label').textContent = auth.username ? `Tabby (${auth.username})` : 'Tabby';
   $('admin-users-section').classList.toggle('hidden', auth.role !== 'admin');
   screen.classList.add('hidden');
@@ -241,17 +453,9 @@ function connectVnc() {
     }, delayMs);
   });
 
-  rfb.addEventListener('clipboard', async (e) => {
-    const text = e.detail?.text ?? '';
-    state.lastRemoteClipboard = text;
-    $('clipboard-text').value = text;
-    if (text && navigator.clipboard && document.hasFocus()) {
-      try {
-        await navigator.clipboard.writeText(text);
-      } catch {
-        // Browser may restrict passive clipboard writes; user can open Clipboard modal
-      }
-    }
+  rfb.addEventListener('clipboard', () => {
+    // Pull full UTF-8 text or PNG image from X11 clipboard via gateway bridge
+    setTimeout(() => pullRemoteClipboardToLocal(false), 120);
   });
 
   state.rfb = rfb;
@@ -408,6 +612,24 @@ function renderFilesList(items) {
     const actions = document.createElement('div');
     actions.className = 'file-actions';
 
+    const pasteBtn = document.createElement('button');
+    pasteBtn.className = 'btn btn-primary btn-sm';
+    pasteBtn.textContent = 'Paste';
+    pasteBtn.title = 'Load into Tabby clipboard so Ctrl+V attaches it in your chat';
+    pasteBtn.addEventListener('click', async () => {
+      try {
+        await apiJson('/api/clipboard/files', {
+          method: 'POST',
+          body: JSON.stringify({ paths: [item.path] }),
+        });
+        closeVaultDrawer();
+        setTimeout(() => sendRemoteCtrlV(), 120);
+        showToast(`Loaded "${item.name}" — pasted into active chat!`);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+
     const dlBtn = document.createElement('a');
     dlBtn.className = 'btn btn-secondary btn-sm';
     dlBtn.href = `/api/files/download?path=${encodeURIComponent(item.path)}`;
@@ -434,7 +656,7 @@ function renderFilesList(items) {
       }
     });
 
-    actions.append(dlBtn, shareBtn, delBtn);
+    actions.append(pasteBtn, dlBtn, shareBtn, delBtn);
     row.append(meta, actions);
     list.appendChild(row);
   }
@@ -471,7 +693,7 @@ function renderSharesList(shares) {
     copyBtn.textContent = 'Copy';
     copyBtn.addEventListener('click', async () => {
       await navigator.clipboard?.writeText(s.shareUrl).catch(() => {});
-      if (state.rfb) state.rfb.clipboardPasteFrom(s.shareUrl);
+      await pushTextToRemoteClipboard(s.shareUrl).catch(() => {});
       showToast('Share link copied to clipboard & Tabby!');
     });
 
@@ -490,13 +712,13 @@ function renderSharesList(shares) {
   }
 }
 
-async function uploadFiles(fileList) {
-  if (!fileList || !fileList.length) return;
+async function uploadFiles(fileList, announce = true) {
+  if (!fileList || !fileList.length) return [];
   const form = new FormData();
   for (const file of fileList) {
     form.append('files', file, file.name);
   }
-  showToast(`Uploading ${fileList.length} file(s) to Tabby…`);
+  if (announce) showToast(`Uploading ${fileList.length} file(s) to Tabby…`);
   try {
     const res = await fetch('/api/files/upload?folder=Uploads', {
       method: 'POST',
@@ -505,11 +727,16 @@ async function uploadFiles(fileList) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Upload failed');
-    const names = (data.files || []).map((f) => f.name).join(', ');
-    showToast(`Uploaded: ${names || 'Done'} — ready in Shared Files/Uploads`);
+    const uploaded = data.files || [];
+    if (announce) {
+      const names = uploaded.map((f) => f.name).join(', ');
+      showToast(`Uploaded: ${names || 'Done'} — ready in Shared Files/Uploads`);
+    }
     refreshVault();
+    return uploaded;
   } catch (err) {
     showToast(err.message, 'error');
+    return [];
   }
 }
 
@@ -534,7 +761,7 @@ function openShareModal(fileItem) {
   $('share-modal').classList.remove('hidden');
 }
 
-// Event Listeners
+// Auth Events
 $('setup-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   setAuthError('');
@@ -638,36 +865,56 @@ $('reconnect-btn').addEventListener('click', () => {
 // Clipboard Modal
 $('open-clipboard-btn').addEventListener('click', async () => {
   $('clipboard-modal').classList.remove('hidden');
-  if (!$('clipboard-text').value && navigator.clipboard) {
-    try {
-      const local = await navigator.clipboard.readText();
-      if (local) $('clipboard-text').value = local;
-    } catch {
-      // ignore permission denial
-    }
-  }
+  await pullRemoteClipboardToLocal(false);
 });
 $('close-clipboard-btn').addEventListener('click', () => {
   $('clipboard-modal').classList.add('hidden');
   state.rfb?.focus();
 });
-$('push-remote-btn').addEventListener('click', () => {
+$('pull-remote-btn').addEventListener('click', () => pullRemoteClipboardToLocal(true));
+$('push-remote-btn').addEventListener('click', async () => {
   const text = $('clipboard-text').value;
-  if (state.rfb) {
-    state.rfb.clipboardPasteFrom(text);
+  try {
+    await pushTextToRemoteClipboard(text);
     showToast('Clipboard pushed to Tabby — press Ctrl+V inside your app!');
+    $('clipboard-modal').classList.add('hidden');
+    state.rfb?.focus();
+  } catch (err) {
+    showToast(err.message, 'error');
   }
-  $('clipboard-modal').classList.add('hidden');
-  state.rfb?.focus();
 });
 $('copy-local-btn').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText($('clipboard-text').value);
-    showToast('Copied to local device clipboard');
+    showToast('Copied text to your device clipboard');
   } catch {
     $('clipboard-text').select();
     document.execCommand('copy');
-    showToast('Copied to local clipboard');
+    showToast('Copied text to local clipboard');
+  }
+});
+$('copy-image-local-btn').addEventListener('click', async () => {
+  if (!state.lastRemoteImageBlob) return;
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': state.lastRemoteImageBlob })]);
+    showToast('Copied image to your device clipboard!');
+  } catch {
+    showToast('Browser blocked direct image copy — click Save PNG instead', 'error');
+  }
+});
+
+// Allow pasting screenshots, images, or video files directly inside Clipboard textarea!
+$('clipboard-text').addEventListener('paste', async (e) => {
+  const files = e.clipboardData?.files;
+  if (files && files.length > 0) {
+    e.preventDefault();
+    try {
+      await uploadAndPushFilesToRemoteClipboard(files, false);
+      $('clipboard-modal').classList.add('hidden');
+      setTimeout(() => sendRemoteCtrlV(), 100);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
   }
 });
 
@@ -691,7 +938,7 @@ $('share-form').addEventListener('submit', async (e) => {
     });
     $('share-url-output').textContent = data.share.shareUrl;
     $('share-result').classList.remove('hidden');
-    if (state.rfb) state.rfb.clipboardPasteFrom(data.share.shareUrl);
+    await pushTextToRemoteClipboard(data.share.shareUrl).catch(() => {});
     showToast('Share link created & copied to Tabby clipboard!');
   } catch (err) {
     showToast(err.message, 'error');
@@ -757,7 +1004,7 @@ $('logout-btn').addEventListener('click', async () => {
   renderAuthState(status);
 });
 
-// Global Drag & Drop to Upload into File Vault
+// Global Drag & Drop to Upload into File Vault + Load into Tabby Clipboard!
 let dragCounter = 0;
 window.addEventListener('dragenter', (e) => {
   if (!state.auth?.authenticated || state.auth?.locked) return;
@@ -775,27 +1022,73 @@ window.addEventListener('dragleave', () => {
   dragCounter = Math.max(0, dragCounter - 1);
   if (dragCounter === 0) $('drop-overlay').classList.add('hidden');
 });
-window.addEventListener('drop', (e) => {
+window.addEventListener('drop', async (e) => {
   dragCounter = 0;
   $('drop-overlay').classList.add('hidden');
   if (!state.auth?.authenticated || state.auth?.locked) return;
   if (e.dataTransfer?.files?.length) {
     e.preventDefault();
-    uploadFiles(e.dataTransfer.files);
+    try {
+      await uploadAndPushFilesToRemoteClipboard(e.dataTransfer.files, false);
+      showToast('Files uploaded to Shared Files/Uploads & ready to Ctrl+V into any chat!');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
   }
 });
 
-// Keyboard Shortcuts
-window.addEventListener('keydown', (e) => {
-  if (!state.auth?.authenticated || state.auth?.locked) return;
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
+// Native Paste Event (handles copied videos/files from Windows Explorer & screenshots!)
+window.addEventListener('paste', async (e) => {
+  if (!isWorkspaceInteractive()) return;
+  const files = e.clipboardData?.files;
+  if (files && files.length > 0) {
     e.preventDefault();
-    lockWorkspace();
+    try {
+      await uploadAndPushFilesToRemoteClipboard(files, true);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
   }
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'u') {
-    e.preventDefault();
-    if ($('vault-drawer').classList.contains('hidden')) openVaultDrawer();
-    else closeVaultDrawer();
+});
+
+// Seamless Ctrl+V (Local -> Tabby) & Ctrl+C (Tabby -> Local) + Portal Shortcuts
+window.addEventListener(
+  'keydown',
+  (e) => {
+    if (!state.auth?.authenticated || state.auth?.locked) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+
+    if (mod && e.shiftKey && key === 'l') {
+      e.preventDefault();
+      lockWorkspace();
+      return;
+    }
+    if (mod && e.shiftKey && key === 'u') {
+      e.preventDefault();
+      if ($('vault-drawer').classList.contains('hidden')) openVaultDrawer();
+      else closeVaultDrawer();
+      return;
+    }
+
+    // Intercept Ctrl+V / Cmd+V on the VNC canvas so text, screenshots & images sync BEFORE pasting!
+    if (mod && !e.shiftKey && !e.altKey && key === 'v' && isWorkspaceInteractive()) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      handleSeamlessLocalToRemotePaste();
+    }
+  },
+  true
+);
+
+// After Ctrl+C / Ctrl+X inside Tabby, pull UTF-8 text or PNG image straight to local device clipboard!
+window.addEventListener('keyup', (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  if ((key === 'c' || key === 'x') && (mod || isWorkspaceInteractive())) {
+    if (state.auth?.authenticated && !state.auth?.locked) {
+      setTimeout(() => pullRemoteClipboardToLocal(false), 180);
+    }
   }
 });
 

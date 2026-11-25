@@ -320,4 +320,36 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     assert.equal(manifestRes.status, 200);
     assert.equal((await manifestRes.json()).short_name, 'Tabby');
   });
+
+  it('guards /api/clipboard endpoints with auth, PNG magic-byte validation, and File Vault containment', async () => {
+    const started = await startTestGateway({ authMode: 'hybrid' });
+    gw = started.gw;
+    dir = started.dir;
+
+    // Unauthenticated clipboard access blocked
+    assert.equal((await fetch(`${started.baseUrl}/api/clipboard`)).status, 401);
+
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'SuperSecretPassword123!' }),
+    });
+    const cookie = extractCookie(setupRes);
+
+    // Invalid PNG magic bytes rejected
+    const badPng = await fetch(`${started.baseUrl}/api/clipboard/image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png', Cookie: cookie },
+      body: Buffer.from('not-a-real-png-file'),
+    });
+    assert.equal(badPng.status, 400);
+
+    // Path traversal in /api/clipboard/files rejected
+    const badFileUri = await fetch(`${started.baseUrl}/api/clipboard/files`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ paths: ['../../etc/passwd'] }),
+    });
+    assert.equal(badFileUri.status, 400);
+  });
 });

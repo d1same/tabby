@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     supervisor \
     dbus-x11 \
     xclip \
+    autocutsel \
     x11-xserver-utils \
     curl \
     ca-certificates \

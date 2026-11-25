@@ -160,17 +160,28 @@
 
     <!-- Clipboard Modal -->
     <div id="clipboard-modal" class="modal-overlay hidden">
-      <div class="modal-card">
+      <div class="modal-card modal-card-wide">
         <div class="modal-header">
-          <h3>Clipboard Sync</h3>
+          <h3>Clipboard Sync (Text, Images &amp; Media)</h3>
           <button id="close-clipboard-btn" class="btn btn-ghost btn-sm">Close</button>
         </div>
+        <p class="auth-desc share-file-label">
+          Tip: On HTTPS, <strong>Ctrl+C</strong> and <strong>Ctrl+V</strong> sync text, screenshots, images &amp; files automatically. Use this panel anytime to preview or manually sync.
+        </p>
+        <div id="clipboard-image-box" class="clipboard-image-box hidden">
+          <img id="clipboard-image-preview" alt="Copied image preview" />
+          <div class="clipboard-image-actions">
+            <button id="copy-image-local-btn" class="btn btn-secondary btn-sm">Copy Image to This Device</button>
+            <a id="download-image-btn" class="btn btn-ghost btn-sm" download="tabby-clipboard.png">Save PNG</a>
+          </div>
+        </div>
         <div class="field">
-          <label for="clipboard-text">Text synced with your remote Tabby session</label>
-          <textarea id="clipboard-text" rows="5" placeholder="Paste text here to send to Tabby, or copy text received from Tabby…"></textarea>
+          <label for="clipboard-text">Text synced with Tabby (or press Ctrl+V here to send an image/video)</label>
+          <textarea id="clipboard-text" rows="5" placeholder="Type or paste text, screenshots, or files here…"></textarea>
         </div>
         <div class="modal-actions">
-          <button id="copy-local-btn" class="btn btn-secondary">Copy to This Device</button>
+          <button id="pull-remote-btn" class="btn btn-secondary">Pull from Tabby</button>
+          <button id="copy-local-btn" class="btn btn-secondary">Copy Text</button>
           <button id="push-remote-btn" class="btn btn-primary">Send to Tabby</button>
         </div>
       </div>
