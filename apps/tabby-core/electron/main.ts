@@ -470,12 +470,66 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     if (isMainFrame) syncWebContentsUserAgent(wc, targetUrl, service.sessionPartition);
   });
 
-  // Cleanly handle OAuth popups (Google, Microsoft, Discord, X, GitHub) & external links
-  wc.setWindowOpenHandler(({ url }) => {
-    if (isAllowedWebUrl(url)) {
-      openPopupWindow(url, service.sessionPartition);
+  // Keep Gmail/Google Sign-In & regular links inside the same tab (no clunky X11 popups).
+  // Only allow native Electron popups when a third-party site explicitly needs a window.opener OAuth popup.
+  wc.setWindowOpenHandler(({ url, disposition, features }) => {
+    if (!isAllowedWebUrl(url)) {
+      return { action: 'deny' };
     }
+
+    const isSameGoogleFlow =
+      isGoogleSessionPartition(service.sessionPartition) &&
+      (isGoogleAuthUrl(url) || /(^|\.)google\.com$/i.test(new URL(url).hostname));
+
+    const looksLikeThirdPartyOAuthPopup =
+      !isSameGoogleFlow &&
+      (disposition === 'new-window' ||
+        /width=|height=|popup/i.test(features || '') ||
+        /\/oauth|\/authorize|accounts\.google\.com\/o\/oauth|login\.microsoftonline\.com|appleid\.apple\.com/i.test(url));
+
+    if (looksLikeThirdPartyOAuthPopup) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 560,
+          height: 700,
+          center: true,
+          parent: mainWindow ?? undefined,
+          alwaysOnTop: true,
+          autoHideMenuBar: true,
+          backgroundColor: '#0c0f14',
+          webPreferences: {
+            partition: service.sessionPartition,
+            preload: path.join(__dirname, 'servicePreload.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        },
+      };
+    }
+
+    // Navigate cleanly in-place inside the active tab (use TopBar Back / Home buttons to return)
+    syncWebContentsUserAgent(wc, url, service.sessionPartition);
+    wc.loadURL(url).catch(() => {});
     return { action: 'deny' };
+  });
+
+  wc.on('did-create-window', (childWin, details) => {
+    syncWebContentsUserAgent(childWin.webContents, details.url, service.sessionPartition);
+    childWin.webContents.on('will-navigate', (event, targetUrl) => {
+      if (!isAllowedWebUrl(targetUrl)) {
+        event.preventDefault();
+        return;
+      }
+      syncWebContentsUserAgent(childWin.webContents, targetUrl, service.sessionPartition);
+    });
+    childWin.webContents.on('did-redirect-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
+      if (isMainFrame) syncWebContentsUserAgent(childWin.webContents, targetUrl, service.sessionPartition);
+    });
+    childWin.webContents.on('did-start-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
+      if (isMainFrame) syncWebContentsUserAgent(childWin.webContents, targetUrl, service.sessionPartition);
+    });
   });
 
   // Intercept Ctrl+K inside embedded apps so Quick Switcher always works
