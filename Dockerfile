@@ -36,6 +36,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxshmfence1 \
     && rm -rf /var/lib/apt/lists/*
 
+# Silence ALSA soundcard errors inside headless Docker containers
+RUN printf 'pcm.!default {\n  type null\n}\nctl.!default {\n  type null\n}\n' > /etc/asound.conf
+
 # Create non-root tabby user
 RUN useradd -m -s /bin/bash -u 1001 tabby && \
     mkdir -p /app /data && \

@@ -49,7 +49,7 @@ function buildChromeUserAgent(): string {
 }
 
 const CHROME_UA = buildChromeUserAgent();
-const FIREFOX_UA = 'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0';
+const FIREFOX_UA = 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0';
 app.userAgentFallback = CHROME_UA;
 
 function isGoogleAuthUrl(rawUrl: string): boolean {
@@ -59,6 +59,10 @@ function isGoogleAuthUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isGoogleSessionPartition(partition: string): boolean {
+  return partition === 'persist:group-google';
 }
 
 function createStarterState(): TabbyWorkspaceState {
@@ -278,7 +282,28 @@ function configurePartitionSession(partition: string): Electron.Session {
   if (configuredPartitions.has(partition)) return ses;
   configuredPartitions.add(partition);
 
-  ses.setUserAgent(CHROME_UA);
+  const useFirefoxForSession = isGoogleSessionPartition(partition);
+  ses.setUserAgent(useFirefoxForSession ? FIREFOX_UA : CHROME_UA);
+
+  // Google Sign-In (Gmail, Calendar, Google Messages SMS) rejects Electron's Chromium Client Hints.
+  // Use a 100% consistent Firefox Desktop UA with zero Sec-CH-UA headers across persist:group-google
+  // and on accounts.google.com in any other session.
+  const filterUrls = useFirefoxForSession
+    ? ['*://*/*']
+    : ['*://accounts.google.com/*', '*://accounts.youtube.com/*'];
+
+  ses.webRequest.onBeforeSendHeaders({ urls: filterUrls }, (details, callback) => {
+    const headers = { ...details.requestHeaders };
+    for (const key of Object.keys(headers)) {
+      const lower = key.toLowerCase();
+      if (lower.startsWith('sec-ch-ua')) {
+        delete headers[key];
+      } else if (lower === 'user-agent') {
+        headers[key] = FIREFOX_UA;
+      }
+    }
+    callback({ requestHeaders: headers });
+  });
 
   ses.setPermissionRequestHandler((_wc, permission, callback) => {
     if (permission === 'notifications') {
@@ -313,6 +338,13 @@ function configurePartitionSession(partition: string): Electron.Session {
   });
 
   return ses;
+}
+
+function syncWebContentsUserAgent(wc: Electron.WebContents, targetUrl: string, partition: string): void {
+  const desired = isGoogleSessionPartition(partition) || isGoogleAuthUrl(targetUrl) ? FIREFOX_UA : CHROME_UA;
+  if (wc.getUserAgent() !== desired) {
+    wc.setUserAgent(desired);
+  }
 }
 
 function emitRuntimeStatus(serviceId: string): void {
@@ -358,6 +390,7 @@ function assertMainWindowSender(event: Electron.IpcMainInvokeEvent): void {
 
 function openPopupWindow(url: string, partition: string): void {
   if (!isAllowedWebUrl(url)) return;
+  configurePartitionSession(partition);
   const popup = new BrowserWindow({
     width: 980,
     height: 760,
@@ -366,16 +399,28 @@ function openPopupWindow(url: string, partition: string): void {
     autoHideMenuBar: true,
     webPreferences: {
       partition,
+      preload: path.join(__dirname, 'servicePreload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
-  popup.webContents.setUserAgent(CHROME_UA);
+  const initialUa = isGoogleSessionPartition(partition) || isGoogleAuthUrl(url) ? FIREFOX_UA : CHROME_UA;
+  popup.webContents.setUserAgent(initialUa);
   popup.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!isAllowedWebUrl(targetUrl)) event.preventDefault();
+    if (!isAllowedWebUrl(targetUrl)) {
+      event.preventDefault();
+      return;
+    }
+    syncWebContentsUserAgent(popup.webContents, targetUrl, partition);
   });
-  popup.loadURL(url);
+  popup.webContents.on('did-redirect-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
+    if (isMainFrame) syncWebContentsUserAgent(popup.webContents, targetUrl, partition);
+  });
+  popup.webContents.on('did-start-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
+    if (isMainFrame) syncWebContentsUserAgent(popup.webContents, targetUrl, partition);
+  });
+  popup.loadURL(url, { userAgent: initialUa });
 }
 
 function ensureServiceView(service: ServiceInstance): WebContentsView {
@@ -392,13 +437,13 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
-      backgroundThrottling: false,
+      backgroundThrottling: true,
     },
   });
 
   view.setBackgroundColor('#0c0f14');
   const wc = view.webContents;
-  wc.setUserAgent(CHROME_UA);
+  syncWebContentsUserAgent(wc, service.url, service.sessionPartition);
   wc.setAudioMuted(service.muted);
   wc.setZoomFactor(service.zoomFactor || 1);
 
@@ -408,11 +453,21 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
   status.loading = true;
   emitRuntimeStatus(service.id);
 
-  // Block dangerous schemes (file://, javascript:, chrome://) inside service views
+  // Block dangerous schemes (file://, javascript:, chrome://) and keep UA consistent on redirects
   wc.on('will-navigate', (event, targetUrl) => {
     if (!isAllowedWebUrl(targetUrl)) {
       event.preventDefault();
+      return;
     }
+    syncWebContentsUserAgent(wc, targetUrl, service.sessionPartition);
+  });
+
+  wc.on('did-redirect-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
+    if (isMainFrame) syncWebContentsUserAgent(wc, targetUrl, service.sessionPartition);
+  });
+
+  wc.on('did-start-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
+    if (isMainFrame) syncWebContentsUserAgent(wc, targetUrl, service.sessionPartition);
   });
 
   // Cleanly handle OAuth popups (Google, Microsoft, Discord, X, GitHub) & external links

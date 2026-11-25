@@ -1,4 +1,23 @@
-import { ipcRenderer } from 'electron';
+import { ipcRenderer, webFrame } from 'electron';
+
+// When running under Firefox Desktop UA (Google Sign-In session), remove Chromium-only
+// navigator.userAgentData and vendor in the page's main world so there is no UA contradiction.
+try {
+  if (/Firefox\//.test(navigator.userAgent)) {
+    webFrame
+      .executeJavaScript(
+        `(() => {
+          try {
+            Object.defineProperty(Navigator.prototype, 'userAgentData', { get: () => undefined, configurable: true });
+            Object.defineProperty(Navigator.prototype, 'vendor', { get: () => '', configurable: true });
+          } catch {}
+        })();`
+      )
+      .catch(() => {});
+  }
+} catch {
+  // ignore
+}
 
 function extractBadgeFromTitle(title: string): { count: number; hasDot: boolean } {
   if (!title) return { count: 0, hasDot: false };
