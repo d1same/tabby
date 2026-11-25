@@ -23,8 +23,8 @@ if [ ! -x "$ELECTRON_BIN" ]; then
   ELECTRON_BIN="/app/apps/tabby-core/node_modules/.bin/electron"
 fi
 
-# Auto-detect Intel/AMD GPU passthrough (/dev/dri) on Unraid; otherwise use clean software rendering
-GPU_FLAGS=(--disable-gpu --enable-unsafe-swiftshader)
+# Auto-detect Intel/AMD GPU passthrough (/dev/dri) on Unraid; otherwise use fast CPU Skia 2D rendering (avoids SwiftShader ReadPixels stalls)
+GPU_FLAGS=(--disable-gpu --disable-software-rasterizer --disable-accelerated-2d-canvas --disable-gpu-rasterization)
 if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
   echo "[tabby-core] Hardware GPU detected (/dev/dri/renderD128) — enabling accelerated rendering"
   GPU_FLAGS=(--enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist)
@@ -34,5 +34,6 @@ exec "$ELECTRON_BIN" . \
   --no-sandbox \
   --disable-dev-shm-usage \
   --disable-smooth-scrolling \
+  --wm-window-animations-disabled \
   --disable-blink-features=AutomationControlled \
   "${GPU_FLAGS[@]}"

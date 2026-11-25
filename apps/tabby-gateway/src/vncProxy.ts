@@ -134,10 +134,23 @@ export function attachVncWebSocketProxy(
     const target = net.createConnection({ host: config.vncHost, port: config.vncPort });
     target.setNoDelay(true);
 
+    const HIGH_WATER_MARK = 128 * 1024;
+    const LOW_WATER_MARK = 32 * 1024;
+    let paused = false;
+
     target.on('data', (chunk: Buffer) => {
       if (ws.readyState !== WebSocket.OPEN) return;
       try {
-        ws.send(chunk, { binary: true });
+        if (!paused && ws.bufferedAmount > HIGH_WATER_MARK) {
+          paused = true;
+          target.pause();
+        }
+        ws.send(chunk, { binary: true, compress: false }, () => {
+          if (paused && ws.bufferedAmount < LOW_WATER_MARK && !target.destroyed) {
+            paused = false;
+            target.resume();
+          }
+        });
       } catch {
         target.destroy();
       }

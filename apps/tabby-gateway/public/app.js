@@ -379,17 +379,18 @@ function hideConnectBanner() {
 function applyQualityPreset(preset) {
   if (!state.rfb) return;
   if (preset === 'fast') {
-    state.rfb.qualityLevel = 5;
-    state.rfb.compressionLevel = 0;
-  } else if (preset === 'crisp') {
-    state.rfb.qualityLevel = 9;
-    state.rfb.compressionLevel = 0;
-  } else if (preset === 'saver') {
-    state.rfb.qualityLevel = 3;
+    // Optimal for Pangolin WAN tunnels: compact TightJPEG + light zlib prevents TCP buffer bloat
+    state.rfb.qualityLevel = 4;
     state.rfb.compressionLevel = 2;
-  } else {
-    state.rfb.qualityLevel = 7;
+  } else if (preset === 'crisp') {
+    state.rfb.qualityLevel = 8;
     state.rfb.compressionLevel = 1;
+  } else if (preset === 'saver') {
+    state.rfb.qualityLevel = 2;
+    state.rfb.compressionLevel = 4;
+  } else {
+    state.rfb.qualityLevel = 6;
+    state.rfb.compressionLevel = 2;
   }
 }
 
