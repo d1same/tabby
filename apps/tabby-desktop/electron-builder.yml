@@ -1,6 +1,8 @@
 appId: com.d1same.tabby.desktop
 productName: Tabby
 electronVersion: "33.4.11"
+npmRebuild: false
+buildDependenciesFromSource: false
 directories:
   output: release
 files:
