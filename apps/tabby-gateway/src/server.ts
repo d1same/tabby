@@ -12,6 +12,7 @@ import { AuthManager } from './auth.js';
 import { X11ClipboardBridge, MAX_CLIPBOARD_IMAGE_BYTES } from './clipboard.js';
 import { loadGatewayConfig, type GatewayConfig } from './config.js';
 import { FileVaultManager } from './files.js';
+import { NotificationHub, type IncomingNotificationEvent } from './notifications.js';
 import { ShareManager } from './shares.js';
 import { attachVncWebSocketProxy, isAllowedOrigin } from './vncProxy.js';
 
@@ -26,6 +27,7 @@ export interface GatewayInstance {
   auth: AuthManager;
   files: FileVaultManager;
   shares: ShareManager;
+  notifications: NotificationHub;
   close: () => Promise<void>;
 }
 
@@ -81,6 +83,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   const auth = new AuthManager(config);
   const files = new FileVaultManager(config.filesDir);
   const shares = new ShareManager(config.configDir);
+  const notifications = new NotificationHub();
   const clipboardBridge = new X11ClipboardBridge(process.env.DISPLAY || ':1');
 
   const app = express();
@@ -630,6 +633,64 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     }
   });
 
+  // --- Incoming Notifications & MFA / OTP Push Relay ---
+  app.post('/api/notifications/emit', (req, res) => {
+    // Strictly internal loopback-only endpoint from tabby-core (prevents external spoofed MFA popups)
+    if (!auth.isInternalRequest(req)) {
+      res.status(403).json({ error: 'Internal relay only' });
+      return;
+    }
+    const { serviceId, serviceName, title, body, otpCode } = (req.body ?? {}) as {
+      serviceId?: string;
+      serviceName?: string;
+      title?: string;
+      body?: string;
+      otpCode?: string | null;
+    };
+    const event = notifications.publish({ serviceId, serviceName, title, body, otpCode });
+    res.status(201).json({ ok: true, id: event.id, hasOtp: Boolean(event.otpCode) });
+  });
+
+  app.get('/api/notifications/recent', requireAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ notifications: notifications.getRecent() });
+  });
+
+  app.post('/api/notifications/clear', requireAuth, (_req, res) => {
+    notifications.clearRecent();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/notifications/events', requireAuth, (req, res) => {
+    const session = auth.getRequestSession(req);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const onNotif = (event: IncomingNotificationEvent) => {
+      res.write(`event: notification\ndata: ${JSON.stringify(event)}\n\n`);
+    };
+
+    const unsubRevoke = auth.onSessionRevoked(({ sid, userId }) => {
+      if (session && ((sid && sid === session.sid) || (userId && userId === session.userId))) {
+        res.end();
+      }
+    });
+
+    const heartbeat = setInterval(() => {
+      res.write(': heartbeat\n\n');
+    }, 25_000);
+
+    notifications.on('notification', onNotif);
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubRevoke();
+      notifications.off('notification', onNotif);
+    });
+  });
+
   // --- Public Share Download Routes ---
   app.get('/s/:token', (_req, res) => {
     res.sendFile(path.join(publicDir, 'share.html'));
@@ -720,5 +781,5 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     await new Promise<void>((resolve) => server.close(() => resolve()));
   };
 
-  return { app, server, config, auth, files, shares, close };
+  return { app, server, config, auth, files, shares, notifications, close };
 }

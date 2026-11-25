@@ -211,6 +211,12 @@ function createWindow(): void {
     },
   });
 
+  // Allow native Windows OS notifications & clipboard seamlessly for the connected Tabby origin
+  mainWindow.webContents.session.setPermissionRequestHandler((_wc, permission, callback) => {
+    const allowed = new Set(['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen', 'media']);
+    callback(allowed.has(permission));
+  });
+
   mainWindow.on('close', (e) => {
     if (!isQuitting && config.minimizeToTray) {
       e.preventDefault();

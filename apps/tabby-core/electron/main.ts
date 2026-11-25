@@ -628,6 +628,31 @@ ipcMain.on('tabby:service-title-update', (event, data: { title: string; unreadCo
   emitRuntimeStatus(serviceId);
 });
 
+ipcMain.on('tabby:service-notification', (event, data: { title?: string; body?: string; tag?: string }) => {
+  if (workspaceState.dndEnabled) return;
+  const serviceId = webContentsToServiceId.get(event.sender.id);
+  if (!serviceId) return;
+  const svc = workspaceState.services.find((s) => s.id === serviceId);
+  if (!svc || !svc.notificationsEnabled) return;
+
+  const token = readInternalToken();
+  fetch(`${GATEWAY_INTERNAL_URL}/api/notifications/emit`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { 'x-tabby-internal-token': token } : {}),
+    },
+    body: JSON.stringify({
+      serviceId: svc.id,
+      serviceName: svc.name,
+      title: String(data?.title || svc.name).slice(0, 180),
+      body: String(data?.body || '').slice(0, 500),
+    }),
+  }).catch(() => {
+    // ignore transient gateway disconnect
+  });
+});
+
 ipcMain.handle('tabby:get-state', (event) => {
   assertMainWindowSender(event);
   return workspaceState;

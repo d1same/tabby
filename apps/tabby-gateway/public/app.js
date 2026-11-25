@@ -13,6 +13,8 @@ const state = {
   idleTimer: null,
   vaultFolder: 'all',
   vaultEventSource: null,
+  notifEventSource: null,
+  autoCopyMfa: localStorage.getItem('tabby_auto_copy_mfa') !== 'false',
   shareTargetPath: null,
   lastRemoteClipboard: '',
   lastRemoteImageBlob: null,
@@ -78,6 +80,7 @@ function isWorkspaceInteractive() {
   if (!$('clipboard-modal').classList.contains('hidden')) return false;
   if (!$('share-modal').classList.contains('hidden')) return false;
   if (!$('security-modal').classList.contains('hidden')) return false;
+  if (!$('alerts-modal').classList.contains('hidden')) return false;
   return !isPortalInputFocused();
 }
 
@@ -328,6 +331,7 @@ function renderAuthState(auth) {
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
     disconnectVnc();
+    disconnectNotificationEvents();
     return;
   }
 
@@ -339,6 +343,7 @@ function renderAuthState(auth) {
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
     disconnectVnc();
+    disconnectNotificationEvents();
     $('unlock-secret').focus();
     return;
   }
@@ -350,6 +355,8 @@ function renderAuthState(auth) {
   resetIdleTimer();
   connectVnc();
   connectFileEvents();
+  connectNotificationEvents();
+  updateNotificationPermissionUi();
 }
 
 function setStatusDot(mode) {
@@ -1090,6 +1097,247 @@ window.addEventListener('keyup', (e) => {
       setTimeout(() => pullRemoteClipboardToLocal(false), 180);
     }
   }
+});
+
+// --- Windows OS Notifications & Incoming SMS / MFA Code Quick-Copy Popups ---
+function disconnectNotificationEvents() {
+  if (state.notifEventSource) {
+    state.notifEventSource.close();
+    state.notifEventSource = null;
+  }
+  $('notif-stack').textContent = '';
+}
+
+function updateNotificationPermissionUi() {
+  const btn = $('enable-os-notif-btn');
+  const label = $('alerts-btn-label');
+  const toggle = $('auto-copy-mfa-toggle');
+  if (toggle) toggle.checked = state.autoCopyMfa;
+
+  if (!('Notification' in window)) {
+    btn.textContent = 'OS Alerts Unsupported';
+    btn.disabled = true;
+    return;
+  }
+
+  if (Notification.permission === 'granted') {
+    btn.textContent = 'Windows Alerts Active';
+    btn.className = 'btn btn-secondary btn-sm';
+    label.textContent = 'Alerts On';
+  } else if (Notification.permission === 'denied') {
+    btn.textContent = 'Blocked in Browser Settings';
+    btn.className = 'btn btn-danger btn-sm';
+    label.textContent = 'Alerts Off';
+  } else {
+    btn.textContent = 'Enable Windows Notifications';
+    btn.className = 'btn btn-primary btn-sm';
+    label.textContent = 'Alerts';
+  }
+}
+
+async function copyMfaCodeEverywhere(code) {
+  let copiedLocal = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(code);
+      copiedLocal = true;
+    } catch {
+      // ignore if window unfocused
+    }
+  }
+  await pushTextToRemoteClipboard(code).catch(() => {});
+  return copiedLocal;
+}
+
+function showNotificationPopup(evt, autoCopied) {
+  const stack = $('notif-stack');
+  const card = document.createElement('div');
+  card.className = evt.otpCode ? 'notif-card has-otp' : 'notif-card';
+
+  const head = document.createElement('div');
+  head.className = 'notif-head';
+  const appEl = document.createElement('span');
+  appEl.className = 'notif-app';
+  appEl.textContent = evt.otpCode ? `${evt.serviceName} • MFA Code` : evt.serviceName;
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'btn btn-ghost btn-sm';
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', () => card.remove());
+  head.append(appEl, closeBtn);
+
+  const titleEl = document.createElement('div');
+  titleEl.className = 'notif-title';
+  titleEl.textContent = evt.title || evt.serviceName;
+
+  card.append(head, titleEl);
+
+  if (evt.body) {
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'notif-body';
+    bodyEl.textContent = evt.body;
+    card.appendChild(bodyEl);
+  }
+
+  if (evt.otpCode) {
+    const otpBar = document.createElement('div');
+    otpBar.className = 'otp-bar';
+    const codeSpan = document.createElement('span');
+    codeSpan.className = 'otp-code';
+    codeSpan.textContent = evt.otpCode;
+    const copyBtn = document.createElement('button');
+    copyBtn.className = 'btn btn-primary btn-sm';
+    copyBtn.textContent = autoCopied ? 'Copied!' : 'Copy Code';
+    copyBtn.addEventListener('click', async () => {
+      await copyMfaCodeEverywhere(evt.otpCode);
+      copyBtn.textContent = 'Copied!';
+      showToast(`Copied MFA code ${evt.otpCode} to Windows & Tabby clipboard`);
+    });
+    otpBar.append(codeSpan, copyBtn);
+    card.appendChild(otpBar);
+  }
+
+  stack.prepend(card);
+  // Keep stack compact (max 4 visible popups)
+  while (stack.children.length > 4) {
+    stack.lastElementChild?.remove();
+  }
+
+  const ttlMs = evt.otpCode ? 45_000 : 8_000;
+  setTimeout(() => {
+    card.remove();
+  }, ttlMs);
+}
+
+async function handleIncomingNotification(evt) {
+  let autoCopied = false;
+  if (evt.otpCode && state.autoCopyMfa) {
+    autoCopied = await copyMfaCodeEverywhere(evt.otpCode);
+  }
+
+  showNotificationPopup(evt, autoCopied);
+
+  // Trigger native Windows 10/11 / Browser OS Notification (works even when Tabby is minimized or in another window!)
+  if ('Notification' in window && Notification.permission === 'granted') {
+    try {
+      const osTitle = evt.otpCode
+        ? `[${evt.serviceName}] Code: ${evt.otpCode}`
+        : `${evt.serviceName}: ${evt.title || 'New message'}`;
+      const osBody = evt.otpCode
+        ? `${evt.body || evt.title} (Click to copy ${evt.otpCode})`
+        : evt.body || '';
+      const osNotif = new Notification(osTitle, {
+        body: osBody,
+        icon: '/icons/tabby.svg',
+        tag: evt.id,
+      });
+      osNotif.onclick = async () => {
+        window.focus();
+        if (evt.otpCode) {
+          await copyMfaCodeEverywhere(evt.otpCode);
+          showToast(`Copied MFA code ${evt.otpCode}`);
+        }
+        osNotif.close();
+      };
+    } catch {
+      // ignore OS notification error
+    }
+  }
+
+  if (!$('alerts-modal').classList.contains('hidden')) {
+    refreshAlertsHistory();
+  }
+}
+
+function connectNotificationEvents() {
+  if (state.notifEventSource) return;
+  const es = new EventSource('/api/notifications/events');
+  es.addEventListener('notification', (msg) => {
+    try {
+      const evt = JSON.parse(msg.data);
+      handleIncomingNotification(evt);
+    } catch {
+      // ignore malformed event
+    }
+  });
+  state.notifEventSource = es;
+}
+
+async function refreshAlertsHistory() {
+  const list = $('alerts-history-list');
+  try {
+    const data = await apiJson('/api/notifications/recent');
+    const items = data.notifications || [];
+    list.textContent = '';
+    if (!items.length) {
+      setEmptyMessage(
+        list,
+        'No incoming notifications yet. Incoming Android SMS, WhatsApp, Telegram, Discord & Gmail messages (and MFA codes) will appear here.'
+      );
+      return;
+    }
+
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'file-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'file-meta';
+      const title = document.createElement('div');
+      title.className = 'file-name';
+      title.textContent = `${item.serviceName} — ${item.title}`;
+      const det = document.createElement('div');
+      det.className = 'file-details';
+      det.textContent = `${item.body || '(No preview)'} • ${new Date(item.timestamp).toLocaleTimeString()}`;
+      meta.append(title, det);
+
+      const actions = document.createElement('div');
+      actions.className = 'file-actions';
+      if (item.otpCode) {
+        const copyBtn = document.createElement('button');
+        copyBtn.className = 'btn btn-primary btn-sm';
+        copyBtn.textContent = `Copy ${item.otpCode}`;
+        copyBtn.addEventListener('click', async () => {
+          await copyMfaCodeEverywhere(item.otpCode);
+          showToast(`Copied MFA code ${item.otpCode}`);
+        });
+        actions.appendChild(copyBtn);
+      }
+
+      row.append(meta, actions);
+      list.appendChild(row);
+    }
+  } catch (err) {
+    setEmptyMessage(list, err.message);
+  }
+}
+
+$('open-alerts-btn').addEventListener('click', () => {
+  $('alerts-modal').classList.remove('hidden');
+  updateNotificationPermissionUi();
+  refreshAlertsHistory();
+});
+$('close-alerts-btn').addEventListener('click', () => {
+  $('alerts-modal').classList.add('hidden');
+  state.rfb?.focus();
+});
+$('enable-os-notif-btn').addEventListener('click', async () => {
+  if (!('Notification' in window)) return;
+  const perm = await Notification.requestPermission();
+  updateNotificationPermissionUi();
+  if (perm === 'granted') {
+    showToast('Windows notifications enabled!');
+  } else {
+    showToast('Notification permission was not granted', 'error');
+  }
+});
+$('auto-copy-mfa-toggle').addEventListener('change', (e) => {
+  state.autoCopyMfa = Boolean(e.target.checked);
+  localStorage.setItem('tabby_auto_copy_mfa', String(state.autoCopyMfa));
+  showToast(state.autoCopyMfa ? 'Auto-copy MFA codes enabled' : 'Auto-copy MFA codes disabled');
+});
+$('clear-alerts-btn').addEventListener('click', async () => {
+  await apiJson('/api/notifications/clear', { method: 'POST' }).catch(() => {});
+  refreshAlertsHistory();
 });
 
 // Expose minimal hook for Tabby Desktop (Windows wrapper)

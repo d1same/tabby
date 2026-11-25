@@ -278,6 +278,29 @@
       </div>
     </div>
 
+    <!-- Windows Alerts & Recent MFA Codes Modal -->
+    <div id="alerts-modal" class="modal-overlay hidden">
+      <div class="modal-card modal-card-wide">
+        <div class="modal-header">
+          <h3>Windows Alerts &amp; Recent MFA Codes</h3>
+          <button id="close-alerts-btn" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+        <p id="alerts-perm-desc" class="auth-desc share-file-label">
+          Receive native Windows notifications for incoming Android SMS, WhatsApp, Telegram, Discord &amp; Gmail messages — with instant 1-click MFA code copy.
+        </p>
+        <div class="alerts-controls">
+          <button id="enable-os-notif-btn" class="btn btn-primary btn-sm">Enable Windows Notifications</button>
+          <label class="alerts-check">
+            <input id="auto-copy-mfa-toggle" type="checkbox" checked />
+            Auto-copy incoming MFA / 2FA codes to clipboard
+          </label>
+          <button id="clear-alerts-btn" class="btn btn-ghost btn-sm">Clear</button>
+        </div>
+        <div id="alerts-history-list" class="file-list"></div>
+      </div>
+    </div>
+
+    <div id="notif-stack" class="notif-stack" aria-live="assertive"></div>
     <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
     <script type="module" src="/app.js"></script>

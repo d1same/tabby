@@ -5,6 +5,7 @@ import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
+import { extractOtpCode } from '../src/notifications.js';
 import { createGatewayServer, type GatewayInstance } from '../src/server.js';
 
 function makeTempDir(): string {
@@ -351,5 +352,58 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
       body: JSON.stringify({ paths: ['../../etc/passwd'] }),
     });
     assert.equal(badFileUri.status, 400);
+  });
+
+  it('extracts MFA/OTP codes accurately and restricts /api/notifications/emit to internal loopback token', async () => {
+    assert.equal(extractOtpCode('Google', 'Your Google verification code is G-482910'), '482910');
+    assert.equal(extractOtpCode('Bank Alert', 'Your one-time passcode is 839-201'), '839201');
+    assert.equal(extractOtpCode('Discord', 'Use 774219 to sign in'), '774219');
+    assert.equal(extractOtpCode('Alex', 'See you in 2026, total is $1234'), null);
+
+    const started = await startTestGateway({ authMode: 'hybrid' });
+    gw = started.gw;
+    dir = started.dir;
+
+    // External caller without internal token MUST be rejected (403)
+    const spoofRes = await fetch(`${started.baseUrl}/api/notifications/emit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serviceName: 'Android SMS', title: 'Bank', body: 'Your code is 123456' }),
+    });
+    assert.equal(spoofRes.status, 403);
+
+    // Internal tabby-core emit succeeds and extracts OTP
+    const internalToken = started.gw.auth.getInternalToken();
+    const emitRes = await fetch(`${started.baseUrl}/api/notifications/emit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-tabby-internal-token': internalToken },
+      body: JSON.stringify({
+        serviceId: 'svc-google-messages',
+        serviceName: 'Android SMS',
+        title: 'Chase Bank',
+        body: 'Your security code is 654321. Do not share.',
+      }),
+    });
+    assert.equal(emitRes.status, 201);
+    const emitJson = await emitRes.json();
+    assert.equal(emitJson.hasOtp, true);
+
+    // Unauthenticated user cannot read recent notifications/MFA codes
+    assert.equal((await fetch(`${started.baseUrl}/api/notifications/recent`)).status, 401);
+
+    // Authenticated user receives recent notification with extracted MFA code
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'SuperSecretPassword123!' }),
+    });
+    const cookie = extractCookie(setupRes);
+    const recentRes = await fetch(`${started.baseUrl}/api/notifications/recent`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(recentRes.status, 200);
+    const recentJson = await recentRes.json();
+    assert.equal(recentJson.notifications.length, 1);
+    assert.equal(recentJson.notifications[0].otpCode, '654321');
   });
 });
