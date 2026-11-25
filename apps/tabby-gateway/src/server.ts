@@ -12,6 +12,7 @@ import { X11ClipboardBridge, MAX_CLIPBOARD_IMAGE_BYTES } from './clipboard.js';
 import { loadGatewayConfig, type GatewayConfig } from './config.js';
 import { FileVaultManager } from './files.js';
 import { NotificationHub, type IncomingNotificationEvent } from './notifications.js';
+import { createSelkiesProxy } from './selkiesProxy.js';
 import { ShareManager } from './shares.js';
 import { attachVncWebSocketProxy, isAllowedOrigin } from './vncProxy.js';
 
@@ -76,14 +77,14 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     app.set('trust proxy', 1);
   }
 
-  // Strict security headers + zero unsafe-inline CSP
+  // Strict security headers + zero unsafe-inline CSP (frame-src 'self' hosts authenticated /stream/ Selkies iframe)
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; frame-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
     );
     if (req.secure || req.get('x-forwarded-proto') === 'https') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -753,13 +754,19 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   app.get('/api/public/share/:token/download', handlePublicShareDownload);
   app.post('/api/public/share/:token/download', handlePublicShareDownload);
 
+  // Authenticated Selkies 60fps WebCodecs/WebSockets streaming proxy (/stream/*)
+  const selkiesProxy = createSelkiesProxy(config, auth);
+  selkiesProxy.mountHttp(app);
+
   // Static Portal UI
   app.use(express.static(publicDir, { index: 'index.html' }));
 
   const server = http.createServer(app);
+  selkiesProxy.attachUpgrade(server);
   const { wss, closeAll } = attachVncWebSocketProxy(server, config, auth);
 
   const close = async () => {
+    selkiesProxy.closeAll();
     closeAll();
     files.close();
     await new Promise<void>((resolve) => wss.close(() => resolve()));

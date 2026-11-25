@@ -1,13 +1,8 @@
-import RFB from '/vendor/novnc/core/rfb.js';
-
 const $ = (id) => document.getElementById(id);
-
-const XK_CONTROL_L = 0xffe3;
-const XK_V = 0x0076;
 
 const state = {
   auth: null,
-  rfb: null,
+  streamActive: false,
   reconnectTimer: null,
   reconnectAttempt: 0,
   idleTimer: null,
@@ -20,7 +15,6 @@ const state = {
   lastRemoteImageBlob: null,
   lastRemoteImageUrl: null,
   dockPinned: false,
-  clipboardSyncBusy: false,
 };
 
 function showToast(message, type = 'success') {
@@ -75,7 +69,7 @@ function isPortalInputFocused() {
 }
 
 function isWorkspaceInteractive() {
-  if (!state.auth?.authenticated || state.auth?.locked || !state.rfb) return false;
+  if (!state.auth?.authenticated || state.auth?.locked || !state.streamActive) return false;
   if (!$('vault-drawer').classList.contains('hidden')) return false;
   if (!$('clipboard-modal').classList.contains('hidden')) return false;
   if (!$('share-modal').classList.contains('hidden')) return false;
@@ -84,13 +78,14 @@ function isWorkspaceInteractive() {
   return !isPortalInputFocused();
 }
 
-function sendRemoteCtrlV() {
-  if (!state.rfb) return;
-  state.rfb.focus();
-  state.rfb.sendKey(XK_CONTROL_L, 'ControlLeft', true);
-  state.rfb.sendKey(XK_V, 'KeyV', true);
-  state.rfb.sendKey(XK_V, 'KeyV', false);
-  state.rfb.sendKey(XK_CONTROL_L, 'ControlLeft', false);
+function focusStream() {
+  const frame = $('stream-frame');
+  if (!frame || !state.streamActive) return;
+  try {
+    frame.contentWindow?.focus();
+  } catch {
+    frame.focus();
+  }
 }
 
 async function blobToPngBlob(blob) {
@@ -112,14 +107,6 @@ async function pushTextToRemoteClipboard(text) {
     method: 'POST',
     body: JSON.stringify({ text }),
   });
-  // Also keep RFB cutbuffer updated for ASCII fallback
-  if (state.rfb) {
-    try {
-      state.rfb.clipboardPasteFrom(text);
-    } catch {
-      // ignore RFB fallback errors
-    }
-  }
 }
 
 async function pushImageToRemoteClipboard(imageBlob) {
@@ -136,28 +123,28 @@ async function pushImageToRemoteClipboard(imageBlob) {
   }
 }
 
-async function uploadAndPushFilesToRemoteClipboard(fileList, autoPaste = true) {
+async function uploadAndPushFilesToRemoteClipboard(fileList) {
   if (!fileList || !fileList.length) return;
   const filesArr = Array.from(fileList);
 
-  // Single image pasted -> send directly as image/png clipboard so chats paste it inline!
+  // Single image -> push directly as image/png to X11 clipboard so Ctrl+V pastes it inline
   if (filesArr.length === 1 && filesArr[0].type.startsWith('image/')) {
-    showToast('Pasting image into Tabby…');
+    showToast('Sending image to Tabby clipboard…');
     await pushImageToRemoteClipboard(filesArr[0]);
-    if (autoPaste) sendRemoteCtrlV();
-    showToast('Image pasted!');
+    focusStream();
+    showToast('Image ready — press Ctrl+V in your chat!');
     return;
   }
 
-  // Videos, PDFs, ZIPs, or multiple files -> upload to File Vault & load as X11 file URIs!
+  // Videos, PDFs, ZIPs, or multiple files -> upload to File Vault & load as X11 file URIs
   const uploaded = await uploadFiles(filesArr, false);
   if (uploaded && uploaded.length > 0) {
     await apiJson('/api/clipboard/files', {
       method: 'POST',
       body: JSON.stringify({ paths: uploaded.map((f) => f.path) }),
     });
-    if (autoPaste) sendRemoteCtrlV();
-    showToast(`Uploaded ${uploaded.length} file(s) & pasted into Tabby (also in Shared Files/Uploads)`);
+    focusStream();
+    showToast(`Uploaded ${uploaded.length} file(s) — press Ctrl+V in your chat (also in Shared Files/Uploads)`);
   }
 }
 
@@ -225,56 +212,6 @@ async function pullRemoteClipboardToLocal(showNotifications = false) {
   }
 }
 
-async function handleSeamlessLocalToRemotePaste() {
-  if (state.clipboardSyncBusy) return;
-  state.clipboardSyncBusy = true;
-  try {
-    // Prefer modern Async Clipboard API (supports screenshots, images & full UTF-8 text on HTTPS)
-    if (navigator.clipboard?.read) {
-      try {
-        const items = await navigator.clipboard.read();
-        for (const item of items) {
-          const imgType = item.types.find((t) => t.startsWith('image/'));
-          if (imgType) {
-            const imgBlob = await item.getType(imgType);
-            await pushImageToRemoteClipboard(imgBlob);
-            sendRemoteCtrlV();
-            return;
-          }
-        }
-        for (const item of items) {
-          if (item.types.includes('text/plain')) {
-            const txtBlob = await item.getType('text/plain');
-            const text = await txtBlob.text();
-            if (text) {
-              await pushTextToRemoteClipboard(text);
-            }
-            sendRemoteCtrlV();
-            return;
-          }
-        }
-      } catch {
-        // Permission denied or unsupported -> try readText fallback below
-      }
-    }
-
-    if (navigator.clipboard?.readText) {
-      try {
-        const text = await navigator.clipboard.readText();
-        if (text) {
-          await pushTextToRemoteClipboard(text);
-        }
-      } catch {
-        // Fallback: still send Ctrl+V for in-Tabby copy/paste
-      }
-    }
-
-    sendRemoteCtrlV();
-  } finally {
-    state.clipboardSyncBusy = false;
-  }
-}
-
 function setAuthError(msg) {
   const el = $('auth-error');
   if (!msg) {
@@ -313,7 +250,7 @@ function renderAuthState(auth) {
     setupForm.classList.remove('hidden');
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
-    disconnectVnc();
+    disconnectStream();
     $('setup-username').focus();
     return;
   }
@@ -330,7 +267,7 @@ function renderAuthState(auth) {
     }
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
-    disconnectVnc();
+    disconnectStream();
     disconnectNotificationEvents();
     return;
   }
@@ -342,7 +279,7 @@ function renderAuthState(auth) {
     unlockForm.classList.remove('hidden');
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
-    disconnectVnc();
+    disconnectStream();
     disconnectNotificationEvents();
     $('unlock-secret').focus();
     return;
@@ -353,7 +290,7 @@ function renderAuthState(auth) {
   screen.classList.add('hidden');
   $('dock-anchor').classList.remove('hidden');
   resetIdleTimer();
-  connectVnc();
+  connectStream();
   connectFileEvents();
   connectNotificationEvents();
   updateNotificationPermissionUi();
@@ -376,97 +313,121 @@ function hideConnectBanner() {
   $('connect-banner').classList.add('hidden');
 }
 
-function applyQualityPreset(preset) {
-  if (!state.rfb) return;
-  if (preset === 'fast') {
-    // Optimal for Pangolin WAN tunnels: compact TightJPEG + light zlib prevents TCP buffer bloat
-    state.rfb.qualityLevel = 4;
-    state.rfb.compressionLevel = 2;
-  } else if (preset === 'crisp') {
-    state.rfb.qualityLevel = 8;
-    state.rfb.compressionLevel = 1;
-  } else if (preset === 'saver') {
-    state.rfb.qualityLevel = 2;
-    state.rfb.compressionLevel = 4;
-  } else {
-    state.rfb.qualityLevel = 6;
-    state.rfb.compressionLevel = 2;
+function wireStreamFrameBridge(frame) {
+  try {
+    const win = frame.contentWindow;
+    if (!win || win.__tabbyBridged) return;
+    win.__tabbyBridged = true;
+
+    ['pointerdown', 'keydown', 'wheel'].forEach((evt) => {
+      win.addEventListener(evt, () => resetIdleTimer(), { passive: true });
+    });
+
+    win.addEventListener(
+      'keydown',
+      (e) => {
+        if (!state.auth?.authenticated || state.auth?.locked) return;
+        const mod = e.ctrlKey || e.metaKey;
+        const key = (e.key || '').toLowerCase();
+        if (mod && e.shiftKey && key === 'l') {
+          e.preventDefault();
+          lockWorkspace();
+        } else if (mod && e.shiftKey && key === 'u') {
+          e.preventDefault();
+          if ($('vault-drawer').classList.contains('hidden')) openVaultDrawer();
+          else closeVaultDrawer();
+        }
+      },
+      true
+    );
+
+    // Bridge drag-and-drop over the Selkies iframe directly into Tabby File Vault + X11 clipboard
+    win.addEventListener('dragenter', (e) => {
+      if (!state.auth?.authenticated || state.auth?.locked) return;
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      $('drop-overlay').classList.remove('hidden');
+    });
+    win.addEventListener('dragover', (e) => {
+      if (!state.auth?.authenticated || state.auth?.locked) return;
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+      }
+    });
+    win.addEventListener('drop', async (e) => {
+      $('drop-overlay').classList.add('hidden');
+      if (!state.auth?.authenticated || state.auth?.locked) return;
+      if (e.dataTransfer?.files?.length) {
+        e.preventDefault();
+        try {
+          await uploadAndPushFilesToRemoteClipboard(e.dataTransfer.files);
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      }
+    });
+  } catch {
+    // ignore cross-document errors during navigation
   }
 }
 
-function disconnectVnc() {
+function disconnectStream() {
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
   }
-  if (state.rfb) {
-    try {
-      state.rfb.disconnect();
-    } catch {
-      // ignore disconnect errors
-    }
-    state.rfb = null;
+  state.streamActive = false;
+  const frame = $('stream-frame');
+  if (frame) {
+    frame.onload = null;
+    frame.src = 'about:blank';
   }
-  $('vnc-screen').textContent = '';
 }
 
-function connectVnc() {
-  if (state.rfb) return;
+function connectStream() {
+  if (state.streamActive) return;
   if (!state.auth || !state.auth.authenticated || state.auth.locked) return;
 
-  const target = $('vnc-screen');
-  target.textContent = '';
+  const frame = $('stream-frame');
+  state.streamActive = true;
   setStatusDot('connecting');
   showConnectBanner(
-    'Connecting to your workspace…',
-    'Restoring your live Telegram, WhatsApp, Gmail, SMS, Discord & Home Assistant session.'
+    'Connecting to your 60fps workspace…',
+    'Starting Selkies H.264 video & audio stream for your live Telegram, WhatsApp, Gmail, SMS, Discord & Home Assistant session.'
   );
 
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${proto}//${window.location.host}/vnc/ws`;
+  frame.onload = () => {
+    if (!state.streamActive) return;
+    let bodyText = '';
+    try {
+      bodyText = frame.contentDocument?.body?.textContent || '';
+    } catch {
+      bodyText = '';
+    }
 
-  const rfb = new RFB(target, wsUrl, {
-    wsProtocols: ['binary'],
-  });
-  rfb.scaleViewport = true;
-  rfb.resizeSession = true;
-  rfb.clipViewport = false;
-  rfb.showDotCursor = false;
-  rfb.background = '#0a0d12';
-  applyQualityPreset($('quality-select').value);
+    // Retry smoothly if Selkies is still finishing container startup (gateway 503 placeholder)
+    if (bodyText.includes('Starting 60fps Selkies display engine')) {
+      state.reconnectAttempt += 1;
+      const delayMs = Math.min(5_000, 1200 + state.reconnectAttempt * 400);
+      showConnectBanner(
+        'Starting 60fps display engine…',
+        'Warming up Selkies video & audio — connecting automatically in a moment.',
+        state.reconnectAttempt > 6
+      );
+      state.reconnectTimer = setTimeout(() => {
+        if (!state.streamActive) return;
+        frame.src = `/stream/?t=${Date.now()}`;
+      }, delayMs);
+      return;
+    }
 
-  rfb.addEventListener('connect', () => {
     state.reconnectAttempt = 0;
     setStatusDot('connected');
     hideConnectBanner();
-    rfb.focus();
-  });
+    wireStreamFrameBridge(frame);
+    focusStream();
+  };
 
-  rfb.addEventListener('disconnect', (e) => {
-    state.rfb = null;
-    if (!state.auth || !state.auth.authenticated || state.auth.locked) {
-      return;
-    }
-    setStatusDot('error');
-    const clean = Boolean(e.detail?.clean);
-    state.reconnectAttempt += 1;
-    const delayMs = Math.min(10_000, 1200 * state.reconnectAttempt);
-    showConnectBanner(
-      clean ? 'Workspace display restarted' : 'Connection interrupted',
-      `Reconnecting automatically in ${Math.round(delayMs / 1000)}s…`,
-      true
-    );
-    state.reconnectTimer = setTimeout(() => {
-      connectVnc();
-    }, delayMs);
-  });
-
-  rfb.addEventListener('clipboard', () => {
-    // Pull full UTF-8 text or PNG image from X11 clipboard via gateway bridge
-    setTimeout(() => pullRemoteClipboardToLocal(false), 120);
-  });
-
-  state.rfb = rfb;
+  frame.src = '/stream/';
 }
 
 // Idle Auto-Lock
@@ -631,8 +592,8 @@ function renderFilesList(items) {
           body: JSON.stringify({ paths: [item.path] }),
         });
         closeVaultDrawer();
-        setTimeout(() => sendRemoteCtrlV(), 120);
-        showToast(`Loaded "${item.name}" — pasted into active chat!`);
+        focusStream();
+        showToast(`Loaded "${item.name}" — press Ctrl+V in your chat!`);
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -757,7 +718,7 @@ function openVaultDrawer() {
 function closeVaultDrawer() {
   $('vault-backdrop').classList.add('hidden');
   $('vault-drawer').classList.add('hidden');
-  state.rfb?.focus();
+  focusStream();
 }
 
 function openShareModal(fileItem) {
@@ -851,11 +812,6 @@ document.querySelectorAll('.tab-chip').forEach((btn) => {
   });
 });
 
-$('quality-select').addEventListener('change', (e) => {
-  applyQualityPreset(e.target.value);
-  showToast(`Stream quality set to ${e.target.options[e.target.selectedIndex].text}`);
-});
-
 $('fullscreen-btn').addEventListener('click', () => {
   if (!document.fullscreenElement) {
     document.documentElement.requestFullscreen?.().catch(() => {});
@@ -866,8 +822,8 @@ $('fullscreen-btn').addEventListener('click', () => {
 
 $('lock-btn').addEventListener('click', lockWorkspace);
 $('reconnect-btn').addEventListener('click', () => {
-  disconnectVnc();
-  connectVnc();
+  disconnectStream();
+  connectStream();
 });
 
 // Clipboard Modal
@@ -877,7 +833,7 @@ $('open-clipboard-btn').addEventListener('click', async () => {
 });
 $('close-clipboard-btn').addEventListener('click', () => {
   $('clipboard-modal').classList.add('hidden');
-  state.rfb?.focus();
+  focusStream();
 });
 $('pull-remote-btn').addEventListener('click', () => pullRemoteClipboardToLocal(true));
 $('push-remote-btn').addEventListener('click', async () => {
@@ -886,7 +842,7 @@ $('push-remote-btn').addEventListener('click', async () => {
     await pushTextToRemoteClipboard(text);
     showToast('Clipboard pushed to Tabby — press Ctrl+V inside your app!');
     $('clipboard-modal').classList.add('hidden');
-    state.rfb?.focus();
+    focusStream();
   } catch (err) {
     showToast(err.message, 'error');
   }
@@ -917,9 +873,8 @@ $('clipboard-text').addEventListener('paste', async (e) => {
   if (files && files.length > 0) {
     e.preventDefault();
     try {
-      await uploadAndPushFilesToRemoteClipboard(files, false);
+      await uploadAndPushFilesToRemoteClipboard(files);
       $('clipboard-modal').classList.add('hidden');
-      setTimeout(() => sendRemoteCtrlV(), 100);
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -1037,8 +992,7 @@ window.addEventListener('drop', async (e) => {
   if (e.dataTransfer?.files?.length) {
     e.preventDefault();
     try {
-      await uploadAndPushFilesToRemoteClipboard(e.dataTransfer.files, false);
-      showToast('Files uploaded to Shared Files/Uploads & ready to Ctrl+V into any chat!');
+      await uploadAndPushFilesToRemoteClipboard(e.dataTransfer.files);
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -1052,14 +1006,14 @@ window.addEventListener('paste', async (e) => {
   if (files && files.length > 0) {
     e.preventDefault();
     try {
-      await uploadAndPushFilesToRemoteClipboard(files, true);
+      await uploadAndPushFilesToRemoteClipboard(files);
     } catch (err) {
       showToast(err.message, 'error');
     }
   }
 });
 
-// Seamless Ctrl+V (Local -> Tabby) & Ctrl+C (Tabby -> Local) + Portal Shortcuts
+// Portal Shortcuts (Selkies handles native two-way text & image clipboard directly inside the stream)
 window.addEventListener(
   'keydown',
   (e) => {
@@ -1076,29 +1030,10 @@ window.addEventListener(
       e.preventDefault();
       if ($('vault-drawer').classList.contains('hidden')) openVaultDrawer();
       else closeVaultDrawer();
-      return;
-    }
-
-    // Intercept Ctrl+V / Cmd+V on the VNC canvas so text, screenshots & images sync BEFORE pasting!
-    if (mod && !e.shiftKey && !e.altKey && key === 'v' && isWorkspaceInteractive()) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      handleSeamlessLocalToRemotePaste();
     }
   },
   true
 );
-
-// After Ctrl+C / Ctrl+X inside Tabby, pull UTF-8 text or PNG image straight to local device clipboard!
-window.addEventListener('keyup', (e) => {
-  const mod = e.ctrlKey || e.metaKey;
-  const key = e.key.toLowerCase();
-  if ((key === 'c' || key === 'x') && (mod || isWorkspaceInteractive())) {
-    if (state.auth?.authenticated && !state.auth?.locked) {
-      setTimeout(() => pullRemoteClipboardToLocal(false), 180);
-    }
-  }
-});
 
 // --- Windows OS Notifications & Incoming SMS / MFA Code Quick-Copy Popups ---
 function disconnectNotificationEvents() {
@@ -1319,7 +1254,7 @@ $('open-alerts-btn').addEventListener('click', () => {
 });
 $('close-alerts-btn').addEventListener('click', () => {
   $('alerts-modal').classList.add('hidden');
-  state.rfb?.focus();
+  focusStream();
 });
 $('enable-os-notif-btn').addEventListener('click', async () => {
   if (!('Notification' in window)) return;

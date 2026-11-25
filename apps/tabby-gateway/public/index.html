@@ -78,13 +78,18 @@
 
     <!-- Full-Bleed Workspace Stage -->
     <main class="workspace-stage">
-      <div id="vnc-screen"></div>
+      <iframe
+        id="stream-frame"
+        class="stream-frame"
+        title="Tabby Workspace"
+        allow="clipboard-read; clipboard-write; microphone; camera; fullscreen; autoplay; display-capture"
+      ></iframe>
 
       <div id="connect-banner" class="connect-banner hidden">
         <div class="spinner" id="connect-spinner"></div>
         <h2 id="connect-title">Connecting to your workspace…</h2>
         <p id="connect-detail" class="connect-detail">
-          Restoring your live Telegram, WhatsApp, Gmail, SMS, Discord & Home Assistant session.
+          Restoring your live Telegram, WhatsApp, Gmail, SMS, Discord &amp; Home Assistant session.
         </p>
         <button id="reconnect-btn" class="btn btn-secondary hidden">Reconnect Now</button>
       </div>
@@ -98,7 +103,7 @@
           <span id="dock-user-label">Tabby</span>
         </button>
         <div class="dock-divider"></div>
-        <button id="open-vault-btn" class="dock-btn highlight" title="Open File Vault & Quick Share">
+        <button id="open-vault-btn" class="dock-btn highlight" title="Open File Vault &amp; Quick Share">
           <span>Files</span>
           <span class="dock-label">Vault</span>
         </button>
@@ -108,12 +113,6 @@
         <button id="open-alerts-btn" class="dock-btn" title="Windows notifications &amp; recent SMS/MFA codes">
           <span id="alerts-btn-label">Alerts</span>
         </button>
-        <select id="quality-select" class="dock-select" aria-label="Stream quality" title="Stream quality">
-          <option value="fast" selected>Fast &amp; Smooth</option>
-          <option value="balanced">Balanced</option>
-          <option value="crisp">Crisp HD</option>
-          <option value="saver">Data Saver</option>
-        </select>
         <button id="fullscreen-btn" class="dock-btn" title="Toggle fullscreen">
           <span class="dock-label">Fullscreen</span>
         </button>

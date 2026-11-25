@@ -22,7 +22,9 @@ EOF
 # Symlink standard ~/Downloads to shared-files/Downloads
 ln -sfn "${TABBY_DATA_DIR}/shared-files/Downloads" /home/tabby/Downloads
 
-# Clean any stale X11 lock files from ungraceful container stops
-rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 || true
+# Clean any stale X11 or PulseAudio runtime files from ungraceful container stops
+rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /tmp/pulse/native || true
+mkdir -p /tmp/pulse /tmp/runtime-tabby
+chmod 700 /tmp/runtime-tabby
 
 exec /usr/bin/supervisord -c /app/docker/supervisord.conf

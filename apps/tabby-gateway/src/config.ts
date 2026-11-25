@@ -17,6 +17,8 @@ export interface GatewayConfig {
   idleLockMinutes: number;
   vncHost: string;
   vncPort: number;
+  selkiesHost: string;
+  selkiesPort: number;
   maxVncConnectionsPerUser: number;
 }
 
@@ -51,6 +53,8 @@ export function loadGatewayConfig(overrides: Partial<GatewayConfig> = {}): Gatew
       overrides.idleLockMinutes ?? Math.max(0, Number(process.env.TABBY_IDLE_LOCK_MINUTES ?? 60) || 0),
     vncHost: overrides.vncHost ?? process.env.TABBY_VNC_HOST ?? '127.0.0.1',
     vncPort: overrides.vncPort ?? Number(process.env.TABBY_VNC_PORT ?? 5901),
-    maxVncConnectionsPerUser: overrides.maxVncConnectionsPerUser ?? 8,
+    selkiesHost: overrides.selkiesHost ?? process.env.TABBY_SELKIES_HOST ?? '127.0.0.1',
+    selkiesPort: overrides.selkiesPort ?? Number(process.env.TABBY_SELKIES_PORT ?? 8081),
+    maxVncConnectionsPerUser: overrides.maxVncConnectionsPerUser ?? 12,
   };
 }

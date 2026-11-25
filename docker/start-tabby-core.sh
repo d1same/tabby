@@ -5,8 +5,10 @@ export DISPLAY="${DISPLAY:-:1}"
 export TABBY_DATA_DIR="${TABBY_DATA_DIR:-/data}"
 export TABBY_DOCKER=1
 export HOME="${HOME:-/home/tabby}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-tabby}"
+export PULSE_SERVER="${PULSE_SERVER:-unix:/tmp/pulse/native}"
 
-# Wait until Xtigervnc socket is ready
+# Wait until Xvfb socket is ready
 for _ in $(seq 1 40); do
   if [ -S /tmp/.X11-unix/X1 ]; then
     break

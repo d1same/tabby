@@ -1,10 +1,11 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { extractOtpCode } from '../src/notifications.js';
 import { createGatewayServer, type GatewayInstance } from '../src/server.js';
 
@@ -297,7 +298,7 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     assert.equal((await fetch(`${started.baseUrl}/api/public/share/${share.token}`)).status, 404);
   });
 
-  it('serves strict CSP headers, vendored noVNC ES module, share.js, and PWA manifest', async () => {
+  it('serves strict CSP headers (frame-src/manifest-src), share.js, PWA manifest, and valid portal DOM IDs', async () => {
     const started = await startTestGateway({ authMode: 'hybrid' });
     gw = started.gw;
     dir = started.dir;
@@ -306,13 +307,11 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     assert.equal(indexRes.status, 200);
     const csp = indexRes.headers.get('content-security-policy') || '';
     assert.ok(csp.includes("script-src 'self'"));
+    assert.ok(csp.includes("frame-src 'self'"));
+    assert.ok(csp.includes("manifest-src 'self'"));
     assert.ok(!csp.includes('unsafe-inline'));
     assert.equal(indexRes.headers.get('x-frame-options'), 'DENY');
     assert.equal(indexRes.headers.get('x-content-type-options'), 'nosniff');
-
-    const novncRes = await fetch(`${started.baseUrl}/vendor/novnc/core/rfb.js`);
-    assert.equal(novncRes.status, 200);
-    assert.ok((await novncRes.text()).includes('class RFB'));
 
     const shareJsRes = await fetch(`${started.baseUrl}/share.js`);
     assert.equal(shareJsRes.status, 200);
@@ -326,9 +325,84 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     assert.equal(appJsRes.status, 200);
     const appJsSrc = await appJsRes.text();
     const indexHtml = await (await fetch(`${started.baseUrl}/`)).text();
+    assert.ok(indexHtml.includes('id="stream-frame"'));
     const referencedIds = [...new Set([...appJsSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))];
     const missingIds = referencedIds.filter((id) => !indexHtml.includes(`id="${id}"`));
     assert.deepEqual(missingIds, [], `app.js references missing HTML element IDs: ${missingIds.join(', ')}`);
+  });
+
+  it('guards Selkies /stream/* HTTP & WebSocket proxy with auth, CSWSH Origin checks, loopback Origin normalization, and lock teardown', async () => {
+    let seenCookieHeader: string | undefined;
+    let seenWsOrigin: string | undefined;
+
+    const dummySelkies = http.createServer((req, res) => {
+      seenCookieHeader = req.headers.cookie;
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body>Selkies OK</body></html>');
+    });
+    const dummyWss = new WebSocketServer({ server: dummySelkies });
+    dummyWss.on('connection', (ws, req) => {
+      seenWsOrigin = req.headers.origin;
+      ws.send('selkies-ready');
+    });
+
+    await new Promise<void>((resolve) => dummySelkies.listen(0, '127.0.0.1', () => resolve()));
+    const selkiesPort = (dummySelkies.address() as AddressInfo).port;
+
+    try {
+      const started = await startTestGateway({ authMode: 'hybrid', selkiesPort });
+      gw = started.gw;
+      dir = started.dir;
+
+      // Unauthenticated HTTP /stream/ rejected
+      assert.equal((await fetch(`${started.baseUrl}/stream/`)).status, 401);
+
+      const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'SuperSecretPassword123!' }),
+      });
+      const cookie = extractCookie(setupRes);
+
+      // Authenticated HTTP /stream/ proxied with SAMEORIGIN framing and stripped Cookie
+      const streamRes = await fetch(`${started.baseUrl}/stream/`, { headers: { Cookie: cookie } });
+      assert.equal(streamRes.status, 200);
+      assert.equal(streamRes.headers.get('x-frame-options'), 'SAMEORIGIN');
+      assert.ok((streamRes.headers.get('content-security-policy') || '').includes("frame-ancestors 'self'"));
+      assert.equal(seenCookieHeader, undefined, 'Tabby session cookie must never leak to internal Selkies');
+      assert.ok((await streamRes.text()).includes('Selkies OK'));
+
+      // CSWSH: cross-origin WebSocket upgrade on /stream/websockets MUST be rejected
+      await assert.rejects(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const ws = new WebSocket(`${started.baseUrl.replace('http', 'ws')}/stream/websockets`, {
+              headers: { Cookie: cookie, Origin: 'https://evil.attacker.example' },
+            });
+            ws.on('open', () => resolve());
+            ws.on('error', (err) => reject(err));
+          })
+      );
+
+      // Valid same-origin WebSocket connects, receives data with loopback-normalized Origin, and drops on lock
+      const received = await new Promise<string>((resolve, reject) => {
+        const ws = new WebSocket(`${started.baseUrl.replace('http', 'ws')}/stream/websockets`, {
+          headers: { Cookie: cookie, Origin: started.baseUrl },
+        });
+        let msg = '';
+        ws.on('error', reject);
+        ws.once('message', async (data) => {
+          msg = data.toString();
+          await fetch(`${started.baseUrl}/api/auth/lock`, { method: 'POST', headers: { Cookie: cookie } });
+        });
+        ws.once('close', () => resolve(msg));
+      });
+      assert.equal(received, 'selkies-ready');
+      assert.equal(seenWsOrigin, `http://127.0.0.1:${selkiesPort}`);
+    } finally {
+      await new Promise<void>((resolve) => dummyWss.close(() => resolve()));
+      await new Promise<void>((resolve) => dummySelkies.close(() => resolve()));
+    }
   });
 
   it('guards /api/clipboard endpoints with auth, PNG magic-byte validation, and File Vault containment', async () => {

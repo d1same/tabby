@@ -5,14 +5,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TABBY_DISPLAY_RESOLUTION=1600x960 \
     TABBY_GATEWAY_PORT=8080
 
-# Install Xtigervnc, Openbox, Supervisord, Electron runtime libraries, and full Emoji + Latin fonts
+# Install Xvfb, PulseAudio, Openbox, Supervisord, VA-API drivers, Electron runtime libraries, and full Emoji + Latin fonts
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    tigervnc-standalone-server \
+    xvfb \
+    pulseaudio \
+    pulseaudio-utils \
+    libasound2-plugins \
+    libva2 \
+    mesa-va-drivers \
     openbox \
     supervisor \
     dbus-x11 \
     xclip \
-    autocutsel \
     x11-xserver-utils \
     curl \
     ca-certificates \
@@ -34,16 +38,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxss1 \
     libxtst6 \
     libxshmfence1 \
+    && ( [ "$(dpkg --print-architecture)" != "amd64" ] || apt-get install -y --no-install-recommends intel-media-va-driver || true ) \
+    && ARCH="$(dpkg --print-architecture)" \
+    && DEB="selkies-2.2.1-debianbookworm-${ARCH}.deb" \
+    && case "${ARCH}" in \
+         amd64) EXPECTED_SHA256="c4f3330e9774afd8975a812df4f701cd3cf5f58c7481dfbe12b4cbda49f3a753" ;; \
+         arm64) EXPECTED_SHA256="dfa4517d5eef9ae10105360af58ca7d1c65a72c09e704554542a6e13013ab7e5" ;; \
+         *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "https://github.com/selkies-project/selkies/releases/download/2.2.1/${DEB}" -o "/tmp/${DEB}" \
+    && echo "${EXPECTED_SHA256}  /tmp/${DEB}" | sha256sum -c - \
+    && apt-get install -y --no-install-recommends "/tmp/${DEB}" \
+    && rm -f "/tmp/${DEB}" \
     && rm -rf /var/lib/apt/lists/*
 
-# Silence ALSA soundcard errors inside headless Docker containers
-RUN printf 'pcm.!default {\n  type null\n}\nctl.!default {\n  type null\n}\n' > /etc/asound.conf
+# Route ALSA audio to PulseAudio so Electron apps stream audio & mic over Selkies Opus
+RUN printf 'pcm.!default {\n  type pulse\n}\nctl.!default {\n  type pulse\n}\n' > /etc/asound.conf
 
-# Create non-root tabby user and X11 socket directory
+# Create non-root tabby user, X11 socket directory, and PulseAudio runtime directories
 RUN useradd -m -s /bin/bash -u 1001 tabby && \
-    mkdir -p /app /data /tmp/.X11-unix && \
+    mkdir -p /app /data /tmp/.X11-unix /tmp/pulse /tmp/runtime-tabby && \
     chmod 1777 /tmp/.X11-unix && \
-    chown -R tabby:tabby /app /data
+    chmod 700 /tmp/runtime-tabby && \
+    chown -R tabby:tabby /app /data /tmp/pulse /tmp/runtime-tabby
 
 WORKDIR /app
 
@@ -66,7 +83,7 @@ COPY docker ./docker
 
 RUN npm run build:docker && \
     mkdir -p /data/profiles /data/config /data/shared-files/Uploads /data/shared-files/Downloads && \
-    chmod +x /app/docker/entrypoint.sh /app/docker/start-tabby-core.sh && \
+    chmod +x /app/docker/entrypoint.sh /app/docker/start-selkies.sh /app/docker/start-tabby-core.sh && \
     chown -R tabby:tabby /app /data
 
 USER tabby
