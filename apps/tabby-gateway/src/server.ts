@@ -11,6 +11,7 @@ import { AuthManager } from './auth.js';
 import { X11ClipboardBridge, MAX_CLIPBOARD_IMAGE_BYTES } from './clipboard.js';
 import { loadGatewayConfig, type GatewayConfig } from './config.js';
 import { FileVaultManager } from './files.js';
+import { FilePickerHub } from './filePicker.js';
 import { NotificationHub, type IncomingNotificationEvent } from './notifications.js';
 import { createSelkiesProxy } from './selkiesProxy.js';
 import { ShareManager } from './shares.js';
@@ -28,6 +29,7 @@ export interface GatewayInstance {
   files: FileVaultManager;
   shares: ShareManager;
   notifications: NotificationHub;
+  filePicker: FilePickerHub;
   close: () => Promise<void>;
 }
 
@@ -69,6 +71,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   const files = new FileVaultManager(config.filesDir);
   const shares = new ShareManager(config.configDir);
   const notifications = new NotificationHub();
+  const filePicker = new FilePickerHub();
   const clipboardBridge = new X11ClipboardBridge(process.env.DISPLAY || ':1');
 
   const app = express();
@@ -333,6 +336,10 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       res.write(`event: files\ndata: ${JSON.stringify({ updatedAt: Date.now() })}\n\n`);
     };
 
+    const unsubscribePicker = filePicker.subscribe((evt) => {
+      res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt.data)}\n\n`);
+    });
+
     const heartbeat = setInterval(() => {
       res.write(': heartbeat\n\n');
     }, 25_000);
@@ -341,6 +348,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     req.on('close', () => {
       clearInterval(heartbeat);
       files.off('changed', sendUpdate);
+      unsubscribePicker();
     });
   });
 
@@ -496,6 +504,91 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Rename failed' });
     }
+  });
+
+  // --- Local-Computer File Picker & Auto-Download Bridge ---
+  // Internal loopback-only endpoint invoked by tabby-core when a web app opens a file chooser
+  app.post('/api/file-picker/request', async (req, res) => {
+    if (!auth.isInternalRequest(req)) {
+      res.status(403).json({ error: 'Internal loopback token required' });
+      return;
+    }
+    res.setTimeout(310_000);
+    const body = (req.body ?? {}) as {
+      serviceId?: string;
+      serviceName?: string;
+      multiple?: boolean;
+      accept?: string;
+    };
+    const result = await filePicker.requestFiles({
+      serviceId: body.serviceId,
+      serviceName: body.serviceName,
+      multiple: Boolean(body.multiple),
+      accept: body.accept,
+    });
+    if (!res.headersSent) {
+      res.json(result);
+    }
+  });
+
+  // Internal loopback-only endpoint invoked by tabby-core when a remote app finishes downloading a file
+  app.post('/api/file-picker/download-ready', (req, res) => {
+    if (!auth.isInternalRequest(req)) {
+      res.status(403).json({ error: 'Internal loopback token required' });
+      return;
+    }
+    const { path: relPath } = (req.body ?? {}) as { path?: string };
+    if (!relPath || typeof relPath !== 'string') {
+      res.status(400).json({ error: 'Missing path' });
+      return;
+    }
+    try {
+      const info = files.getFileInfo(relPath);
+      if (!info) {
+        res.status(404).json({ error: 'Downloaded file not found' });
+        return;
+      }
+      filePicker.emitDownloadReady({
+        fileName: info.item.name,
+        path: info.item.path,
+        size: info.item.size,
+      });
+      res.status(202).json({ ok: true });
+    } catch {
+      res.status(400).json({ error: 'Invalid file path' });
+    }
+  });
+
+  app.post('/api/file-picker/:id/resolve', requireAuth, (req, res) => {
+    const requestId = String(req.params.id ?? '');
+    if (!filePicker.hasPending(requestId)) {
+      res.status(404).json({ error: 'File picker request expired or already completed' });
+      return;
+    }
+    const { paths } = (req.body ?? {}) as { paths?: string[] };
+    if (!Array.isArray(paths) || paths.length === 0 || paths.length > 25) {
+      res.status(400).json({ error: 'Provide between 1 and 25 valid uploaded file paths' });
+      return;
+    }
+    try {
+      const verifiedRelPaths: string[] = [];
+      for (const rel of paths) {
+        if (typeof rel !== 'string') throw new Error('Invalid path');
+        const info = files.getFileInfo(rel);
+        if (!info) throw new Error('Uploaded file not found');
+        verifiedRelPaths.push(info.item.path);
+      }
+      filePicker.resolveRequest(requestId, verifiedRelPaths);
+      res.json({ ok: true, count: verifiedRelPaths.length });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid file paths' });
+    }
+  });
+
+  app.post('/api/file-picker/:id/cancel', requireAuth, (req, res) => {
+    const requestId = String(req.params.id ?? '');
+    filePicker.cancelRequest(requestId, 'user-cancelled');
+    res.json({ ok: true });
   });
 
   // --- Expiring Share Link Routes ---
@@ -766,6 +859,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   const { wss, closeAll } = attachVncWebSocketProxy(server, config, auth);
 
   const close = async () => {
+    filePicker.closeAll();
     selkiesProxy.closeAll();
     closeAll();
     files.close();
@@ -773,5 +867,5 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     await new Promise<void>((resolve) => server.close(() => resolve()));
   };
 
-  return { app, server, config, auth, files, shares, notifications, close };
+  return { app, server, config, auth, files, shares, notifications, filePicker, close };
 }

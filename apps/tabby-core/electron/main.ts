@@ -333,6 +333,17 @@ function configurePartitionSession(partition: string): Electron.Session {
           fileName: path.basename(dest),
           path: rel,
         });
+        if (process.env.TABBY_DOCKER === '1') {
+          const token = readInternalToken();
+          fetch(`${GATEWAY_INTERNAL_URL}/api/file-picker/download-ready`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { 'x-tabby-internal-token': token } : {}),
+            },
+            body: JSON.stringify({ path: rel }),
+          }).catch(() => {});
+        }
       }
     });
   });
@@ -423,6 +434,99 @@ function openPopupWindow(url: string, partition: string): void {
   popup.loadURL(url, { userAgent: initialUa });
 }
 
+/**
+ * Intercepts <input type="file"> dialogs inside Docker via Chromium DevTools Protocol
+ * so clicking Attach/Upload in WhatsApp, Telegram, Discord, Gmail, or SMS opens the
+ * user's OWN computer's File Explorer instead of a Linux VM dialog.
+ */
+function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstance): void {
+  if (process.env.TABBY_DOCKER !== '1') return;
+
+  const enableInterception = async () => {
+    if (wc.isDestroyed()) return;
+    try {
+      if (!wc.debugger.isAttached()) {
+        wc.debugger.attach('1.3');
+      }
+      await wc.debugger.sendCommand('Page.enable');
+      await wc.debugger.sendCommand('Page.setInterceptFileChooserDialog', { enabled: true });
+    } catch {
+      // ignore if view closed during startup
+    }
+  };
+
+  wc.debugger.on('message', async (_event, method, params) => {
+    if (method !== 'Page.fileChooserOpened') return;
+    const backendNodeId = typeof params?.backendNodeId === 'number' ? params.backendNodeId : undefined;
+    if (backendNodeId === undefined) return;
+    const multiple = params?.mode === 'selectMultiple';
+
+    // Best-effort read of the <input accept="..."> attribute for native OS file filters
+    let accept = '';
+    try {
+      const desc = (await wc.debugger.sendCommand('DOM.describeNode', { backendNodeId })) as {
+        node?: { attributes?: string[] };
+      };
+      const attrs = desc?.node?.attributes;
+      if (Array.isArray(attrs)) {
+        for (let i = 0; i + 1 < attrs.length; i += 2) {
+          if (attrs[i]?.toLowerCase() === 'accept') {
+            accept = String(attrs[i + 1] || '');
+            break;
+          }
+        }
+      }
+    } catch {
+      // accept filter is optional
+    }
+
+    try {
+      const token = readInternalToken();
+      const res = await fetch(`${GATEWAY_INTERNAL_URL}/api/file-picker/request`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'x-tabby-internal-token': token } : {}),
+        },
+        body: JSON.stringify({
+          serviceId: service.id,
+          serviceName: service.name,
+          multiple,
+          accept,
+        }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { cancelled?: boolean; paths?: string[] };
+      if (data.cancelled || !Array.isArray(data.paths) || data.paths.length === 0) return;
+
+      // Containment check: only ever inject verified files inside FILES_DIR
+      const rootPrefix = FILES_DIR.endsWith(path.sep) ? FILES_DIR : `${FILES_DIR}${path.sep}`;
+      const absPaths: string[] = [];
+      for (const rel of data.paths) {
+        if (typeof rel !== 'string') continue;
+        const resolved = path.resolve(FILES_DIR, rel);
+        if (resolved.startsWith(rootPrefix) && fs.existsSync(resolved)) {
+          absPaths.push(resolved);
+        }
+      }
+
+      if (absPaths.length > 0 && !wc.isDestroyed() && wc.debugger.isAttached()) {
+        await wc.debugger.sendCommand('DOM.setFileInputFiles', {
+          files: absPaths,
+          backendNodeId,
+        });
+      }
+    } catch {
+      // ignore cancelled/disconnected requests
+    }
+  });
+
+  void enableInterception();
+  wc.on('did-finish-load', () => {
+    void enableInterception();
+  });
+}
+
 function ensureServiceView(service: ServiceInstance): WebContentsView {
   const existing = serviceViews.get(service.id);
   if (existing) return existing;
@@ -446,6 +550,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
   syncWebContentsUserAgent(wc, service.url, service.sessionPartition);
   wc.setAudioMuted(service.muted);
   wc.setZoomFactor(service.zoomFactor || 1);
+  attachRemoteFilePicker(wc, service);
 
   webContentsToServiceId.set(wc.id, service.id);
   const status = getOrCreateRuntimeStatus(service);

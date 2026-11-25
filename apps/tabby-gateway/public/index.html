@@ -145,8 +145,13 @@
       <div class="drawer-body">
         <label class="upload-zone" for="vault-file-input">
           <strong>Click to upload or drop files anywhere</strong>
-          <span>Attach immediately inside WhatsApp, Telegram, Discord, Gmail & Android SMS</span>
+          <span>Attach immediately inside WhatsApp, Telegram, Discord, Gmail &amp; Android SMS</span>
           <input id="vault-file-input" type="file" multiple class="hidden" />
+        </label>
+
+        <label class="alerts-check vault-auto-dl">
+          <input id="auto-download-toggle" type="checkbox" checked />
+          Auto-save remote downloads straight to this computer
         </label>
 
         <div class="vault-tabs">
@@ -299,6 +304,33 @@
           <button id="clear-alerts-btn" class="btn btn-ghost btn-sm">Clear</button>
         </div>
         <div id="alerts-history-list" class="file-list"></div>
+      </div>
+    </div>
+
+    <!-- Seamless Local-Computer File Picker Bridge Modal -->
+    <div id="local-picker-modal" class="modal-overlay hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="local-picker-title">Choose File from Your Computer</h3>
+          <button id="cancel-local-picker-btn" class="btn btn-ghost btn-sm">Cancel</button>
+        </div>
+        <p id="local-picker-desc" class="auth-desc share-file-label">
+          Select a file on your computer to attach directly into your app.
+        </p>
+        <input id="local-picker-input" type="file" class="hidden" />
+        <div id="local-picker-dropzone" class="upload-zone">
+          <strong id="local-picker-browse-label">Browse This Computer or Drop Files Here</strong>
+          <span>Files upload securely and attach directly — no VM file dialog needed.</span>
+        </div>
+        <div id="local-picker-progress-wrap" class="picker-progress-wrap hidden">
+          <div id="local-picker-progress-label" class="picker-progress-label">Uploading…</div>
+          <div class="picker-progress-track">
+            <div id="local-picker-progress-bar" class="picker-progress-bar"></div>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="local-picker-browse-btn" class="btn btn-primary">Browse This Computer</button>
+        </div>
       </div>
     </div>
 

@@ -10,6 +10,8 @@ const state = {
   vaultEventSource: null,
   notifEventSource: null,
   autoCopyMfa: localStorage.getItem('tabby_auto_copy_mfa') !== 'false',
+  autoDownloadToPc: localStorage.getItem('tabby_auto_download_pc') !== 'false',
+  activePicker: null,
   shareTargetPath: null,
   lastRemoteClipboard: '',
   lastRemoteImageBlob: null,
@@ -75,6 +77,7 @@ function isWorkspaceInteractive() {
   if (!$('share-modal').classList.contains('hidden')) return false;
   if (!$('security-modal').classList.contains('hidden')) return false;
   if (!$('alerts-modal').classList.contains('hidden')) return false;
+  if (!$('local-picker-modal').classList.contains('hidden')) return false;
   return !isPortalInputFocused();
 }
 
@@ -268,6 +271,7 @@ function renderAuthState(auth) {
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
     disconnectStream();
+    disconnectFileEvents();
     disconnectNotificationEvents();
     return;
   }
@@ -280,6 +284,7 @@ function renderAuthState(auth) {
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
     disconnectStream();
+    disconnectFileEvents();
     disconnectNotificationEvents();
     $('unlock-secret').focus();
     return;
@@ -521,13 +526,176 @@ async function refreshUsersList() {
   }
 }
 
-// File Vault Logic
+// File Vault & Local-Computer File Picker / Auto-Download Bridge
+function closeLocalPickerUi() {
+  state.activePicker = null;
+  $('local-picker-modal').classList.add('hidden');
+  $('local-picker-progress-wrap').classList.add('hidden');
+  $('local-picker-progress-bar').style.width = '0%';
+  $('local-picker-browse-btn').disabled = false;
+}
+
+async function cancelLocalFilePicker() {
+  const active = state.activePicker;
+  closeLocalPickerUi();
+  focusStream();
+  if (active?.requestId) {
+    await apiJson(`/api/file-picker/${encodeURIComponent(active.requestId)}/cancel`, {
+      method: 'POST',
+    }).catch(() => {});
+  }
+}
+
+function uploadFilesWithProgress(fileList, onProgress) {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    for (const file of fileList) {
+      form.append('files', file, file.name);
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/files/upload?folder=Uploads');
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && typeof onProgress === 'function') {
+        onProgress(Math.round((evt.loaded / evt.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      let data = {};
+      try {
+        data = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        data = {};
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data.files || []);
+      } else {
+        reject(new Error(data.error || `Upload failed (${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error while uploading file'));
+    xhr.send(form);
+  });
+}
+
+async function completeLocalFilePicker(fileList) {
+  const active = state.activePicker;
+  if (!active || !fileList || !fileList.length) return;
+  const filesArr = active.multiple ? Array.from(fileList) : [fileList[0]];
+
+  $('local-picker-browse-btn').disabled = true;
+  $('local-picker-progress-wrap').classList.remove('hidden');
+  $('local-picker-progress-bar').style.width = '5%';
+  $('local-picker-progress-label').textContent =
+    filesArr.length === 1 ? `Uploading ${filesArr[0].name}…` : `Uploading ${filesArr.length} files…`;
+
+  try {
+    const uploaded = await uploadFilesWithProgress(filesArr, (pct) => {
+      $('local-picker-progress-bar').style.width = `${Math.max(5, pct)}%`;
+      $('local-picker-progress-label').textContent =
+        pct >= 100 ? `Attaching to ${active.serviceName}…` : `Uploading… ${pct}%`;
+    });
+    if (!uploaded.length) {
+      throw new Error('No files were uploaded');
+    }
+    await apiJson(`/api/file-picker/${encodeURIComponent(active.requestId)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ paths: uploaded.map((f) => f.path) }),
+    });
+    const label = uploaded.length === 1 ? uploaded[0].name : `${uploaded.length} files`;
+    closeLocalPickerUi();
+    focusStream();
+    showToast(`Attached ${label} to ${active.serviceName}!`);
+  } catch (err) {
+    $('local-picker-browse-btn').disabled = false;
+    $('local-picker-progress-wrap').classList.add('hidden');
+    showToast(err.message, 'error');
+  }
+}
+
+function openLocalFilePicker(evt) {
+  if (!state.auth?.authenticated || state.auth?.locked) return;
+  state.activePicker = evt;
+
+  const input = $('local-picker-input');
+  input.multiple = Boolean(evt.multiple);
+  input.accept = evt.accept || '';
+  input.value = '';
+
+  $('local-picker-title').textContent = `Attach ${evt.multiple ? 'Files' : 'File'} to ${evt.serviceName || 'Tabby'}`;
+  $('local-picker-desc').textContent = `Choose ${evt.multiple ? 'one or more files' : 'a file'} directly from your computer — it will upload and attach straight into ${evt.serviceName || 'your app'}.`;
+  $('local-picker-progress-wrap').classList.add('hidden');
+  $('local-picker-progress-bar').style.width = '0%';
+  $('local-picker-browse-btn').disabled = false;
+  $('local-picker-modal').classList.remove('hidden');
+
+  // Immediately invoke native OS File Explorer while user-click activation from the stream iframe is active
+  try {
+    input.click();
+  } catch {
+    // Fallback modal with Browse This Computer button is already visible
+  }
+}
+
+function triggerLocalDownload(evt) {
+  if (!state.auth?.authenticated || state.auth?.locked) return;
+  if (!state.autoDownloadToPc) {
+    showToast(`Downloaded "${evt.fileName}" into File Vault`);
+    return;
+  }
+  const link = document.createElement('a');
+  link.href = `/api/files/download?path=${encodeURIComponent(evt.path)}`;
+  link.download = evt.fileName || '';
+  link.className = 'hidden';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  showToast(`Saved "${evt.fileName}" to your computer!`);
+}
+
+function disconnectFileEvents() {
+  if (state.vaultEventSource) {
+    state.vaultEventSource.close();
+    state.vaultEventSource = null;
+  }
+  closeLocalPickerUi();
+}
+
 function connectFileEvents() {
+  const autoDlToggle = $('auto-download-toggle');
+  if (autoDlToggle) autoDlToggle.checked = state.autoDownloadToPc;
   if (state.vaultEventSource) return;
+
   const es = new EventSource('/api/files/events');
   es.addEventListener('files', () => {
     if (!$('vault-drawer').classList.contains('hidden')) {
       refreshVault();
+    }
+  });
+  es.addEventListener('file-picker', (msg) => {
+    try {
+      const evt = JSON.parse(msg.data);
+      openLocalFilePicker(evt);
+    } catch {
+      // ignore malformed picker event
+    }
+  });
+  es.addEventListener('file-picker-closed', (msg) => {
+    try {
+      const evt = JSON.parse(msg.data);
+      if (state.activePicker?.requestId === evt.requestId) {
+        closeLocalPickerUi();
+      }
+    } catch {
+      // ignore
+    }
+  });
+  es.addEventListener('download-ready', (msg) => {
+    try {
+      const evt = JSON.parse(msg.data);
+      triggerLocalDownload(evt);
+    } catch {
+      // ignore
     }
   });
   es.onerror = () => {
@@ -535,6 +703,48 @@ function connectFileEvents() {
   };
   state.vaultEventSource = es;
 }
+
+$('auto-download-toggle').addEventListener('change', (e) => {
+  state.autoDownloadToPc = Boolean(e.target.checked);
+  localStorage.setItem('tabby_auto_download_pc', String(state.autoDownloadToPc));
+  showToast(
+    state.autoDownloadToPc
+      ? 'Remote downloads will auto-save to your computer'
+      : 'Remote downloads will stay in File Vault until saved'
+  );
+});
+
+$('local-picker-browse-btn').addEventListener('click', () => {
+  $('local-picker-input').click();
+});
+$('local-picker-dropzone').addEventListener('click', () => {
+  if (!$('local-picker-browse-btn').disabled) {
+    $('local-picker-input').click();
+  }
+});
+$('local-picker-dropzone').addEventListener('dragover', (e) => {
+  if (e.dataTransfer?.types?.includes('Files')) {
+    e.preventDefault();
+  }
+});
+$('local-picker-dropzone').addEventListener('drop', (e) => {
+  if (e.dataTransfer?.files?.length) {
+    e.preventDefault();
+    e.stopPropagation();
+    completeLocalFilePicker(e.dataTransfer.files);
+  }
+});
+$('local-picker-input').addEventListener('change', (e) => {
+  if (e.target.files && e.target.files.length > 0) {
+    completeLocalFilePicker(e.target.files);
+  }
+});
+$('local-picker-input').addEventListener('cancel', () => {
+  cancelLocalFilePicker();
+});
+$('cancel-local-picker-btn').addEventListener('click', () => {
+  cancelLocalFilePicker();
+});
 
 async function refreshVault() {
   const list = $('vault-list');

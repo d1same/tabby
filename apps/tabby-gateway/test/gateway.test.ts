@@ -489,4 +489,103 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     assert.equal(recentJson.notifications.length, 1);
     assert.equal(recentJson.notifications[0].otpCode, '654321');
   });
+
+  it('bridges remote file chooser requests to the local browser via SSE and guards internal endpoints', async () => {
+    const started = await startTestGateway({ authMode: 'hybrid' });
+    gw = started.gw;
+    dir = started.dir;
+
+    // External caller cannot trigger file picker or download-ready without internal token
+    assert.equal(
+      (
+        await fetch(`${started.baseUrl}/api/file-picker/request`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serviceName: 'WhatsApp' }),
+        })
+      ).status,
+      403
+    );
+
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'SuperSecretPassword123!' }),
+    });
+    const cookie = extractCookie(setupRes);
+    const internalToken = started.gw.auth.getInternalToken();
+
+    // Open authenticated /api/files/events SSE stream (simulating the user's browser)
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${started.baseUrl}/api/files/events`, {
+      headers: { Cookie: cookie },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Trigger remote file picker request from internal tabby-core
+    const pickerPromise = fetch(`${started.baseUrl}/api/file-picker/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-tabby-internal-token': internalToken },
+      body: JSON.stringify({
+        serviceId: 'svc-whatsapp',
+        serviceName: 'WhatsApp',
+        multiple: true,
+        accept: 'image/*',
+      }),
+    });
+
+    // Read SSE until we get the file-picker event
+    let sseBuf = '';
+    let pickerEvent: { requestId: string; serviceName: string; multiple: boolean; accept: string } | null = null;
+    while (!pickerEvent) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuf += decoder.decode(value, { stream: true });
+      const match = sseBuf.match(/event: file-picker\ndata: (.+)\n/);
+      if (match) {
+        pickerEvent = JSON.parse(match[1]);
+      }
+    }
+    assert.ok(pickerEvent?.requestId);
+    assert.equal(pickerEvent.serviceName, 'WhatsApp');
+    assert.equal(pickerEvent.multiple, true);
+    assert.equal(pickerEvent.accept, 'image/*');
+
+    // Path traversal attempt on /resolve MUST be rejected (400)
+    const badResolve = await fetch(`${started.baseUrl}/api/file-picker/${pickerEvent.requestId}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ paths: ['../../etc/passwd'] }),
+    });
+    assert.equal(badResolve.status, 400);
+
+    // Upload a real file from the user's computer & resolve the pending picker
+    const form = new FormData();
+    form.append('files', new Blob(['fake-image-bytes'], { type: 'image/png' }), 'vacation.png');
+    const uploadRes = await fetch(`${started.baseUrl}/api/files/upload?folder=Uploads`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+      body: form,
+    });
+    assert.equal(uploadRes.status, 201);
+    const { files: uploaded } = await uploadRes.json();
+    assert.equal(uploaded.length, 1);
+
+    const resolveRes = await fetch(`${started.baseUrl}/api/file-picker/${pickerEvent.requestId}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ paths: [uploaded[0].path] }),
+    });
+    assert.equal(resolveRes.status, 200);
+
+    // tabby-core's pending request resolves immediately with the uploaded file path!
+    const pickerResult = await (await pickerPromise).json();
+    assert.equal(pickerResult.cancelled, false);
+    assert.deepEqual(pickerResult.paths, [uploaded[0].path]);
+
+    sseAbort.abort();
+  });
 });
