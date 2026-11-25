@@ -1,0 +1,298 @@
+import type { ServiceInstance, ServicePreset, TabbyWorkspaceState, Workspace } from './types.js';
+
+export const SERVICE_CATALOG: ServicePreset[] = [
+  {
+    id: 'whatsapp',
+    name: 'WhatsApp',
+    url: 'https://web.whatsapp.com',
+    category: 'messaging',
+    accentColor: '#25D366',
+    iconKey: 'whatsapp',
+    description: 'WhatsApp Web with persistent QR pairing & file attachments',
+    defaultEnabled: true,
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'telegram',
+    name: 'Telegram',
+    url: 'https://web.telegram.org/a/',
+    category: 'messaging',
+    accentColor: '#2AABEE',
+    iconKey: 'telegram',
+    description: 'Telegram Web A — fast chats, channels & large files',
+    defaultEnabled: true,
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'google-messages',
+    name: 'Android SMS',
+    url: 'https://messages.google.com/web',
+    category: 'messaging',
+    accentColor: '#3B82F6',
+    iconKey: 'sms',
+    description: 'Google Messages for Web — text from your Android phone (shares Google login)',
+    defaultSessionGroup: 'google',
+    defaultEnabled: true,
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'discord',
+    name: 'Discord',
+    url: 'https://discord.com/app',
+    category: 'messaging',
+    accentColor: '#5865F2',
+    iconKey: 'discord',
+    description: 'Discord servers, DMs & voice/text channels',
+    defaultEnabled: true,
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'gmail',
+    name: 'Gmail',
+    url: 'https://mail.google.com',
+    category: 'mail-calendar',
+    accentColor: '#EA4335',
+    iconKey: 'gmail',
+    description: 'Gmail inbox (shares Google login with Calendar & Android SMS)',
+    defaultSessionGroup: 'google',
+    defaultEnabled: true,
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'google-calendar',
+    name: 'Calendar',
+    url: 'https://calendar.google.com',
+    category: 'mail-calendar',
+    accentColor: '#4285F4',
+    iconKey: 'calendar',
+    description: 'Google Calendar (shares Google login with Gmail)',
+    defaultSessionGroup: 'google',
+    defaultEnabled: true,
+    badgeMode: 'none',
+  },
+  {
+    id: 'x',
+    name: 'X',
+    url: 'https://x.com/home',
+    category: 'social',
+    accentColor: '#E7E9EA',
+    iconKey: 'x',
+    description: 'X (Twitter) feed, bookmarks & DMs',
+    defaultEnabled: true,
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'home-assistant',
+    name: 'Home Assistant',
+    url: 'http://homeassistant.local:8123',
+    category: 'home-tools',
+    accentColor: '#18BCF2',
+    iconKey: 'home-assistant',
+    description: 'Smart home dashboard & automations (set your LAN or Pangolin URL)',
+    requiresCustomUrl: true,
+    urlPlaceholder: 'https://ha.yourdomain.com or http://192.168.1.x:8123',
+    defaultEnabled: true,
+    badgeMode: 'none',
+  },
+  {
+    id: 'slack',
+    name: 'Slack',
+    url: 'https://app.slack.com/client',
+    category: 'messaging',
+    accentColor: '#E01E5A',
+    iconKey: 'slack',
+    description: 'Team channels & direct messages',
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'outlook',
+    name: 'Outlook',
+    url: 'https://outlook.live.com/mail/',
+    category: 'mail-calendar',
+    accentColor: '#0078D4',
+    iconKey: 'mail',
+    description: 'Microsoft Outlook email & calendar',
+    defaultSessionGroup: 'microsoft',
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'proton-mail',
+    name: 'Proton Mail',
+    url: 'https://mail.proton.me',
+    category: 'mail-calendar',
+    accentColor: '#6D4AFF',
+    iconKey: 'mail',
+    description: 'End-to-end encrypted email',
+    defaultSessionGroup: 'proton',
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'reddit',
+    name: 'Reddit',
+    url: 'https://www.reddit.com',
+    category: 'social',
+    accentColor: '#FF4500',
+    iconKey: 'reddit',
+    description: 'Communities, feeds & messages',
+    badgeMode: 'title-count',
+  },
+  {
+    id: 'youtube',
+    name: 'YouTube',
+    url: 'https://www.youtube.com',
+    category: 'media',
+    accentColor: '#FF0000',
+    iconKey: 'youtube',
+    description: 'Videos & subscriptions (shares Google login)',
+    defaultSessionGroup: 'google',
+    badgeMode: 'none',
+  },
+  {
+    id: 'spotify',
+    name: 'Spotify',
+    url: 'https://open.spotify.com',
+    category: 'media',
+    accentColor: '#1DB954',
+    iconKey: 'music',
+    description: 'Spotify Web Player',
+    badgeMode: 'none',
+  },
+  {
+    id: 'chatgpt',
+    name: 'ChatGPT',
+    url: 'https://chatgpt.com',
+    category: 'ai',
+    accentColor: '#10A37F',
+    iconKey: 'sparkles',
+    description: 'OpenAI ChatGPT workspace',
+    badgeMode: 'none',
+  },
+  {
+    id: 'claude',
+    name: 'Claude',
+    url: 'https://claude.ai',
+    category: 'ai',
+    accentColor: '#D97757',
+    iconKey: 'sparkles',
+    description: 'Anthropic Claude assistant',
+    badgeMode: 'none',
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini',
+    url: 'https://gemini.google.com',
+    category: 'ai',
+    accentColor: '#4E82EE',
+    iconKey: 'sparkles',
+    description: 'Google Gemini (shares Google login)',
+    defaultSessionGroup: 'google',
+    badgeMode: 'none',
+  },
+  {
+    id: 'github',
+    name: 'GitHub',
+    url: 'https://github.com',
+    category: 'home-tools',
+    accentColor: '#F0F6FC',
+    iconKey: 'github',
+    description: 'Repositories, PRs & notifications',
+    badgeMode: 'title-dot',
+  },
+  {
+    id: 'nextcloud',
+    name: 'Nextcloud',
+    url: 'https://cloud.example.com',
+    category: 'home-tools',
+    accentColor: '#0082C9',
+    iconKey: 'cloud',
+    description: 'Self-hosted Nextcloud files & apps',
+    requiresCustomUrl: true,
+    urlPlaceholder: 'https://cloud.yourdomain.com',
+    badgeMode: 'none',
+  },
+  {
+    id: 'jellyfin',
+    name: 'Jellyfin / Plex',
+    url: 'http://localhost:8096',
+    category: 'media',
+    accentColor: '#00A4DC',
+    iconKey: 'play',
+    description: 'Self-hosted media server',
+    requiresCustomUrl: true,
+    urlPlaceholder: 'https://media.yourdomain.com',
+    badgeMode: 'none',
+  },
+  {
+    id: 'custom',
+    name: 'Custom Website',
+    url: 'https://',
+    category: 'custom',
+    accentColor: '#F59E0B',
+    iconKey: 'globe',
+    description: 'Pin any favorite site, self-hosted dashboard, or web app',
+    requiresCustomUrl: true,
+    urlPlaceholder: 'https://your-favorite-site.com',
+    badgeMode: 'title-count',
+  },
+];
+
+export const DEFAULT_WORKSPACES: Workspace[] = [
+  { id: 'all', name: 'All Apps', icon: 'grid', order: 0 },
+  { id: 'chats', name: 'Chats', icon: 'message', order: 1 },
+  { id: 'mail', name: 'Mail & Cal', icon: 'mail', order: 2 },
+  { id: 'social', name: 'Social', icon: 'compass', order: 3 },
+  { id: 'home', name: 'Home & Sites', icon: 'home', order: 4 },
+];
+
+function categoryToWorkspace(category: ServicePreset['category']): string[] {
+  switch (category) {
+    case 'messaging':
+      return ['all', 'chats'];
+    case 'mail-calendar':
+      return ['all', 'mail'];
+    case 'social':
+      return ['all', 'social'];
+    case 'home-tools':
+    case 'ai':
+    case 'media':
+    case 'custom':
+    default:
+      return ['all', 'home'];
+  }
+}
+
+export function createDefaultWorkspaceState(): TabbyWorkspaceState {
+  const now = new Date().toISOString();
+  const defaults = SERVICE_CATALOG.filter((preset) => preset.defaultEnabled);
+
+  const services: ServiceInstance[] = defaults.map((preset, index) => ({
+    id: `svc-${preset.id}`,
+    presetId: preset.id,
+    name: preset.name,
+    url: preset.url,
+    category: preset.category,
+    workspaceIds: categoryToWorkspace(preset.category),
+    accentColor: preset.accentColor,
+    iconKey: preset.iconKey,
+    sessionPartition: preset.defaultSessionGroup
+      ? `persist:group-${preset.defaultSessionGroup}`
+      : `persist:service-${preset.id}`,
+    muted: false,
+    notificationsEnabled: true,
+    pinned: true,
+    zoomFactor: 1,
+    order: index,
+    createdAt: now,
+  }));
+
+  return {
+    version: 1,
+    workspaces: DEFAULT_WORKSPACES,
+    services,
+    activeWorkspaceId: 'all',
+    activeServiceId: services[0]?.id ?? null,
+    sidebarCollapsed: false,
+    dndEnabled: false,
+    theme: 'dark',
+  };
+}

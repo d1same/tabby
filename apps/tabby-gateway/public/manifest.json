@@ -1,0 +1,17 @@
+{
+  "name": "Tabby Workspace",
+  "short_name": "Tabby",
+  "description": "Personal remote workspace for chats, email, SMS, Discord, Home Assistant & file sharing",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0D1015",
+  "theme_color": "#0D1015",
+  "icons": [
+    {
+      "src": "/icons/tabby.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

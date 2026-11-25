@@ -1,0 +1,33 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+contextBridge.exposeInMainWorld('tabbyAPI', {
+  getState: () => ipcRenderer.invoke('tabby:get-state'),
+  saveState: (state: unknown) => ipcRenderer.invoke('tabby:save-state', state),
+  activateService: (serviceId: string) => ipcRenderer.invoke('tabby:activate-service', serviceId),
+  updateService: (service: unknown) => ipcRenderer.invoke('tabby:update-service', service),
+  removeService: (serviceId: string) => ipcRenderer.invoke('tabby:remove-service', serviceId),
+  serviceAction: (serviceId: string, action: string, payload?: unknown) =>
+    ipcRenderer.invoke('tabby:service-action', { serviceId, action, payload }),
+  setContentBounds: (bounds: { x: number; y: number; width: number; height: number; visible: boolean }) =>
+    ipcRenderer.invoke('tabby:set-content-bounds', bounds),
+  getRuntimeStatuses: () => ipcRenderer.invoke('tabby:get-runtime-statuses'),
+  listVaultFiles: () => ipcRenderer.invoke('tabby:vault-list'),
+  createShareLink: (payload: { filePath: string; expiresInMinutes?: number | null; password?: string }) =>
+    ipcRenderer.invoke('tabby:vault-share', payload),
+  copyText: (text: string) => ipcRenderer.invoke('tabby:copy-text', text),
+  onRuntimeUpdate: (cb: (status: unknown) => void) => {
+    const handler = (_e: unknown, status: unknown) => cb(status);
+    ipcRenderer.on('tabby:runtime-update', handler);
+    return () => ipcRenderer.removeListener('tabby:runtime-update', handler);
+  },
+  onDownloadComplete: (cb: (info: { fileName: string; path: string }) => void) => {
+    const handler = (_e: unknown, info: { fileName: string; path: string }) => cb(info);
+    ipcRenderer.on('tabby:download-complete', handler);
+    return () => ipcRenderer.removeListener('tabby:download-complete', handler);
+  },
+  onShortcut: (cb: (shortcut: string) => void) => {
+    const handler = (_e: unknown, shortcut: string) => cb(shortcut);
+    ipcRenderer.on('tabby:shortcut', handler);
+    return () => ipcRenderer.removeListener('tabby:shortcut', handler);
+  },
+});

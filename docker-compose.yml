@@ -1,0 +1,47 @@
+services:
+  tabby:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tabby
+    restart: unless-stopped
+    # Important: Chromium/Electron needs generous /dev/shm when running multiple chat & web apps
+    shm_size: "2gb"
+    ports:
+      # Change to "127.0.0.1:8080:8080" or remove entirely if routing exclusively over a shared Pangolin/Newt Docker network
+      - "${TABBY_PORT:-8080}:8080"
+    environment:
+      - TZ=${TZ:-America/Los_Angeles}
+      - TABBY_AUTH_MODE=${TABBY_AUTH_MODE:-hybrid}
+      - TABBY_ADMIN_PASSWORD=${TABBY_ADMIN_PASSWORD:-}
+      - TABBY_SESSION_SECRET=${TABBY_SESSION_SECRET:-}
+      - TABBY_TRUST_PROXY=${TABBY_TRUST_PROXY:-true}
+      - TABBY_PUBLIC_URL=${TABBY_PUBLIC_URL:-}
+      - TABBY_MAX_UPLOAD_MB=${TABBY_MAX_UPLOAD_MB:-1024}
+      - TABBY_IDLE_LOCK_MINUTES=${TABBY_IDLE_LOCK_MINUTES:-60}
+      - TABBY_DISPLAY_RESOLUTION=${TABBY_DISPLAY_RESOLUTION:-1600x960}
+    volumes:
+      # Persistent browser logins, cookies, IndexedDB & sessions (WhatsApp, Telegram, Gmail, Discord, SMS, X, Home Assistant)
+      - tabby_profiles:/data/profiles
+      # Workspace layout, pinned sites, auth config & active share links
+      - tabby_config:/data/config
+      # Shared File Vault (Uploads & Downloads synced between phone, Windows & chats)
+      - tabby_files:/data/shared-files
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # Uncomment if attaching directly to your Pangolin / Newt Docker network:
+    # networks:
+    #   - pangolin
+
+volumes:
+  tabby_profiles:
+  tabby_config:
+  tabby_files:
+
+# networks:
+#   pangolin:
+#     external: true

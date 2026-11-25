@@ -1,0 +1,15 @@
+node_modules/
+dist/
+dist-electron/
+dist-renderer/
+release/
+build/
+.env
+*.log
+.DS_Store
+Thumbs.db
+data/
+tmp/
+*.exe
+*.AppImage
+*.dmg

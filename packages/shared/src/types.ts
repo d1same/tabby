@@ -1,0 +1,117 @@
+export type ServiceCategory =
+  | 'messaging'
+  | 'mail-calendar'
+  | 'social'
+  | 'home-tools'
+  | 'ai'
+  | 'media'
+  | 'custom';
+
+export interface ServicePreset {
+  id: string;
+  name: string;
+  url: string;
+  category: ServiceCategory;
+  accentColor: string;
+  iconKey: string;
+  description: string;
+  /** Default shared session group (e.g., "google" shares login across Gmail, Calendar & Google Messages) */
+  defaultSessionGroup?: string;
+  /** True if the user should customize the URL (e.g., Home Assistant, Nextcloud) */
+  requiresCustomUrl?: boolean;
+  urlPlaceholder?: string;
+  /** Whether to include in the starter workspace on first boot */
+  defaultEnabled?: boolean;
+  /** Custom unread badge CSS/JS hint */
+  badgeMode?: 'title-count' | 'title-dot' | 'none';
+}
+
+export interface ServiceInstance {
+  id: string;
+  presetId: string;
+  name: string;
+  url: string;
+  category: ServiceCategory;
+  workspaceIds: string[];
+  accentColor: string;
+  iconKey: string;
+  customIconUrl?: string;
+  /** Partition key: "group:<name>" for shared login or "service:<id>" for isolated session */
+  sessionPartition: string;
+  muted: boolean;
+  notificationsEnabled: boolean;
+  pinned: boolean;
+  zoomFactor: number;
+  hibernated?: boolean;
+  order: number;
+  createdAt: string;
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  icon: string;
+  order: number;
+}
+
+export interface TabbyWorkspaceState {
+  version: number;
+  workspaces: Workspace[];
+  services: ServiceInstance[];
+  activeWorkspaceId: string;
+  activeServiceId: string | null;
+  sidebarCollapsed: boolean;
+  dndEnabled: boolean;
+  theme: 'dark' | 'light';
+  /** Base URL of local tabby-gateway inside container (or remote gateway) */
+  gatewayUrl?: string;
+}
+
+export interface ServiceRuntimeStatus {
+  serviceId: string;
+  loaded: boolean;
+  loading: boolean;
+  title: string;
+  currentUrl: string;
+  unreadCount: number;
+  hasUnreadDot: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  faviconUrl?: string;
+}
+
+export interface VaultFileItem {
+  /** Relative path inside /data/shared-files, forward-slash separated */
+  path: string;
+  name: string;
+  folder: string;
+  size: number;
+  mimeType: string;
+  modifiedAt: string;
+  createdAt: string;
+  isDirectory: boolean;
+}
+
+export interface ShareLinkRecord {
+  token: string;
+  filePath: string;
+  fileName: string;
+  createdAt: string;
+  expiresAt: string | null;
+  maxDownloads: number | null;
+  downloadCount: number;
+  hasPassword: boolean;
+  shareUrl: string;
+}
+
+export type AuthMode = 'hybrid' | 'pangolin' | 'standalone';
+
+export interface AuthStatus {
+  mode: AuthMode;
+  needsSetup: boolean;
+  authenticated: boolean;
+  locked: boolean;
+  pangolinUser?: string | null;
+  idleLockMinutes: number;
+  publicUrl?: string;
+}

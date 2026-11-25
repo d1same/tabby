@@ -1,0 +1,22 @@
+{
+  "name": "tabby-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tabby — Self-hosted personal workspace & remote messenger hub (Docker + Web + Windows Desktop)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@tabby/shared && npm run build --workspace=@tabby/gateway && npm run build --workspace=@tabby/core && npm run build --workspace=@tabby/desktop",
+    "build:docker": "npm run build --workspace=@tabby/shared && npm run build --workspace=@tabby/gateway && npm run build --workspace=@tabby/core",
+    "dev:gateway": "npm run dev --workspace=@tabby/gateway",
+    "dev:core": "npm run dev --workspace=@tabby/core",
+    "dev:desktop": "npm run dev --workspace=@tabby/desktop",
+    "test": "npm run test --workspace=@tabby/gateway",
+    "dist:win": "npm run build --workspace=@tabby/shared && npm run dist:win --workspace=@tabby/desktop"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

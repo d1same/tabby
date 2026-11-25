@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="description" content="Tabby — Your self-hosted personal workspace for chats, email, SMS, Discord, Home Assistant & files." />
+    <meta name="theme-color" content="#0c0f14" />
+    <title>Tabby — Personal Workspace</title>
+    <link rel="icon" type="image/svg+xml" href="/icons/tabby.svg" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!-- Auth / First-Run Setup / Lock Overlay -->
+    <section id="auth-screen" class="auth-screen hidden" aria-label="Authentication">
+      <div class="auth-card">
+        <div class="brand-row">
+          <img src="/icons/tabby.svg" alt="Tabby logo" />
+          <div>
+            <div class="brand-title">Tabby</div>
+            <div class="brand-subtitle">Persistent Personal Workspace</div>
+          </div>
+        </div>
+
+        <h1 id="auth-heading">Sign in to Tabby</h1>
+        <p id="auth-description" class="auth-desc">
+          Pick up every chat, inbox, and dashboard right where you left off.
+        </p>
+
+        <div id="auth-error" class="error-banner hidden" role="alert"></div>
+
+        <!-- Setup Form -->
+        <form id="setup-form" class="hidden">
+          <div class="field">
+            <label for="setup-password">Master Password (min 8 characters)</label>
+            <input id="setup-password" type="password" autocomplete="new-password" required minlength="8" placeholder="Create a strong password" />
+          </div>
+          <div class="field">
+            <label for="setup-confirm">Confirm Password</label>
+            <input id="setup-confirm" type="password" autocomplete="new-password" required minlength="8" placeholder="Re-enter password" />
+          </div>
+          <div class="field">
+            <label for="setup-pin">Quick-Lock PIN (optional, 4+ digits/chars)</label>
+            <input id="setup-pin" type="password" inputmode="numeric" placeholder="Optional fast unlock PIN" />
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Create Workspace Vault</button>
+        </form>
+
+        <!-- Login Form -->
+        <form id="login-form" class="hidden">
+          <div class="field">
+            <label for="login-password">Master Password</label>
+            <input id="login-password" type="password" autocomplete="current-password" required placeholder="Enter your password" />
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Unlock Workspace</button>
+        </form>
+
+        <!-- Lock Screen Form -->
+        <form id="unlock-form" class="hidden">
+          <div class="field">
+            <label for="unlock-secret">PIN or Master Password</label>
+            <input id="unlock-secret" type="password" autocomplete="current-password" required placeholder="Enter PIN or password" />
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Resume Session</button>
+        </form>
+
+        <div id="pangolin-badge" class="pangolin-tag hidden"></div>
+      </div>
+    </section>
+
+    <!-- Full-Bleed Workspace Stage -->
+    <main class="workspace-stage">
+      <div id="vnc-screen"></div>
+
+      <div id="connect-banner" class="connect-banner hidden">
+        <div class="spinner" id="connect-spinner"></div>
+        <h2 id="connect-title">Connecting to your workspace…</h2>
+        <p id="connect-detail" style="color: var(--text-secondary); max-width: 380px; font-size: 13.5px;">
+          Restoring your live Telegram, WhatsApp, Gmail, SMS, Discord & Home Assistant session.
+        </p>
+        <button id="reconnect-btn" class="btn btn-secondary hidden">Reconnect Now</button>
+      </div>
+    </main>
+
+    <!-- Floating Auto-Tuck Utility Pill -->
+    <div id="dock-anchor" class="portal-dock-anchor hidden">
+      <nav id="portal-dock" class="portal-dock tucked" aria-label="Workspace controls">
+        <span id="status-dot" class="status-dot connecting" title="Connection status"></span>
+        <button id="dock-pin-btn" class="dock-btn" title="Pin or auto-hide toolbar">
+          <span>Tabby</span>
+        </button>
+        <div class="dock-divider"></div>
+        <button id="open-vault-btn" class="dock-btn highlight" title="Open File Vault & Quick Share">
+          <span>Files</span>
+          <span class="dock-label">Vault</span>
+        </button>
+        <button id="open-clipboard-btn" class="dock-btn" title="Sync clipboard with remote workspace">
+          <span>Clipboard</span>
+        </button>
+        <select id="quality-select" class="dock-select" aria-label="Stream quality" title="Stream quality">
+          <option value="balanced" selected>Balanced</option>
+          <option value="crisp">Crisp HD</option>
+          <option value="saver">Data Saver</option>
+        </select>
+        <button id="fullscreen-btn" class="dock-btn" title="Toggle fullscreen">
+          <span class="dock-label">Fullscreen</span>
+        </button>
+        <div class="dock-divider"></div>
+        <button id="lock-btn" class="dock-btn" title="Lock workspace (Ctrl+Shift+L)">
+          <span>Lock</span>
+        </button>
+        <button id="settings-btn" class="dock-btn" title="Security & session settings">
+          <span>Security</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Global Drag-and-Drop Overlay -->
+    <div id="drop-overlay" class="drop-overlay hidden">
+      <h2>Drop files to send to Tabby</h2>
+      <p>Files save straight into Shared Files — ready to attach in WhatsApp, Telegram, Discord, SMS or Gmail.</p>
+    </div>
+
+    <!-- File Vault Drawer -->
+    <div id="vault-backdrop" class="drawer-backdrop hidden"></div>
+    <aside id="vault-drawer" class="drawer hidden" aria-label="File Vault">
+      <div class="drawer-header">
+        <div>
+          <h2>Tabby File Vault</h2>
+          <div class="drawer-subtitle">Synced directly with /data/shared-files inside your chats</div>
+        </div>
+        <button id="close-vault-btn" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <div class="drawer-body">
+        <label class="upload-zone" for="vault-file-input">
+          <strong>Click to upload or drop files anywhere</strong>
+          <span>Attach immediately inside WhatsApp, Telegram, Discord, Gmail & Android SMS</span>
+          <input id="vault-file-input" type="file" multiple class="hidden" />
+        </label>
+
+        <div class="vault-tabs">
+          <button class="tab-chip active" data-folder="all">All Files</button>
+          <button class="tab-chip" data-folder="Uploads">Uploads</button>
+          <button class="tab-chip" data-folder="Downloads">Downloads</button>
+          <button class="tab-chip" data-folder="shares">Active Links</button>
+        </div>
+
+        <div id="vault-list" class="file-list"></div>
+      </div>
+    </aside>
+
+    <!-- Clipboard Modal -->
+    <div id="clipboard-modal" class="modal-overlay hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>Clipboard Sync</h3>
+          <button id="close-clipboard-btn" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+        <div class="field">
+          <label for="clipboard-text">Text synced with your remote Tabby session</label>
+          <textarea id="clipboard-text" rows="5" placeholder="Paste text here to send to Tabby, or copy text received from Tabby…"></textarea>
+        </div>
+        <div class="modal-actions">
+          <button id="copy-local-btn" class="btn btn-secondary">Copy to This Device</button>
+          <button id="push-remote-btn" class="btn btn-primary">Send to Tabby</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Share Link Modal -->
+    <div id="share-modal" class="modal-overlay hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>Create Expiring Share Link</h3>
+          <button id="close-share-btn" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+        <p id="share-file-label" class="auth-desc" style="margin-bottom: 14px;"></p>
+        <form id="share-form">
+          <div class="field">
+            <label for="share-expiry">Expires After</label>
+            <select id="share-expiry">
+              <option value="60">1 hour</option>
+              <option value="1440" selected>24 hours</option>
+              <option value="10080">7 days</option>
+              <option value="0">Never</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="share-max-dl">Max Downloads (optional)</label>
+            <input id="share-max-dl" type="number" min="1" placeholder="Unlimited" />
+          </div>
+          <div class="field">
+            <label for="share-password">Link Password (optional)</label>
+            <input id="share-password" type="password" placeholder="Leave blank for open link" />
+          </div>
+          <div class="modal-actions">
+            <button type="submit" class="btn btn-primary">Generate Link</button>
+          </div>
+        </form>
+        <div id="share-result" class="share-result hidden">
+          <div id="share-url-output" class="share-url-box"></div>
+          <button id="copy-share-url-btn" class="btn btn-secondary btn-sm">Copy Share URL</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Security Settings Modal -->
+    <div id="security-modal" class="modal-overlay hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3>Security & Session</h3>
+          <button id="close-security-btn" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+        <form id="credentials-form">
+          <div class="field">
+            <label for="sec-current-pw">Current Password</label>
+            <input id="sec-current-pw" type="password" autocomplete="current-password" placeholder="Required to change password or PIN" />
+          </div>
+          <div class="field">
+            <label for="sec-new-pw">New Master Password (optional)</label>
+            <input id="sec-new-pw" type="password" autocomplete="new-password" minlength="8" placeholder="Leave blank to keep current" />
+          </div>
+          <div class="field">
+            <label for="sec-new-pin">Quick-Lock PIN (optional, 4+ chars)</label>
+            <input id="sec-new-pin" type="password" placeholder="Set or update fast unlock PIN" />
+          </div>
+          <div class="modal-actions">
+            <button type="button" id="logout-btn" class="btn btn-danger">Sign Out</button>
+            <button type="submit" class="btn btn-primary">Save Security Settings</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
