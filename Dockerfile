@@ -60,6 +60,7 @@ COPY apps/tabby-core ./apps/tabby-core
 COPY docker ./docker
 
 RUN npm run build:docker && \
+    mkdir -p /data/profiles /data/config /data/shared-files/Uploads /data/shared-files/Downloads && \
     chmod +x /app/docker/entrypoint.sh /app/docker/start-tabby-core.sh && \
     chown -R tabby:tabby /app /data
 
