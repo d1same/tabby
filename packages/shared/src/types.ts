@@ -106,11 +106,25 @@ export interface ShareLinkRecord {
 
 export type AuthMode = 'hybrid' | 'pangolin' | 'standalone';
 
+export type UserRole = 'admin' | 'user';
+
+export interface UserAccountPublic {
+  id: string;
+  username: string;
+  role: UserRole;
+  disabled: boolean;
+  hasPin: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
 export interface AuthStatus {
   mode: AuthMode;
   needsSetup: boolean;
   authenticated: boolean;
   locked: boolean;
+  username?: string | null;
+  role?: UserRole | null;
   pangolinUser?: string | null;
   idleLockMinutes: number;
   publicUrl?: string;

@@ -322,7 +322,23 @@ function getOrCreateRuntimeStatus(service: ServiceInstance): ServiceRuntimeStatu
   return existing;
 }
 
+function isAllowedWebUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function assertMainWindowSender(event: Electron.IpcMainInvokeEvent): void {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+    throw new Error('Unauthorized IPC caller');
+  }
+}
+
 function openPopupWindow(url: string, partition: string): void {
+  if (!isAllowedWebUrl(url)) return;
   const popup = new BrowserWindow({
     width: 980,
     height: 760,
@@ -337,6 +353,9 @@ function openPopupWindow(url: string, partition: string): void {
     },
   });
   popup.webContents.setUserAgent(CHROME_UA);
+  popup.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedWebUrl(targetUrl)) event.preventDefault();
+  });
   popup.loadURL(url);
 }
 
@@ -352,6 +371,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       preload: path.join(__dirname, 'servicePreload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       spellcheck: true,
       backgroundThrottling: false,
     },
@@ -369,9 +389,18 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
   status.loading = true;
   emitRuntimeStatus(service.id);
 
+  // Block dangerous schemes (file://, javascript:, chrome://) inside service views
+  wc.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedWebUrl(targetUrl)) {
+      event.preventDefault();
+    }
+  });
+
   // Cleanly handle OAuth popups (Google, Microsoft, Discord, X, GitHub) & external links
   wc.setWindowOpenHandler(({ url }) => {
-    openPopupWindow(url, service.sessionPartition);
+    if (isAllowedWebUrl(url)) {
+      openPopupWindow(url, service.sessionPartition);
+    }
     return { action: 'deny' };
   });
 
@@ -533,8 +562,20 @@ async function createMainWindow(): Promise<void> {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
+
+  // Prevent main shell window (which holds privileged tabbyAPI) from navigating to remote web origins
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const devUrl = process.env.TABBY_DEV_URL;
+    const isAllowedShell =
+      targetUrl.startsWith('file://') || (devUrl ? targetUrl.startsWith(devUrl) : false);
+    if (!isAllowedShell) {
+      event.preventDefault();
+    }
+  });
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   if (isDocker) {
     mainWindow.maximize();
@@ -562,25 +603,34 @@ ipcMain.on('tabby:service-title-update', (event, data: { title: string; unreadCo
   const svc = workspaceState.services.find((s) => s.id === serviceId);
   if (!svc) return;
   const status = getOrCreateRuntimeStatus(svc);
-  status.title = data.title || svc.name;
-  status.unreadCount = data.unreadCount;
-  status.hasUnreadDot = data.hasUnreadDot;
+  status.title = String(data?.title || svc.name).slice(0, 200);
+  status.unreadCount = Math.max(0, Math.min(9999, Number(data?.unreadCount) || 0));
+  status.hasUnreadDot = Boolean(data?.hasUnreadDot);
   emitRuntimeStatus(serviceId);
 });
 
-ipcMain.handle('tabby:get-state', () => workspaceState);
+ipcMain.handle('tabby:get-state', (event) => {
+  assertMainWindowSender(event);
+  return workspaceState;
+});
 
-ipcMain.handle('tabby:save-state', (_e, nextState: TabbyWorkspaceState) => {
+ipcMain.handle('tabby:save-state', (event, nextState: TabbyWorkspaceState) => {
+  assertMainWindowSender(event);
   saveWorkspaceState(nextState);
   return { ok: true };
 });
 
-ipcMain.handle('tabby:activate-service', (_e, serviceId: string | null) => {
+ipcMain.handle('tabby:activate-service', (event, serviceId: string | null) => {
+  assertMainWindowSender(event);
   activateService(serviceId);
   return { ok: true };
 });
 
-ipcMain.handle('tabby:update-service', (_e, updated: ServiceInstance) => {
+ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
+  assertMainWindowSender(event);
+  if (!isAllowedWebUrl(updated.url)) {
+    throw new Error('Only http:// and https:// URLs are permitted');
+  }
   const idx = workspaceState.services.findIndex((s) => s.id === updated.id);
   const previous = idx >= 0 ? workspaceState.services[idx] : null;
   if (idx >= 0) {
@@ -609,7 +659,8 @@ ipcMain.handle('tabby:update-service', (_e, updated: ServiceInstance) => {
   return workspaceState;
 });
 
-ipcMain.handle('tabby:remove-service', (_e, serviceId: string) => {
+ipcMain.handle('tabby:remove-service', (event, serviceId: string) => {
+  assertMainWindowSender(event);
   destroyServiceView(serviceId);
   runtimeStatuses.delete(serviceId);
   workspaceState.services = workspaceState.services.filter((s) => s.id !== serviceId);
@@ -624,7 +675,8 @@ ipcMain.handle('tabby:remove-service', (_e, serviceId: string) => {
 
 ipcMain.handle(
   'tabby:service-action',
-  (_e, { serviceId, action, payload }: { serviceId: string; action: string; payload?: unknown }) => {
+  (event, { serviceId, action, payload }: { serviceId: string; action: string; payload?: unknown }) => {
+    assertMainWindowSender(event);
     const svc = workspaceState.services.find((s) => s.id === serviceId);
     if (!svc) return { ok: false };
 
@@ -650,12 +702,14 @@ ipcMain.handle(
         if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
         break;
       case 'home':
-        wc.loadURL(svc.url).catch(() => {});
+        if (isAllowedWebUrl(svc.url)) wc.loadURL(svc.url).catch(() => {});
         break;
       case 'navigate':
         if (typeof payload === 'string' && payload.trim()) {
           const target = /^https?:\/\//i.test(payload.trim()) ? payload.trim() : `https://${payload.trim()}`;
-          wc.loadURL(target).catch(() => {});
+          if (isAllowedWebUrl(target)) {
+            wc.loadURL(target).catch(() => {});
+          }
         }
         break;
       case 'devtools':
@@ -684,7 +738,8 @@ ipcMain.handle(
 
 ipcMain.handle(
   'tabby:set-content-bounds',
-  (_e, bounds: { x: number; y: number; width: number; height: number; visible: boolean }) => {
+  (event, bounds: { x: number; y: number; width: number; height: number; visible: boolean }) => {
+    assertMainWindowSender(event);
     contentBounds = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
     contentVisible = bounds.visible;
     layoutActiveView();
@@ -692,14 +747,19 @@ ipcMain.handle(
   }
 );
 
-ipcMain.handle('tabby:get-runtime-statuses', () => Array.from(runtimeStatuses.values()));
+ipcMain.handle('tabby:get-runtime-statuses', (event) => {
+  assertMainWindowSender(event);
+  return Array.from(runtimeStatuses.values());
+});
 
-ipcMain.handle('tabby:copy-text', (_e, text: string) => {
-  clipboard.writeText(text);
+ipcMain.handle('tabby:copy-text', (event, text: string) => {
+  assertMainWindowSender(event);
+  clipboard.writeText(String(text ?? ''));
   return { ok: true };
 });
 
-ipcMain.handle('tabby:vault-list', async () => {
+ipcMain.handle('tabby:vault-list', async (event) => {
+  assertMainWindowSender(event);
   const token = readInternalToken();
   try {
     const res = await fetch(`${GATEWAY_INTERNAL_URL}/api/files`, {
@@ -715,8 +775,8 @@ ipcMain.handle('tabby:vault-list', async () => {
       if (!fs.existsSync(dir)) continue;
       for (const name of fs.readdirSync(dir)) {
         const full = path.join(dir, name);
-        const stat = fs.statSync(full);
-        if (stat.isFile()) {
+        const stat = fs.lstatSync(full);
+        if (stat.isFile() && !stat.isSymbolicLink()) {
           results.push({
             path: `${sub}/${name}`,
             name,
@@ -733,7 +793,8 @@ ipcMain.handle('tabby:vault-list', async () => {
 
 ipcMain.handle(
   'tabby:vault-share',
-  async (_e, payload: { filePath: string; expiresInMinutes?: number | null; password?: string }) => {
+  async (event, payload: { filePath: string; expiresInMinutes?: number | null; password?: string }) => {
+    assertMainWindowSender(event);
     const token = readInternalToken();
     const res = await fetch(`${GATEWAY_INTERNAL_URL}/api/shares`, {
       method: 'POST',

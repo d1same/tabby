@@ -176,6 +176,22 @@ function setupTray(): void {
   rebuildMenu();
 }
 
+function isHttpOrHttps(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function assertLocalSetupCaller(event: Electron.IpcMainInvokeEvent): void {
+  const callerUrl = event.senderFrame?.url || '';
+  if (!callerUrl.startsWith('file://')) {
+    throw new Error('Desktop configuration IPC is only allowed from the local setup screen');
+  }
+}
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1480,
@@ -191,6 +207,7 @@ function createWindow(): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
@@ -201,8 +218,11 @@ function createWindow(): void {
     }
   });
 
+  // Strictly permit only http/https URLs for external shell launches (blocks file://, smb://, ms-msdt:, etc.)
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    if (isHttpOrHttps(url)) {
+      shell.openExternal(url);
+    }
     return { action: 'deny' };
   });
 
@@ -237,20 +257,32 @@ if (!gotLock) {
   });
 }
 
-ipcMain.handle('desktop:get-config', () => config);
+ipcMain.handle('desktop:get-config', (event) => {
+  assertLocalSetupCaller(event);
+  return config;
+});
 
 ipcMain.handle(
   'desktop:save-connect',
   async (
-    _e,
+    event,
     payload: { remoteUrl: string; lanUrl?: string; minimizeToTray: boolean; startOnLogin: boolean }
   ) => {
+    assertLocalSetupCaller(event);
+    const remoteUrl = normalizeUrl(payload.remoteUrl);
+    const lanUrl = normalizeUrl(payload.lanUrl || '');
+    if (remoteUrl && !isHttpOrHttps(remoteUrl)) {
+      throw new Error('Remote URL must use http:// or https://');
+    }
+    if (lanUrl && !isHttpOrHttps(lanUrl)) {
+      throw new Error('LAN URL must use http:// or https://');
+    }
     const next: DesktopConfig = {
       ...config,
-      remoteUrl: normalizeUrl(payload.remoteUrl),
-      lanUrl: normalizeUrl(payload.lanUrl || ''),
-      minimizeToTray: payload.minimizeToTray,
-      startOnLogin: payload.startOnLogin,
+      remoteUrl,
+      lanUrl,
+      minimizeToTray: Boolean(payload.minimizeToTray),
+      startOnLogin: Boolean(payload.startOnLogin),
     };
     saveConfig(next);
     app.setLoginItemSettings({ openAtLogin: next.startOnLogin });
@@ -259,9 +291,10 @@ ipcMain.handle(
   }
 );
 
-ipcMain.handle('desktop:test-url', async (_e, rawUrl: string) => {
+ipcMain.handle('desktop:test-url', async (event, rawUrl: string) => {
+  assertLocalSetupCaller(event);
   const url = normalizeUrl(rawUrl);
-  if (!url) return { ok: false, message: 'Enter a URL first' };
+  if (!url || !isHttpOrHttps(url)) return { ok: false, message: 'Enter a valid http:// or https:// URL first' };
   const ok = await isReachable(url, 3000);
   return { ok, message: ok ? `Connected to ${url}` : `Could not reach ${url}` };
 });

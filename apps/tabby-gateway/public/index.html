@@ -24,41 +24,49 @@
 
         <h1 id="auth-heading">Sign in to Tabby</h1>
         <p id="auth-description" class="auth-desc">
-          Pick up every chat, inbox, and dashboard right where you left off.
+          Sign in with your account to resume every chat, inbox, and dashboard right where you left off.
         </p>
 
         <div id="auth-error" class="error-banner hidden" role="alert"></div>
 
-        <!-- Setup Form -->
+        <!-- Setup Admin Account Form -->
         <form id="setup-form" class="hidden">
           <div class="field">
-            <label for="setup-password">Master Password (min 8 characters)</label>
-            <input id="setup-password" type="password" autocomplete="new-password" required minlength="8" placeholder="Create a strong password" />
+            <label for="setup-username">Admin Username</label>
+            <input id="setup-username" type="text" autocomplete="username" required minlength="2" maxlength="32" value="admin" placeholder="e.g. admin" />
+          </div>
+          <div class="field">
+            <label for="setup-password">Master Password (min 10 characters)</label>
+            <input id="setup-password" type="password" autocomplete="new-password" required minlength="10" placeholder="Create a strong password" />
           </div>
           <div class="field">
             <label for="setup-confirm">Confirm Password</label>
-            <input id="setup-confirm" type="password" autocomplete="new-password" required minlength="8" placeholder="Re-enter password" />
+            <input id="setup-confirm" type="password" autocomplete="new-password" required minlength="10" placeholder="Re-enter password" />
           </div>
           <div class="field">
-            <label for="setup-pin">Quick-Lock PIN (optional, 4+ digits/chars)</label>
+            <label for="setup-pin">Quick-Lock PIN (optional, 4+ chars)</label>
             <input id="setup-pin" type="password" inputmode="numeric" placeholder="Optional fast unlock PIN" />
           </div>
-          <button type="submit" class="btn btn-primary btn-full">Create Workspace Vault</button>
+          <button type="submit" class="btn btn-primary btn-full">Create Admin Account</button>
         </form>
 
-        <!-- Login Form -->
+        <!-- Per-User Login Form -->
         <form id="login-form" class="hidden">
           <div class="field">
-            <label for="login-password">Master Password</label>
+            <label for="login-username">Username</label>
+            <input id="login-username" type="text" autocomplete="username" required placeholder="Enter your username" />
+          </div>
+          <div class="field">
+            <label for="login-password">Password</label>
             <input id="login-password" type="password" autocomplete="current-password" required placeholder="Enter your password" />
           </div>
-          <button type="submit" class="btn btn-primary btn-full">Unlock Workspace</button>
+          <button type="submit" class="btn btn-primary btn-full">Sign In</button>
         </form>
 
         <!-- Lock Screen Form -->
         <form id="unlock-form" class="hidden">
           <div class="field">
-            <label for="unlock-secret">PIN or Master Password</label>
+            <label for="unlock-secret">PIN or Account Password</label>
             <input id="unlock-secret" type="password" autocomplete="current-password" required placeholder="Enter PIN or password" />
           </div>
           <button type="submit" class="btn btn-primary btn-full">Resume Session</button>
@@ -75,7 +83,7 @@
       <div id="connect-banner" class="connect-banner hidden">
         <div class="spinner" id="connect-spinner"></div>
         <h2 id="connect-title">Connecting to your workspace…</h2>
-        <p id="connect-detail" style="color: var(--text-secondary); max-width: 380px; font-size: 13.5px;">
+        <p id="connect-detail" class="connect-detail">
           Restoring your live Telegram, WhatsApp, Gmail, SMS, Discord & Home Assistant session.
         </p>
         <button id="reconnect-btn" class="btn btn-secondary hidden">Reconnect Now</button>
@@ -87,7 +95,7 @@
       <nav id="portal-dock" class="portal-dock tucked" aria-label="Workspace controls">
         <span id="status-dot" class="status-dot connecting" title="Connection status"></span>
         <button id="dock-pin-btn" class="dock-btn" title="Pin or auto-hide toolbar">
-          <span>Tabby</span>
+          <span id="dock-user-label">Tabby</span>
         </button>
         <div class="dock-divider"></div>
         <button id="open-vault-btn" class="dock-btn highlight" title="Open File Vault & Quick Share">
@@ -109,7 +117,7 @@
         <button id="lock-btn" class="dock-btn" title="Lock workspace (Ctrl+Shift+L)">
           <span>Lock</span>
         </button>
-        <button id="settings-btn" class="dock-btn" title="Security & session settings">
+        <button id="settings-btn" class="dock-btn" title="Security, Users & Session">
           <span>Security</span>
         </button>
       </nav>
@@ -174,7 +182,7 @@
           <h3>Create Expiring Share Link</h3>
           <button id="close-share-btn" class="btn btn-ghost btn-sm">Close</button>
         </div>
-        <p id="share-file-label" class="auth-desc" style="margin-bottom: 14px;"></p>
+        <p id="share-file-label" class="auth-desc share-file-label"></p>
         <form id="share-form">
           <div class="field">
             <label for="share-expiry">Expires After</label>
@@ -204,21 +212,22 @@
       </div>
     </div>
 
-    <!-- Security Settings Modal -->
+    <!-- Security & User Management Modal -->
     <div id="security-modal" class="modal-overlay hidden">
-      <div class="modal-card">
+      <div class="modal-card modal-card-wide">
         <div class="modal-header">
-          <h3>Security & Session</h3>
+          <h3>Security &amp; User Accounts</h3>
           <button id="close-security-btn" class="btn btn-ghost btn-sm">Close</button>
         </div>
+
         <form id="credentials-form">
           <div class="field">
             <label for="sec-current-pw">Current Password</label>
             <input id="sec-current-pw" type="password" autocomplete="current-password" placeholder="Required to change password or PIN" />
           </div>
           <div class="field">
-            <label for="sec-new-pw">New Master Password (optional)</label>
-            <input id="sec-new-pw" type="password" autocomplete="new-password" minlength="8" placeholder="Leave blank to keep current" />
+            <label for="sec-new-pw">New Password (min 10 chars, revokes other sessions)</label>
+            <input id="sec-new-pw" type="password" autocomplete="new-password" minlength="10" placeholder="Leave blank to keep current" />
           </div>
           <div class="field">
             <label for="sec-new-pin">Quick-Lock PIN (optional, 4+ chars)</label>
@@ -226,9 +235,34 @@
           </div>
           <div class="modal-actions">
             <button type="button" id="logout-btn" class="btn btn-danger">Sign Out</button>
-            <button type="submit" class="btn btn-primary">Save Security Settings</button>
+            <button type="submit" class="btn btn-primary">Save My Credentials</button>
           </div>
         </form>
+
+        <!-- Admin-only User Management Section -->
+        <div id="admin-users-section" class="users-section hidden">
+          <div class="section-divider"></div>
+          <h4 class="section-heading">User Accounts (Each user signs in separately)</h4>
+          <div id="users-list" class="file-list"></div>
+          <form id="create-user-form" class="create-user-form">
+            <div class="field">
+              <label for="new-user-name">Add User — Username</label>
+              <input id="new-user-name" type="text" required minlength="2" maxlength="32" placeholder="e.g. alex" />
+            </div>
+            <div class="field">
+              <label for="new-user-pw">Password (min 10 characters)</label>
+              <input id="new-user-pw" type="password" required minlength="10" placeholder="Strong user password" />
+            </div>
+            <div class="field">
+              <label for="new-user-role">Role</label>
+              <select id="new-user-role">
+                <option value="user" selected>Standard User</option>
+                <option value="admin">Admin</option>
+              </select>
+            </div>
+            <button type="submit" class="btn btn-secondary btn-full">Create User Login</button>
+          </form>
+        </div>
       </div>
     </div>
 

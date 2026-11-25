@@ -7,12 +7,12 @@ import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cookieParser from 'cookie-parser';
 import Busboy from 'busboy';
-import type { VaultFileItem } from '@tabby/shared';
+import type { UserRole, VaultFileItem } from '@tabby/shared';
 import { AuthManager } from './auth.js';
 import { loadGatewayConfig, type GatewayConfig } from './config.js';
 import { FileVaultManager } from './files.js';
 import { ShareManager } from './shares.js';
-import { attachVncWebSocketProxy } from './vncProxy.js';
+import { attachVncWebSocketProxy, isAllowedOrigin } from './vncProxy.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -87,16 +87,45 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     app.set('trust proxy', 1);
   }
 
-  // Baseline security headers
-  app.use((_req, res, next) => {
+  // Strict security headers + zero unsafe-inline CSP
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+    );
+    if (req.secure || req.get('x-forwarded-proto') === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
   });
 
   app.use(cookieParser());
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '1mb' }));
+
+  // CSRF & Cross-Site Origin guard for all state-changing API requests
+  app.use('/api', (req, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    if (auth.isInternalRequest(req)) {
+      next();
+      return;
+    }
+    const fetchSite = (req.get('sec-fetch-site') || '').toLowerCase();
+    if (fetchSite === 'cross-site') {
+      res.status(403).json({ error: 'Cross-site request blocked' });
+      return;
+    }
+    if (!isAllowedOrigin(req, config)) {
+      res.status(403).json({ error: 'Origin mismatch blocked' });
+      return;
+    }
+    next();
+  });
 
   const publicDir = path.resolve(__dirname, '../public');
   const novncDir = resolveNoVncDir();
@@ -112,27 +141,38 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     next();
   };
 
-  // --- Health ---
+  const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
+    if (!auth.isAdmin(req)) {
+      res.status(403).json({ error: 'Admin privileges required' });
+      return;
+    }
+    next();
+  };
+
+  // --- Minimal Healthcheck (no auth internals leaked) ---
   app.get('/api/health', async (_req, res) => {
     const displayOnline = await checkTcpReachable(config.vncHost, config.vncPort);
     res.json({
       status: 'ok',
       displayOnline,
-      authMode: config.authMode,
-      timestamp: new Date().toISOString(),
     });
   });
 
   // --- Auth Routes ---
   app.get('/api/auth/status', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json(auth.getRequestAuthStatus(req));
   });
 
   app.post('/api/auth/setup', (req, res) => {
-    const { password, pin } = (req.body ?? {}) as { password?: string; pin?: string };
+    const { username, password, pin } = (req.body ?? {}) as {
+      username?: string;
+      password?: string;
+      pin?: string;
+    };
     try {
-      auth.setupPassword(password ?? '', pin);
-      auth.setSessionCookie(req, res, false);
+      const admin = auth.setupAdmin(username ?? 'admin', password ?? '', pin);
+      auth.createSessionCookie(req, res, admin, false);
       res.json({ ok: true, status: auth.getRequestAuthStatus(req) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Setup failed' });
@@ -140,7 +180,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   });
 
   app.post('/api/auth/login', (req, res) => {
-    const clientKey = getClientKey(req);
+    const clientKey = `login:${getClientKey(req)}`;
     const limit = auth.checkRateLimit(clientKey);
     if (!limit.allowed) {
       res.setHeader('Retry-After', String(limit.retryAfterSec));
@@ -149,34 +189,35 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     }
 
     if (auth.needsSetup()) {
-      res.status(400).json({ error: 'Initial password setup is required first.' });
+      res.status(400).json({ error: 'Initial admin account setup is required first.' });
       return;
     }
 
-    const { password } = (req.body ?? {}) as { password?: string };
-    if (!password || !auth.verifyPassword(password)) {
+    const { username, password } = (req.body ?? {}) as { username?: string; password?: string };
+    const user = auth.authenticateUser(username ?? '', password ?? '');
+    if (!user) {
       auth.recordFailedAttempt(clientKey);
-      res.status(401).json({ error: 'Invalid password' });
+      res.status(401).json({ error: 'Invalid username or password' });
       return;
     }
 
     auth.clearRateLimit(clientKey);
-    auth.setSessionCookie(req, res, false);
+    auth.createSessionCookie(req, res, user, false);
     res.json({ ok: true, status: auth.getRequestAuthStatus(req) });
   });
 
   app.post('/api/auth/lock', (req, res) => {
-    const status = auth.getRequestAuthStatus(req);
-    if (!status.authenticated) {
+    const session = auth.getRequestSession(req);
+    if (!session) {
       res.status(401).json({ error: 'Not authenticated' });
       return;
     }
-    auth.setSessionCookie(req, res, true);
+    auth.lockSession(session.sid);
     res.json({ ok: true, locked: true });
   });
 
   app.post('/api/auth/unlock', (req, res) => {
-    const clientKey = getClientKey(req);
+    const clientKey = `unlock:${getClientKey(req)}`;
     const limit = auth.checkRateLimit(clientKey);
     if (!limit.allowed) {
       res.setHeader('Retry-After', String(limit.retryAfterSec));
@@ -184,41 +225,94 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       return;
     }
 
-    const { secret } = (req.body ?? {}) as { secret?: string };
-    if (config.authMode === 'pangolin' && !secret) {
-      // In pangolin mode without a configured PIN/password, unlock directly
-      auth.setSessionCookie(req, res, false);
-      res.json({ ok: true, locked: false });
+    const session = auth.getRequestSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
       return;
     }
 
-    if (!secret || !auth.verifyUnlockSecret(secret)) {
+    const { secret } = (req.body ?? {}) as { secret?: string };
+    if (!secret || !auth.verifyUnlockSecret(session.userId, secret)) {
       auth.recordFailedAttempt(clientKey);
       res.status(401).json({ error: 'Incorrect password or PIN' });
       return;
     }
 
     auth.clearRateLimit(clientKey);
-    auth.setSessionCookie(req, res, false);
+    auth.unlockAndRotateSession(req, res, session.sid);
     res.json({ ok: true, locked: false });
   });
 
-  app.post('/api/auth/logout', (_req, res) => {
+  app.post('/api/auth/logout', (req, res) => {
+    const session = auth.getRequestSession(req);
+    if (session) {
+      auth.revokeSession(session.sid);
+    }
     auth.clearSessionCookie(res);
     res.json({ ok: true });
   });
 
   app.post('/api/auth/credentials', requireAuth, (req, res) => {
+    const session = auth.getRequestSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Active session required' });
+      return;
+    }
     const { currentPassword, newPassword, newPin } = (req.body ?? {}) as {
       currentPassword?: string;
       newPassword?: string;
       newPin?: string | null;
     };
     try {
-      auth.changeCredentials(currentPassword ?? '', newPassword, newPin);
+      const updatedUser = auth.changeCredentials(session.userId, currentPassword ?? '', newPassword, newPin);
+      if (newPassword !== undefined) {
+        // Re-issue a fresh rotated session for this device after invalidating all prior sessions
+        auth.createSessionCookie(req, res, updatedUser, false);
+      }
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Update failed' });
+    }
+  });
+
+  // --- Admin User Management Routes (each user has their own login) ---
+  app.get('/api/users', requireAdmin, (_req, res) => {
+    res.json({ users: auth.listUsers() });
+  });
+
+  app.post('/api/users', requireAdmin, (req, res) => {
+    const { username, password, role, pin } = (req.body ?? {}) as {
+      username?: string;
+      password?: string;
+      role?: UserRole;
+      pin?: string;
+    };
+    try {
+      const user = auth.createUser(username ?? '', password ?? '', role ?? 'user', pin);
+      res.status(201).json({ ok: true, user });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create user' });
+    }
+  });
+
+  app.patch('/api/users/:id', requireAdmin, (req, res) => {
+    const session = auth.getRequestSession(req);
+    const { disabled } = (req.body ?? {}) as { disabled?: boolean };
+    try {
+      const user = auth.setUserDisabled(String(req.params.id ?? ''), Boolean(disabled), session?.userId ?? '');
+      res.json({ ok: true, user });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update user' });
+    }
+  });
+
+  app.delete('/api/users/:id', requireAdmin, (req, res) => {
+    const session = auth.getRequestSession(req);
+    try {
+      auth.deleteUser(String(req.params.id ?? ''), session?.userId ?? '');
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete user' });
     }
   });
 
@@ -260,9 +354,8 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   });
 
   app.post('/api/files/upload', requireAuth, (req, res) => {
-    const targetFolder = typeof req.query.folder === 'string' && req.query.folder.trim()
-      ? req.query.folder.trim()
-      : 'Uploads';
+    const targetFolder =
+      typeof req.query.folder === 'string' && req.query.folder.trim() ? req.query.folder.trim() : 'Uploads';
 
     try {
       files.resolveSafePath(targetFolder);
@@ -280,13 +373,32 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     });
 
     const uploaded: VaultFileItem[] = [];
+    const activeWrites = new Map<string, fs.WriteStream>();
     const writePromises: Promise<void>[] = [];
     let uploadError: string | null = null;
+    let finished = false;
+
+    const cleanupIncomplete = () => {
+      for (const [absPath, stream] of activeWrites.entries()) {
+        stream.destroy();
+        try {
+          fs.unlinkSync(absPath);
+        } catch {
+          // ignore
+        }
+      }
+      activeWrites.clear();
+    };
+
+    req.on('aborted', () => {
+      if (!finished) cleanupIncomplete();
+    });
 
     busboy.on('file', (_fieldName, stream, info) => {
       const { filename } = info;
       const allocated = files.allocateUniqueFilePath(targetFolder, filename || 'upload.bin');
       const out = fs.createWriteStream(allocated.absPath);
+      activeWrites.set(allocated.absPath, out);
       let truncated = false;
 
       stream.on('limit', () => {
@@ -296,6 +408,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
 
       const done = new Promise<void>((resolve) => {
         out.on('finish', () => {
+          activeWrites.delete(allocated.absPath);
           if (truncated) {
             try {
               fs.unlinkSync(allocated.absPath);
@@ -309,6 +422,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
           resolve();
         });
         out.on('error', (err) => {
+          activeWrites.delete(allocated.absPath);
           uploadError = err.message;
           resolve();
         });
@@ -320,9 +434,11 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
 
     busboy.on('error', (err) => {
       uploadError = err instanceof Error ? err.message : 'Upload stream error';
+      cleanupIncomplete();
     });
 
     busboy.on('finish', async () => {
+      finished = true;
       await Promise.all(writePromises);
       if (uploadError) {
         res.status(413).json({ error: uploadError, uploaded });
@@ -347,7 +463,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
         res.status(404).json({ error: 'File not found' });
         return;
       }
-      res.setHeader('Content-Type', found.item.mimeType);
+      res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader(
         'Content-Disposition',
         `attachment; filename*=UTF-8''${encodeURIComponent(found.item.name)}`
@@ -441,7 +557,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     res.json({ ok: true });
   });
 
-  // --- Public Share Download Routes (optionally bypassed in Pangolin for external sharing) ---
+  // --- Public Share Download Routes ---
   app.get('/s/:token', (_req, res) => {
     res.sendFile(path.join(publicDir, 'share.html'));
   });
@@ -458,6 +574,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       res.status(404).json({ error: 'Shared file is no longer available.' });
       return;
     }
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       fileName: found.item.name,
       size: found.item.size,
@@ -476,13 +593,26 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       res.status(404).json({ error: 'This share link is invalid or has expired.' });
       return;
     }
-    const providedPassword =
-      (req.body as { password?: string } | undefined)?.password ??
-      (typeof req.query.password === 'string' ? req.query.password : undefined);
 
-    if (!shares.verifyPassword(share, providedPassword)) {
-      res.status(401).json({ error: 'Incorrect share password' });
-      return;
+    if (share.passwordHash) {
+      if (req.method !== 'POST') {
+        res.status(405).json({ error: 'Password-protected shares require POST download' });
+        return;
+      }
+      const clientKey = `share:${token}:${getClientKey(req)}`;
+      const limit = auth.checkRateLimit(clientKey);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSec));
+        res.status(429).json({ error: `Too many password attempts. Try again in ${limit.retryAfterSec}s.` });
+        return;
+      }
+      const providedPassword = (req.body as { password?: string } | undefined)?.password;
+      if (!shares.verifyPassword(share, providedPassword)) {
+        auth.recordFailedAttempt(clientKey);
+        res.status(401).json({ error: 'Incorrect share password' });
+        return;
+      }
+      auth.clearRateLimit(clientKey);
     }
 
     const found = files.getFileInfo(share.filePath);
@@ -492,6 +622,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     }
 
     shares.recordDownload(share.token);
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader(
       'Content-Disposition',
@@ -507,9 +638,10 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   app.use(express.static(publicDir, { index: 'index.html' }));
 
   const server = http.createServer(app);
-  const wss = attachVncWebSocketProxy(server, config, auth);
+  const { wss, closeAll } = attachVncWebSocketProxy(server, config, auth);
 
   const close = async () => {
+    closeAll();
     files.close();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -7,10 +7,12 @@ import type { VaultFileItem } from '@tabby/shared';
 export class FileVaultManager extends EventEmitter {
   private readonly watchers: fs.FSWatcher[] = [];
   private debounceTimer: NodeJS.Timeout | null = null;
+  private readonly realRootDir: string;
 
   constructor(public readonly rootDir: string) {
     super();
     this.ensureDefaultFolders();
+    this.realRootDir = fs.realpathSync(this.rootDir);
     this.startWatching();
   }
 
@@ -57,6 +59,12 @@ export class FileVaultManager extends EventEmitter {
     }, 200);
   }
 
+  private assertWithinRealRoot(candidateReal: string): void {
+    if (candidateReal !== this.realRootDir && !candidateReal.startsWith(this.realRootDir + path.sep)) {
+      throw new Error('Path traversal or symlink escape blocked');
+    }
+  }
+
   public resolveSafePath(relativePath: string): string {
     if (relativePath.includes('\0')) {
       throw new Error('Invalid path');
@@ -66,6 +74,23 @@ export class FileVaultManager extends EventEmitter {
     const target = path.resolve(rootResolved, normalized);
     if (target !== rootResolved && !target.startsWith(rootResolved + path.sep)) {
       throw new Error('Path traversal blocked');
+    }
+
+    // Verify no symlink escape on existing path or nearest existing ancestor
+    if (fs.existsSync(target)) {
+      const lstat = fs.lstatSync(target);
+      if (lstat.isSymbolicLink()) {
+        throw new Error('Symlinks are not permitted inside File Vault');
+      }
+      this.assertWithinRealRoot(fs.realpathSync(target));
+    } else {
+      let ancestor = path.dirname(target);
+      while (!fs.existsSync(ancestor) && ancestor !== path.dirname(ancestor)) {
+        ancestor = path.dirname(ancestor);
+      }
+      if (fs.existsSync(ancestor)) {
+        this.assertWithinRealRoot(fs.realpathSync(ancestor));
+      }
     }
     return target;
   }
@@ -79,7 +104,10 @@ export class FileVaultManager extends EventEmitter {
     return cleaned.length > 0 ? cleaned.slice(0, 180) : `file-${Date.now()}`;
   }
 
-  public allocateUniqueFilePath(folder: string, rawFileName: string): { absPath: string; relPath: string; fileName: string } {
+  public allocateUniqueFilePath(
+    folder: string,
+    rawFileName: string
+  ): { absPath: string; relPath: string; fileName: string } {
     const safeFolder = folder.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') || 'Uploads';
     const folderAbs = this.resolveSafePath(safeFolder);
     fs.mkdirSync(folderAbs, { recursive: true });
@@ -113,14 +141,15 @@ export class FileVaultManager extends EventEmitter {
       }
 
       for (const entry of entries) {
-        if (entry.name.startsWith('.')) continue;
+        if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
         const entryAbs = path.join(absDir, entry.name);
         const entryRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
           walk(entryAbs, entryRel);
         } else if (entry.isFile()) {
           try {
-            const stat = fs.statSync(entryAbs);
+            const stat = fs.lstatSync(entryAbs);
+            if (!stat.isFile() || stat.isSymbolicLink()) continue;
             const mimeType = (mime.lookup(entry.name) || 'application/octet-stream') as string;
             results.push({
               path: entryRel,
@@ -141,7 +170,7 @@ export class FileVaultManager extends EventEmitter {
 
     if (folderFilter && folderFilter !== 'all') {
       const targetDir = this.resolveSafePath(folderFilter);
-      if (fs.existsSync(targetDir) && fs.statSync(targetDir).isDirectory()) {
+      if (fs.existsSync(targetDir) && fs.lstatSync(targetDir).isDirectory()) {
         walk(targetDir, folderFilter.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''));
       }
     } else {
@@ -155,8 +184,8 @@ export class FileVaultManager extends EventEmitter {
   public getFileInfo(relativePath: string): { absPath: string; item: VaultFileItem } | null {
     const absPath = this.resolveSafePath(relativePath);
     if (!fs.existsSync(absPath)) return null;
-    const stat = fs.statSync(absPath);
-    if (!stat.isFile()) return null;
+    const stat = fs.lstatSync(absPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
 
     const rel = path.relative(this.rootDir, absPath).replace(/\\/g, '/');
     const folder = path.dirname(rel) === '.' ? 'Root' : path.dirname(rel);
@@ -179,9 +208,9 @@ export class FileVaultManager extends EventEmitter {
   public deleteFile(relativePath: string): boolean {
     const absPath = this.resolveSafePath(relativePath);
     if (!fs.existsSync(absPath)) return false;
-    const stat = fs.statSync(absPath);
-    if (!stat.isFile()) {
-      throw new Error('Cannot delete directories via file endpoint');
+    const stat = fs.lstatSync(absPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error('Cannot delete directories or symlinks via file endpoint');
     }
     fs.unlinkSync(absPath);
     this.notifyChanged();
@@ -190,7 +219,11 @@ export class FileVaultManager extends EventEmitter {
 
   public renameFile(relativePath: string, newName: string): VaultFileItem {
     const absPath = this.resolveSafePath(relativePath);
-    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+    if (!fs.existsSync(absPath)) {
+      throw new Error('File not found');
+    }
+    const stat = fs.lstatSync(absPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
       throw new Error('File not found');
     }
     const safeName = this.sanitizeFilename(newName);

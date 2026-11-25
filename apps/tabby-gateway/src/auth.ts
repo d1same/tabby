@@ -1,28 +1,58 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { IncomingMessage } from 'node:http';
 import type { Request, Response } from 'express';
-import type { AuthStatus } from '@tabby/shared';
+import type { AuthStatus, UserAccountPublic, UserRole } from '@tabby/shared';
 import type { GatewayConfig } from './config.js';
 
 const SESSION_COOKIE = 'tabby_session';
 const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
 const MAX_ATTEMPTS = 8;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
+const MAX_RATE_BUCKETS = 10_000;
+const MAX_ACTIVE_SESSIONS = 2_000;
+const USERNAME_REGEX = /^[a-z0-9._-]{2,32}$/;
+
+const DUMMY_HASH = hashSecret('tabby-timing-equalization-dummy-secret-v1');
+
+export interface StoredUser {
+  id: string;
+  username: string;
+  passwordHash: string;
+  pinHash: string | null;
+  role: UserRole;
+  disabled: boolean;
+  tokenVersion: number;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
 
 interface StoredAuth {
-  passwordHash: string | null;
-  pinHash: string | null;
+  version: number;
+  users: StoredUser[];
   sessionSecret: string;
   internalToken: string;
   updatedAt: string;
 }
 
 interface SessionPayload {
-  sub: string;
+  sid: string;
+  uid: string;
+  ver: number;
   iat: number;
   exp: number;
+}
+
+export interface ServerSession {
+  sid: string;
+  userId: string;
+  username: string;
+  role: UserRole;
+  tokenVersion: number;
   locked: boolean;
+  createdAt: number;
+  expiresAt: number;
 }
 
 interface RateBucket {
@@ -46,11 +76,17 @@ export function verifySecret(plain: string, stored: string): boolean {
   return crypto.timingSafeEqual(derived, expected);
 }
 
+export function normalizeUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
 export class AuthManager {
   private readonly authFile: string;
   private readonly internalTokenFile: string;
   private state: StoredAuth;
+  private readonly sessions = new Map<string, ServerSession>();
   private readonly rateBuckets = new Map<string, RateBucket>();
+  private readonly revokeListeners = new Set<(event: { sid?: string; userId?: string }) => void>();
 
   constructor(private readonly config: GatewayConfig) {
     fs.mkdirSync(config.configDir, { recursive: true });
@@ -59,12 +95,49 @@ export class AuthManager {
     this.state = this.loadOrInit();
   }
 
+  public onSessionRevoked(listener: (event: { sid?: string; userId?: string }) => void): () => void {
+    this.revokeListeners.add(listener);
+    return () => this.revokeListeners.delete(listener);
+  }
+
+  private emitRevocation(event: { sid?: string; userId?: string }): void {
+    for (const listener of this.revokeListeners) {
+      try {
+        listener(event);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
   private loadOrInit(): StoredAuth {
     if (fs.existsSync(this.authFile)) {
-      const parsed = JSON.parse(fs.readFileSync(this.authFile, 'utf8')) as Partial<StoredAuth>;
+      const parsed = JSON.parse(fs.readFileSync(this.authFile, 'utf8')) as Partial<StoredAuth> & {
+        passwordHash?: string | null;
+        pinHash?: string | null;
+      };
+
+      let users: StoredUser[] = Array.isArray(parsed.users) ? parsed.users : [];
+      // Migrate legacy v1 single-password auth.json smoothly
+      if (users.length === 0 && parsed.passwordHash) {
+        users = [
+          {
+            id: crypto.randomUUID(),
+            username: this.config.adminUsername || 'admin',
+            passwordHash: parsed.passwordHash,
+            pinHash: parsed.pinHash ?? null,
+            role: 'admin',
+            disabled: false,
+            tokenVersion: 1,
+            createdAt: new Date().toISOString(),
+            lastLoginAt: null,
+          },
+        ];
+      }
+
       const state: StoredAuth = {
-        passwordHash: parsed.passwordHash ?? null,
-        pinHash: parsed.pinHash ?? null,
+        version: 2,
+        users,
         sessionSecret: this.config.sessionSecret || parsed.sessionSecret || crypto.randomBytes(32).toString('hex'),
         internalToken: parsed.internalToken || crypto.randomBytes(32).toString('hex'),
         updatedAt: parsed.updatedAt ?? new Date().toISOString(),
@@ -73,10 +146,25 @@ export class AuthManager {
       return state;
     }
 
-    const initialPasswordHash = this.config.adminPassword ? hashSecret(this.config.adminPassword) : null;
+    const users: StoredUser[] = [];
+    if (this.config.adminPassword) {
+      const uname = USERNAME_REGEX.test(this.config.adminUsername) ? this.config.adminUsername : 'admin';
+      users.push({
+        id: crypto.randomUUID(),
+        username: uname,
+        passwordHash: hashSecret(this.config.adminPassword),
+        pinHash: null,
+        role: 'admin',
+        disabled: false,
+        tokenVersion: 1,
+        createdAt: new Date().toISOString(),
+        lastLoginAt: null,
+      });
+    }
+
     const state: StoredAuth = {
-      passwordHash: initialPasswordHash,
-      pinHash: null,
+      version: 2,
+      users,
       sessionSecret: this.config.sessionSecret || crypto.randomBytes(32).toString('hex'),
       internalToken: crypto.randomBytes(32).toString('hex'),
       updatedAt: new Date().toISOString(),
@@ -86,7 +174,9 @@ export class AuthManager {
   }
 
   private writeState(state: StoredAuth): void {
-    fs.writeFileSync(this.authFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+    const tmp = `${this.authFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, this.authFile);
     fs.writeFileSync(this.internalTokenFile, state.internalToken, { mode: 0o600 });
   }
 
@@ -95,6 +185,9 @@ export class AuthManager {
   }
 
   public isInternalRequest(req: Request): boolean {
+    const remote = req.socket.remoteAddress || '';
+    const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    if (!isLoopback) return false;
     const header = req.get('x-tabby-internal-token');
     if (!header) return false;
     const a = Buffer.from(header);
@@ -105,17 +198,31 @@ export class AuthManager {
 
   public needsSetup(): boolean {
     if (this.config.authMode === 'pangolin') return false;
-    return !this.state.passwordHash;
+    return this.state.users.length === 0;
   }
 
-  public getPangolinUser(req: Request): string | null {
-    return (
-      req.get('remote-user') ||
-      req.get('x-auth-user') ||
-      req.get('x-forwarded-user') ||
-      req.get('x-pangolin-user') ||
-      null
-    );
+  public getPangolinUser(req: IncomingMessage | Request): string | null {
+    const headers = req.headers;
+    const raw =
+      headers['remote-user'] ||
+      headers['x-auth-user'] ||
+      headers['x-forwarded-user'] ||
+      headers['x-pangolin-user'];
+    const val = Array.isArray(raw) ? raw[0] : raw;
+    if (!val || typeof val !== 'string') return null;
+    const cleaned = val.trim();
+    return cleaned.length > 0 && cleaned.length <= 128 ? cleaned : null;
+  }
+
+  private pruneRateBuckets(now: number): void {
+    if (this.rateBuckets.size < MAX_RATE_BUCKETS) return;
+    for (const [k, v] of this.rateBuckets.entries()) {
+      if (now > v.resetAt) this.rateBuckets.delete(k);
+    }
+    if (this.rateBuckets.size >= MAX_RATE_BUCKETS) {
+      const firstKey = this.rateBuckets.keys().next().value;
+      if (firstKey) this.rateBuckets.delete(firstKey);
+    }
   }
 
   public checkRateLimit(clientKey: string): { allowed: boolean; retryAfterSec: number } {
@@ -132,6 +239,7 @@ export class AuthManager {
 
   public recordFailedAttempt(clientKey: string): void {
     const now = Date.now();
+    this.pruneRateBuckets(now);
     const bucket = this.rateBuckets.get(clientKey);
     if (!bucket || now > bucket.resetAt) {
       this.rateBuckets.set(clientKey, { count: 1, resetAt: now + ATTEMPT_WINDOW_MS });
@@ -144,65 +252,176 @@ export class AuthManager {
     this.rateBuckets.delete(clientKey);
   }
 
-  public setupPassword(password: string, pin?: string): void {
+  public toPublicUser(user: StoredUser): UserAccountPublic {
+    return {
+      id: user.id,
+      username: user.username,
+      role: user.role,
+      disabled: user.disabled,
+      hasPin: Boolean(user.pinHash),
+      createdAt: user.createdAt,
+      lastLoginAt: user.lastLoginAt,
+    };
+  }
+
+  public listUsers(): UserAccountPublic[] {
+    return this.state.users.map((u) => this.toPublicUser(u));
+  }
+
+  public setupAdmin(usernameRaw: string, password: string, pin?: string): StoredUser {
     if (!this.needsSetup()) {
-      throw new Error('Password is already configured');
+      throw new Error('Initial admin account is already configured');
     }
-    if (!password || password.length < 8) {
-      throw new Error('Password must be at least 8 characters');
+    const username = normalizeUsername(usernameRaw || 'admin');
+    if (!USERNAME_REGEX.test(username)) {
+      throw new Error('Username must be 2–32 characters (letters, numbers, ., _, -)');
     }
-    this.state.passwordHash = hashSecret(password);
-    if (pin && pin.trim().length >= 4) {
-      this.state.pinHash = hashSecret(pin.trim());
+    if (!password || password.length < 10) {
+      throw new Error('Master password must be at least 10 characters');
     }
+    if (pin && pin.trim().length > 0 && pin.trim().length < 4) {
+      throw new Error('Quick-lock PIN must be at least 4 characters');
+    }
+
+    const admin: StoredUser = {
+      id: crypto.randomUUID(),
+      username,
+      passwordHash: hashSecret(password),
+      pinHash: pin && pin.trim().length >= 4 ? hashSecret(pin.trim()) : null,
+      role: 'admin',
+      disabled: false,
+      tokenVersion: 1,
+      createdAt: new Date().toISOString(),
+      lastLoginAt: new Date().toISOString(),
+    };
+    this.state.users.push(admin);
+    this.state.updatedAt = new Date().toISOString();
+    this.writeState(this.state);
+    return admin;
+  }
+
+  public createUser(usernameRaw: string, password: string, role: UserRole = 'user', pin?: string): UserAccountPublic {
+    const username = normalizeUsername(usernameRaw);
+    if (!USERNAME_REGEX.test(username)) {
+      throw new Error('Username must be 2–32 characters (letters, numbers, ., _, -)');
+    }
+    if (this.state.users.some((u) => u.username === username)) {
+      throw new Error('A user with that username already exists');
+    }
+    if (!password || password.length < 10) {
+      throw new Error('Password must be at least 10 characters');
+    }
+    const user: StoredUser = {
+      id: crypto.randomUUID(),
+      username,
+      passwordHash: hashSecret(password),
+      pinHash: pin && pin.trim().length >= 4 ? hashSecret(pin.trim()) : null,
+      role: role === 'admin' ? 'admin' : 'user',
+      disabled: false,
+      tokenVersion: 1,
+      createdAt: new Date().toISOString(),
+      lastLoginAt: null,
+    };
+    this.state.users.push(user);
+    this.state.updatedAt = new Date().toISOString();
+    this.writeState(this.state);
+    return this.toPublicUser(user);
+  }
+
+  public setUserDisabled(userId: string, disabled: boolean, actorUserId: string): UserAccountPublic {
+    const user = this.state.users.find((u) => u.id === userId);
+    if (!user) throw new Error('User not found');
+    if (user.id === actorUserId && disabled) {
+      throw new Error('You cannot disable your own active account');
+    }
+    user.disabled = disabled;
+    if (disabled) {
+      user.tokenVersion += 1;
+      this.revokeAllUserSessions(user.id);
+    }
+    this.state.updatedAt = new Date().toISOString();
+    this.writeState(this.state);
+    return this.toPublicUser(user);
+  }
+
+  public deleteUser(userId: string, actorUserId: string): void {
+    if (userId === actorUserId) {
+      throw new Error('You cannot delete your own active account');
+    }
+    const idx = this.state.users.findIndex((u) => u.id === userId);
+    if (idx < 0) throw new Error('User not found');
+    const [removed] = this.state.users.splice(idx, 1);
+    this.revokeAllUserSessions(removed.id);
     this.state.updatedAt = new Date().toISOString();
     this.writeState(this.state);
   }
 
-  public changeCredentials(currentPassword: string, newPassword?: string, newPin?: string | null): void {
-    if (this.state.passwordHash && !verifySecret(currentPassword, this.state.passwordHash)) {
+  public authenticateUser(usernameRaw: string, password: string): StoredUser | null {
+    const username = normalizeUsername(usernameRaw || '');
+    const user = this.state.users.find((u) => u.username === username);
+    if (!user || user.disabled) {
+      // Equalize scrypt work so invalid usernames do not fast-fail
+      verifySecret(password || '', DUMMY_HASH);
+      return null;
+    }
+    if (!verifySecret(password, user.passwordHash)) {
+      return null;
+    }
+    user.lastLoginAt = new Date().toISOString();
+    this.writeState(this.state);
+    return user;
+  }
+
+  public changeCredentials(
+    userId: string,
+    currentPassword: string,
+    newPassword?: string,
+    newPin?: string | null
+  ): StoredUser {
+    const user = this.state.users.find((u) => u.id === userId);
+    if (!user || user.disabled) throw new Error('Account not found');
+    if (!verifySecret(currentPassword, user.passwordHash)) {
       throw new Error('Current password is incorrect');
     }
     if (newPassword !== undefined) {
-      if (newPassword.length < 8) {
-        throw new Error('New password must be at least 8 characters');
+      if (newPassword.length < 10) {
+        throw new Error('New password must be at least 10 characters');
       }
-      this.state.passwordHash = hashSecret(newPassword);
+      user.passwordHash = hashSecret(newPassword);
+      // Invalidate all existing sessions across all devices on password change
+      user.tokenVersion += 1;
+      this.revokeAllUserSessions(user.id);
     }
     if (newPin === null) {
-      this.state.pinHash = null;
+      user.pinHash = null;
     } else if (typeof newPin === 'string' && newPin.trim().length > 0) {
       if (newPin.trim().length < 4) {
         throw new Error('Quick-lock PIN must be at least 4 characters');
       }
-      this.state.pinHash = hashSecret(newPin.trim());
+      user.pinHash = hashSecret(newPin.trim());
     }
     this.state.updatedAt = new Date().toISOString();
     this.writeState(this.state);
+    return user;
   }
 
-  public verifyPassword(password: string): boolean {
-    if (!this.state.passwordHash) return false;
-    return verifySecret(password, this.state.passwordHash);
-  }
-
-  public verifyUnlockSecret(secret: string): boolean {
-    if (this.state.pinHash && verifySecret(secret, this.state.pinHash)) {
-      return true;
+  public verifyUnlockSecret(userId: string, secret: string): boolean {
+    const user = this.state.users.find((u) => u.id === userId && !u.disabled);
+    if (!user) {
+      verifySecret(secret || '', DUMMY_HASH);
+      return false;
     }
-    if (this.state.passwordHash && verifySecret(secret, this.state.passwordHash)) {
-      return true;
-    }
-    return false;
+    if (user.pinHash && verifySecret(secret, user.pinHash)) return true;
+    return verifySecret(secret, user.passwordHash);
   }
 
-  public signSession(payload: SessionPayload): string {
+  private signToken(payload: SessionPayload): string {
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
     const sig = crypto.createHmac('sha256', this.state.sessionSecret).update(encoded).digest('base64url');
     return `${encoded}.${sig}`;
   }
 
-  public verifySessionToken(token: string | undefined): SessionPayload | null {
+  private verifyTokenSignature(token: string | undefined): SessionPayload | null {
     if (!token) return null;
     const dot = token.indexOf('.');
     if (dot <= 0) return null;
@@ -216,7 +435,7 @@ export class AuthManager {
     }
     try {
       const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
-      if (!payload.exp || Date.now() > payload.exp) return null;
+      if (!payload.sid || !payload.uid || !payload.exp || Date.now() > payload.exp) return null;
       return payload;
     } catch {
       return null;
@@ -235,13 +454,41 @@ export class AuthManager {
     return undefined;
   }
 
-  public setSessionCookie(req: Request, res: Response, locked = false): void {
+  private pruneSessions(): void {
     const now = Date.now();
-    const token = this.signSession({
-      sub: this.getPangolinUser(req) ?? 'owner',
-      iat: now,
-      exp: now + SESSION_TTL_MS,
+    for (const [sid, session] of this.sessions.entries()) {
+      if (now > session.expiresAt) this.sessions.delete(sid);
+    }
+    while (this.sessions.size >= MAX_ACTIVE_SESSIONS) {
+      const oldest = this.sessions.keys().next().value;
+      if (!oldest) break;
+      this.sessions.delete(oldest);
+      this.emitRevocation({ sid: oldest });
+    }
+  }
+
+  public createSessionCookie(req: Request, res: Response, user: StoredUser, locked = false): ServerSession {
+    this.pruneSessions();
+    const now = Date.now();
+    const sid = crypto.randomBytes(24).toString('base64url');
+    const session: ServerSession = {
+      sid,
+      userId: user.id,
+      username: user.username,
+      role: user.role,
+      tokenVersion: user.tokenVersion,
       locked,
+      createdAt: now,
+      expiresAt: now + SESSION_TTL_MS,
+    };
+    this.sessions.set(sid, session);
+
+    const token = this.signToken({
+      sid,
+      uid: user.id,
+      ver: user.tokenVersion,
+      iat: now,
+      exp: session.expiresAt,
     });
     const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
     res.cookie(SESSION_COOKIE, token, {
@@ -251,23 +498,81 @@ export class AuthManager {
       path: '/',
       maxAge: SESSION_TTL_MS,
     });
+    return session;
+  }
+
+  public lockSession(sid: string): boolean {
+    const session = this.sessions.get(sid);
+    if (!session) return false;
+    session.locked = true;
+    this.emitRevocation({ sid });
+    return true;
+  }
+
+  public unlockAndRotateSession(req: Request, res: Response, oldSid: string): ServerSession | null {
+    const oldSession = this.sessions.get(oldSid);
+    if (!oldSession) return null;
+    const user = this.state.users.find((u) => u.id === oldSession.userId && !u.disabled);
+    if (!user) return null;
+    this.sessions.delete(oldSid);
+    return this.createSessionCookie(req, res, user, false);
+  }
+
+  public revokeSession(sid: string): void {
+    if (this.sessions.delete(sid)) {
+      this.emitRevocation({ sid });
+    }
+  }
+
+  public revokeAllUserSessions(userId: string): void {
+    for (const [sid, session] of this.sessions.entries()) {
+      if (session.userId === userId) {
+        this.sessions.delete(sid);
+      }
+    }
+    this.emitRevocation({ userId });
   }
 
   public clearSessionCookie(res: Response): void {
     res.clearCookie(SESSION_COOKIE, { path: '/' });
   }
 
+  public resolveSessionFromToken(token: string | undefined): ServerSession | null {
+    const payload = this.verifyTokenSignature(token);
+    if (!payload) return null;
+    const session = this.sessions.get(payload.sid);
+    if (!session) return null;
+    if (Date.now() > session.expiresAt) {
+      this.sessions.delete(payload.sid);
+      return null;
+    }
+    const user = this.state.users.find((u) => u.id === session.userId);
+    if (!user || user.disabled || user.tokenVersion !== payload.ver || user.tokenVersion !== session.tokenVersion) {
+      this.sessions.delete(payload.sid);
+      return null;
+    }
+    return session;
+  }
+
+  public getRequestSession(req: Request): ServerSession | null {
+    const token = (req.cookies?.[SESSION_COOKIE] as string | undefined) ?? this.parseCookieToken(req.headers.cookie);
+    return this.resolveSessionFromToken(token);
+  }
+
   public getRequestAuthStatus(req: Request): AuthStatus {
     const pangolinUser = this.getPangolinUser(req);
-    const token = (req.cookies?.[SESSION_COOKIE] as string | undefined) ?? this.parseCookieToken(req.headers.cookie);
-    const session = this.verifySessionToken(token);
+    const session = this.getRequestSession(req);
 
     if (this.config.authMode === 'pangolin') {
+      // Fail-closed: require a non-empty Pangolin identity header from the trusted proxy
+      const authenticated = Boolean(pangolinUser);
       return {
         mode: 'pangolin',
         needsSetup: false,
-        authenticated: true,
-        locked: session?.locked ?? false,
+        authenticated,
+        locked: Boolean(session?.locked),
+        username: pangolinUser,
+        role: authenticated ? 'admin' : null,
         pangolinUser,
         idleLockMinutes: this.config.idleLockMinutes,
         publicUrl: this.config.publicUrl || undefined,
@@ -283,6 +588,8 @@ export class AuthManager {
       needsSetup,
       authenticated,
       locked,
+      username: session?.username ?? null,
+      role: session?.role ?? null,
       pangolinUser,
       idleLockMinutes: this.config.idleLockMinutes,
       publicUrl: this.config.publicUrl || undefined,
@@ -295,15 +602,25 @@ export class AuthManager {
     return status.authenticated && !status.locked;
   }
 
-  public isAuthorizedCookieHeader(cookieHeader: string | undefined): boolean {
+  public isAdmin(req: Request): boolean {
+    if (this.isInternalRequest(req)) return true;
+    const status = this.getRequestAuthStatus(req);
+    return status.authenticated && !status.locked && status.role === 'admin';
+  }
+
+  public authorizeUpgrade(req: IncomingMessage): { authorized: boolean; sid: string; userId: string } {
     if (this.config.authMode === 'pangolin') {
-      const token = this.parseCookieToken(cookieHeader);
-      const session = this.verifySessionToken(token);
-      return !(session?.locked ?? false);
+      const pangolinUser = this.getPangolinUser(req);
+      if (!pangolinUser) return { authorized: false, sid: '', userId: '' };
+      const token = this.parseCookieToken(req.headers.cookie);
+      const session = this.resolveSessionFromToken(token);
+      if (session?.locked) return { authorized: false, sid: '', userId: '' };
+      return { authorized: true, sid: `pangolin:${pangolinUser}`, userId: `pangolin:${pangolinUser}` };
     }
-    if (this.needsSetup()) return false;
-    const token = this.parseCookieToken(cookieHeader);
-    const session = this.verifySessionToken(token);
-    return Boolean(session && !session.locked);
+    if (this.needsSetup()) return { authorized: false, sid: '', userId: '' };
+    const token = this.parseCookieToken(req.headers.cookie);
+    const session = this.resolveSessionFromToken(token);
+    if (!session || session.locked) return { authorized: false, sid: '', userId: '' };
+    return { authorized: true, sid: session.sid, userId: session.userId };
   }
 }

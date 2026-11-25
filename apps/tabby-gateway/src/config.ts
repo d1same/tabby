@@ -8,6 +8,7 @@ export interface GatewayConfig {
   configDir: string;
   filesDir: string;
   authMode: AuthMode;
+  adminUsername: string;
   adminPassword?: string;
   sessionSecret?: string;
   trustProxy: boolean;
@@ -16,6 +17,7 @@ export interface GatewayConfig {
   idleLockMinutes: number;
   vncHost: string;
   vncPort: number;
+  maxVncConnectionsPerUser: number;
 }
 
 function parseAuthMode(raw: string | undefined): AuthMode {
@@ -38,6 +40,7 @@ export function loadGatewayConfig(overrides: Partial<GatewayConfig> = {}): Gatew
     configDir,
     filesDir,
     authMode: overrides.authMode ?? parseAuthMode(process.env.TABBY_AUTH_MODE),
+    adminUsername: (overrides.adminUsername ?? process.env.TABBY_ADMIN_USERNAME ?? 'admin').trim().toLowerCase(),
     adminPassword: overrides.adminPassword ?? (process.env.TABBY_ADMIN_PASSWORD || undefined),
     sessionSecret: overrides.sessionSecret ?? (process.env.TABBY_SESSION_SECRET || undefined),
     trustProxy: overrides.trustProxy ?? (process.env.TABBY_TRUST_PROXY ?? 'true') !== 'false',
@@ -48,5 +51,6 @@ export function loadGatewayConfig(overrides: Partial<GatewayConfig> = {}): Gatew
       overrides.idleLockMinutes ?? Math.max(0, Number(process.env.TABBY_IDLE_LOCK_MINUTES ?? 60) || 0),
     vncHost: overrides.vncHost ?? process.env.TABBY_VNC_HOST ?? '127.0.0.1',
     vncPort: overrides.vncPort ?? Number(process.env.TABBY_VNC_PORT ?? 5901),
+    maxVncConnectionsPerUser: overrides.maxVncConnectionsPerUser ?? 8,
   };
 }

@@ -7,20 +7,24 @@ Tabby is purpose-built to sit cleanly behind **[Pangolin](https://github.com/fos
 Copy `.env.example` to `.env` and set your Pangolin domain:
 
 ```env
+TABBY_BIND_HOST=127.0.0.1
+TABBY_PORT=8080
 TABBY_PUBLIC_URL=https://tabby.yourdomain.com
 TABBY_TRUST_PROXY=true
 
-# Recommended: Pangolin SSO in front + Tabby master password / quick-lock PIN
+# Recommended: Pangolin SSO in front + mandatory per-user Tabby login & quick-lock PIN
 TABBY_AUTH_MODE=hybrid
 
-# Or if you want zero extra login prompt inside Tabby (relying strictly on Pangolin SSO):
+# Optional: Fail-closed Pangolin proxy mode (requires Pangolin to pass Remote-User / X-Auth-User;
+# direct requests without that header are strictly rejected with 401 Unauthorized)
 # TABBY_AUTH_MODE=pangolin
 ```
 
 ## 2. Connect Tabby to Newt / Pangolin
 
-In your `docker-compose.yml`:
-- If **Newt** runs on the same Docker host, attach both containers to the same Docker network (e.g., `pangolin`), OR bind Tabby to localhost (`127.0.0.1:8080:8080`) and point Newt to `127.0.0.1:8080`.
+By default, `docker-compose.yml` binds Tabby strictly to `127.0.0.1:8080` with `no-new-privileges:true` so port `8080` is never exposed on untrusted network interfaces:
+- If **Newt** runs on the same Docker host, attach both containers to the same Docker network (e.g., `pangolin`), OR point Newt directly to `127.0.0.1:8080`.
+- Only set `TABBY_BIND_HOST=0.0.0.0` if you also want direct LAN access from your home Windows PC (keep `TABBY_AUTH_MODE=hybrid` so every user must still log in!).
 - Start Tabby:
 
 ```bash

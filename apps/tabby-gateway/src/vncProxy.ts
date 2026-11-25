@@ -5,22 +5,89 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { AuthManager } from './auth.js';
 import type { GatewayConfig } from './config.js';
 
+interface TrackedSocket {
+  ws: WebSocket;
+  sid: string;
+  userId: string;
+  alive: boolean;
+}
+
+export function isAllowedOrigin(req: IncomingMessage, config: GatewayConfig): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true; // Non-browser clients / native wrappers without Origin
+
+  let originUrl: URL;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  const allowedHosts = new Set<string>();
+  const reqHost = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+  if (reqHost) allowedHosts.add(reqHost.toLowerCase());
+
+  if (config.publicUrl) {
+    try {
+      const pub = new URL(config.publicUrl);
+      allowedHosts.add(pub.host.toLowerCase());
+    } catch {
+      // ignore invalid publicUrl
+    }
+  }
+
+  return allowedHosts.has(originUrl.host.toLowerCase());
+}
+
 /**
- * Authenticated WebSocket-to-RFB TCP bridge for noVNC <-> internal Xtigervnc.
- * Eliminates external websockify processes and enforces Tabby auth on every upgrade.
+ * Authenticated, Origin-validated WebSocket-to-RFB TCP bridge for noVNC <-> internal Xtigervnc.
+ * Enforces CSWSH Origin checks, server-side session revocation, per-user connection caps, and keepalive cleanup.
  */
 export function attachVncWebSocketProxy(
   server: import('node:http').Server,
   config: GatewayConfig,
   auth: AuthManager
-): WebSocketServer {
+): { wss: WebSocketServer; closeAll: () => void } {
+  const tracked = new Set<TrackedSocket>();
+
   const wss = new WebSocketServer({
     noServer: true,
+    maxPayload: 16 * 1024 * 1024,
     handleProtocols: (protocols) => {
       if (protocols.has('binary')) return 'binary';
       return false;
     },
   });
+
+  // Immediately drop active VNC streams on lock, logout, password change, or account disable
+  const unsubscribe = auth.onSessionRevoked(({ sid, userId }) => {
+    for (const item of tracked) {
+      if ((sid && item.sid === sid) || (userId && item.userId === userId)) {
+        try {
+          item.ws.close(4001, 'Session locked or revoked');
+        } catch {
+          item.ws.terminate();
+        }
+      }
+    }
+  });
+
+  // Periodic keepalive ping to reclaim leaked sockets
+  const heartbeat = setInterval(() => {
+    for (const item of tracked) {
+      if (!item.alive) {
+        item.ws.terminate();
+        continue;
+      }
+      item.alive = false;
+      try {
+        item.ws.ping();
+      } catch {
+        item.ws.terminate();
+      }
+    }
+  }, 30_000);
+  heartbeat.unref();
 
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const urlPath = (req.url || '').split('?')[0];
@@ -28,18 +95,42 @@ export function attachVncWebSocketProxy(
       return;
     }
 
-    if (!auth.isAuthorizedCookieHeader(req.headers.cookie)) {
+    if (!isAllowedOrigin(req, config)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const authz = auth.authorizeUpgrade(req);
+    if (!authz.authorized) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
 
+    let userConnections = 0;
+    for (const item of tracked) {
+      if (item.userId === authz.userId) userConnections += 1;
+    }
+    if (userConnections >= config.maxVncConnectionsPerUser) {
+      socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req);
+      wss.emit('connection', ws, req, authz);
     });
   });
 
-  wss.on('connection', (ws: WebSocket) => {
+  wss.on('connection', (ws: WebSocket, _req: IncomingMessage, authz: { sid: string; userId: string }) => {
+    const entry: TrackedSocket = { ws, sid: authz.sid, userId: authz.userId, alive: true };
+    tracked.add(entry);
+
+    ws.on('pong', () => {
+      entry.alive = true;
+    });
+
     const target = net.createConnection({ host: config.vncHost, port: config.vncPort });
     target.setNoDelay(true);
 
@@ -65,6 +156,7 @@ export function attachVncWebSocketProxy(
     });
 
     ws.on('message', (data: Buffer | ArrayBuffer | Buffer[]) => {
+      entry.alive = true;
       if (target.destroyed) return;
       if (Buffer.isBuffer(data)) {
         target.write(data);
@@ -75,14 +167,26 @@ export function attachVncWebSocketProxy(
       }
     });
 
-    ws.on('close', () => {
+    const cleanup = () => {
+      tracked.delete(entry);
       if (!target.destroyed) target.end();
-    });
+    };
 
+    ws.on('close', cleanup);
     ws.on('error', () => {
+      tracked.delete(entry);
       if (!target.destroyed) target.destroy();
     });
   });
 
-  return wss;
+  const closeAll = () => {
+    unsubscribe();
+    clearInterval(heartbeat);
+    for (const item of tracked) {
+      item.ws.terminate();
+    }
+    tracked.clear();
+  };
+
+  return { wss, closeAll };
 }

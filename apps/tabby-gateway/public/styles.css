@@ -649,6 +649,44 @@ body {
   border-left: 3px solid var(--danger);
 }
 
+.connect-detail {
+  color: var(--text-secondary);
+  max-width: 380px;
+  font-size: 13.5px;
+}
+
+.share-file-label {
+  margin-bottom: 14px;
+}
+
+.modal-card-wide {
+  max-width: 520px;
+  max-height: 88vh;
+  overflow-y: auto;
+}
+
+.users-section {
+  margin-top: 18px;
+}
+
+.section-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin-bottom: 16px;
+}
+
+.section-heading {
+  font-size: 13.5px;
+  font-weight: 650;
+  margin-bottom: 10px;
+}
+
+.create-user-form {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 @media (max-width: 680px) {
   .dock-label {
     display: none;

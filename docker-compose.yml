@@ -7,12 +7,15 @@ services:
     restart: unless-stopped
     # Important: Chromium/Electron needs generous /dev/shm when running multiple chat & web apps
     shm_size: "2gb"
+    security_opt:
+      - no-new-privileges:true
     ports:
-      # Change to "127.0.0.1:8080:8080" or remove entirely if routing exclusively over a shared Pangolin/Newt Docker network
-      - "${TABBY_PORT:-8080}:8080"
+      # Bound to 127.0.0.1 by default for safety behind Pangolin/Newt; set TABBY_BIND_HOST=0.0.0.0 in .env for direct LAN access
+      - "${TABBY_BIND_HOST:-127.0.0.1}:${TABBY_PORT:-8080}:8080"
     environment:
       - TZ=${TZ:-America/Los_Angeles}
       - TABBY_AUTH_MODE=${TABBY_AUTH_MODE:-hybrid}
+      - TABBY_ADMIN_USERNAME=${TABBY_ADMIN_USERNAME:-admin}
       - TABBY_ADMIN_PASSWORD=${TABBY_ADMIN_PASSWORD:-}
       - TABBY_SESSION_SECRET=${TABBY_SESSION_SECRET:-}
       - TABBY_TRUST_PROXY=${TABBY_TRUST_PROXY:-true}

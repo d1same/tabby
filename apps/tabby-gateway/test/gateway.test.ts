@@ -1,9 +1,9 @@
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { createGatewayServer, type GatewayInstance } from '../src/server.js';
 
@@ -30,11 +30,16 @@ function extractCookie(res: Response): string {
   return setCookie.split(';')[0] || '';
 }
 
-describe('Tabby Gateway API & Security', () => {
+describe('Tabby Gateway — Security Audit & Regression Suite', () => {
   let gw: GatewayInstance | null = null;
   let dir = '';
+  let dummyVnc: net.Server | null = null;
 
   afterEach(async () => {
+    if (dummyVnc) {
+      await new Promise<void>((resolve) => dummyVnc!.close(() => resolve()));
+      dummyVnc = null;
+    }
     if (gw) {
       await gw.close();
       gw = null;
@@ -44,107 +49,216 @@ describe('Tabby Gateway API & Security', () => {
     }
   });
 
-  it('completes first-run setup, lock/PIN unlock, and guards VNC websocket', async () => {
+  it('enforces mandatory per-user login, admin roles, session revocation on logout/password-change/disable, and lock/PIN rotation', async () => {
     const started = await startTestGateway({ authMode: 'hybrid' });
     gw = started.gw;
     dir = started.dir;
 
     const health = await fetch(`${started.baseUrl}/api/health`).then((r) => r.json());
     assert.equal(health.status, 'ok');
+    assert.equal('authMode' in health, false, 'health endpoint must not leak authMode internals');
 
     const statusBefore = await fetch(`${started.baseUrl}/api/auth/status`).then((r) => r.json());
     assert.equal(statusBefore.needsSetup, true);
     assert.equal(statusBefore.authenticated, false);
 
-    // Unauthenticated API & VNC upgrade must be rejected
-    const unauthFiles = await fetch(`${started.baseUrl}/api/files`);
-    assert.equal(unauthFiles.status, 401);
+    // Unauthenticated API & VNC upgrade rejected
+    assert.equal((await fetch(`${started.baseUrl}/api/files`)).status, 401);
 
+    // Setup admin account
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'owner', password: 'SuperSecretPassword123!', pin: '2468' }),
+    });
+    assert.equal(setupRes.status, 200);
+    const adminCookie = extractCookie(setupRes);
+    assert.ok(adminCookie.startsWith('tabby_session='));
+
+    // Admin creates a second standard user account
+    const createUserRes = await fetch(`${started.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'guest1', password: 'GuestStrongPassword123!', role: 'user' }),
+    });
+    assert.equal(createUserRes.status, 201);
+    const { user: guestUser } = await createUserRes.json();
+
+    // Standard user logs in with their own credentials
+    const guestLoginRes = await fetch(`${started.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'guest1', password: 'GuestStrongPassword123!' }),
+    });
+    assert.equal(guestLoginRes.status, 200);
+    const guestCookie = extractCookie(guestLoginRes);
+
+    // Standard user can access files, but CANNOT manage users (403)
+    assert.equal((await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: guestCookie } })).status, 200);
+    assert.equal((await fetch(`${started.baseUrl}/api/users`, { headers: { Cookie: guestCookie } })).status, 403);
+
+    // Admin disables guest1 -> existing guest1 cookie is immediately invalidated server-side!
+    const disableRes = await fetch(`${started.baseUrl}/api/users/${guestUser.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ disabled: true }),
+    });
+    assert.equal(disableRes.status, 200);
+    assert.equal((await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: guestCookie } })).status, 401);
+
+    // Lock admin session server-side -> SAME cookie is now blocked until unlocked!
+    const lockRes = await fetch(`${started.baseUrl}/api/auth/lock`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(lockRes.status, 200);
+    assert.equal((await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: adminCookie } })).status, 401);
+
+    // Wrong PIN fails, correct PIN unlocks and rotates session cookie
+    assert.equal(
+      (
+        await fetch(`${started.baseUrl}/api/auth/unlock`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+          body: JSON.stringify({ secret: '0000' }),
+        })
+      ).status,
+      401
+    );
+
+    const unlockRes = await fetch(`${started.baseUrl}/api/auth/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ secret: '2468' }),
+    });
+    assert.equal(unlockRes.status, 200);
+    const rotatedCookie = extractCookie(unlockRes);
+    assert.notEqual(rotatedCookie, adminCookie, 'unlock must rotate session identifier');
+    // Old pre-rotation cookie is dead
+    assert.equal((await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: adminCookie } })).status, 401);
+    assert.equal((await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: rotatedCookie } })).status, 200);
+
+    // Password change revokes prior sessions immediately and issues rotated cookie
+    const pwChangeRes = await fetch(`${started.baseUrl}/api/auth/credentials`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: rotatedCookie },
+      body: JSON.stringify({
+        currentPassword: 'SuperSecretPassword123!',
+        newPassword: 'EvenNewerStrongPassword456!',
+      }),
+    });
+    assert.equal(pwChangeRes.status, 200);
+    const postPwCookie = extractCookie(pwChangeRes);
+    assert.equal((await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: rotatedCookie } })).status, 401);
+    assert.equal((await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: postPwCookie } })).status, 200);
+
+    // Logout revokes cookie server-side (replaying same cookie fails)
+    await fetch(`${started.baseUrl}/api/auth/logout`, { method: 'POST', headers: { Cookie: postPwCookie } });
+    assert.equal((await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: postPwCookie } })).status, 401);
+  });
+
+  it('blocks CSRF, CSWSH cross-origin WebSockets, and immediately closes live VNC WebSocket on lock', async () => {
+    // Spin up a dummy TCP server acting as internal Xtigervnc
+    dummyVnc = net.createServer((sock) => {
+      sock.write('RFB 003.008\n');
+    });
+    await new Promise<void>((resolve) => dummyVnc!.listen(0, '127.0.0.1', () => resolve()));
+    const vncPort = (dummyVnc.address() as AddressInfo).port;
+
+    const started = await startTestGateway({ authMode: 'hybrid', vncPort });
+    gw = started.gw;
+    dir = started.dir;
+
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'SuperSecretPassword123!' }),
+    });
+    const cookie = extractCookie(setupRes);
+
+    // CSRF: cross-site Sec-Fetch-Site or mismatched Origin must return 403
+    const csrfRes = await fetch(`${started.baseUrl}/api/auth/lock`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://evil.attacker.example' },
+    });
+    assert.equal(csrfRes.status, 403);
+
+    const fetchSiteRes = await fetch(`${started.baseUrl}/api/auth/lock`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Sec-Fetch-Site': 'cross-site' },
+    });
+    assert.equal(fetchSiteRes.status, 403);
+
+    // CSWSH: cross-origin WebSocket upgrade must be rejected
     await assert.rejects(
       () =>
         new Promise<void>((resolve, reject) => {
-          const ws = new WebSocket(`${started.baseUrl.replace('http', 'ws')}/vnc/ws`);
+          const ws = new WebSocket(`${started.baseUrl.replace('http', 'ws')}/vnc/ws`, ['binary'], {
+            headers: { Cookie: cookie, Origin: 'https://evil.attacker.example' },
+          });
           ws.on('open', () => resolve());
           ws.on('error', (err) => reject(err));
         })
     );
 
-    // Perform initial setup with password + PIN
-    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'SuperSecretPassword123!', pin: '2468' }),
+    // Valid same-origin WebSocket connects and receives RFB handshake, then closes when session locks!
+    const wsCloseCode = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${started.baseUrl.replace('http', 'ws')}/vnc/ws`, ['binary'], {
+        headers: { Cookie: cookie, Origin: started.baseUrl },
+      });
+      ws.on('error', reject);
+      ws.once('message', async () => {
+        // Lock session -> gateway must tear down live VNC WebSocket immediately
+        await fetch(`${started.baseUrl}/api/auth/lock`, { method: 'POST', headers: { Cookie: cookie } });
+      });
+      ws.once('close', (code) => resolve(code));
     });
-    assert.equal(setupRes.status, 200);
-    const cookie = extractCookie(setupRes);
-    assert.ok(cookie.startsWith('tabby_session='));
-
-    // Authenticated request works
-    const filesRes = await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: cookie } });
-    assert.equal(filesRes.status, 200);
-
-    // Lock workspace
-    const lockRes = await fetch(`${started.baseUrl}/api/auth/lock`, {
-      method: 'POST',
-      headers: { Cookie: cookie },
-    });
-    assert.equal(lockRes.status, 200);
-    const lockedCookie = extractCookie(lockRes);
-
-    // Locked session cannot access files
-    const blockedRes = await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: lockedCookie } });
-    assert.equal(blockedRes.status, 401);
-
-    // Wrong PIN fails
-    const badUnlock = await fetch(`${started.baseUrl}/api/auth/unlock`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: lockedCookie },
-      body: JSON.stringify({ secret: '0000' }),
-    });
-    assert.equal(badUnlock.status, 401);
-
-    // Correct PIN unlocks
-    const okUnlock = await fetch(`${started.baseUrl}/api/auth/unlock`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: lockedCookie },
-      body: JSON.stringify({ secret: '2468' }),
-    });
-    assert.equal(okUnlock.status, 200);
-    const unlockedCookie = extractCookie(okUnlock);
-    const filesAfter = await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: unlockedCookie } });
-    assert.equal(filesAfter.status, 200);
+    assert.equal(wsCloseCode, 4001);
   });
 
-  it('uploads, downloads, blocks path traversal, and serves password-protected expiring share links', async () => {
-    const started = await startTestGateway({ authMode: 'pangolin' });
+  it('blocks path traversal & symlink escapes, enforces POST-only share passwords, and fails closed in pangolin mode', async () => {
+    const started = await startTestGateway({ authMode: 'pangolin', trustProxy: true });
     gw = started.gw;
     dir = started.dir;
 
+    // Fail-closed: pangolin mode WITHOUT identity header MUST reject with 401
+    assert.equal((await fetch(`${started.baseUrl}/api/files`)).status, 401);
+
+    const authHeaders = { 'Remote-User': 'owner@yourdomain.com' };
+
+    // Upload file with valid Pangolin header
     const form = new FormData();
     form.append('files', new Blob(['hello tabby vault'], { type: 'text/plain' }), 'notes.txt');
-
     const uploadRes = await fetch(`${started.baseUrl}/api/files/upload?folder=Uploads`, {
       method: 'POST',
+      headers: authHeaders,
       body: form,
     });
     assert.equal(uploadRes.status, 201);
-    const uploadJson = await uploadRes.json();
-    assert.equal(uploadJson.files.length, 1);
-    assert.equal(uploadJson.files[0].path, 'Uploads/notes.txt');
 
     // Path traversal blocked
-    const travRes = await fetch(`${started.baseUrl}/api/files/download?path=../../etc/passwd`);
-    assert.equal(travRes.status, 400);
+    assert.equal(
+      (await fetch(`${started.baseUrl}/api/files/download?path=../../etc/passwd`, { headers: authHeaders })).status,
+      400
+    );
 
-    // Download uploaded file
-    const dlRes = await fetch(`${started.baseUrl}/api/files/download?path=Uploads/notes.txt`);
-    assert.equal(dlRes.status, 200);
-    assert.equal(await dlRes.text(), 'hello tabby vault');
+    // Symlink escape inside Uploads/ pointing outside shared-files MUST be blocked!
+    const secretOutside = path.join(dir, 'config', 'auth.json');
+    const symlinkPath = path.join(dir, 'shared-files', 'Uploads', 'leak-link.json');
+    fs.symlinkSync(secretOutside, symlinkPath);
+    const symlinkDl = await fetch(`${started.baseUrl}/api/files/download?path=Uploads/leak-link.json`, {
+      headers: authHeaders,
+    });
+    assert.equal(symlinkDl.status, 400);
+
+    // Symlink must also be excluded from directory listing
+    const listJson = await fetch(`${started.baseUrl}/api/files`, { headers: authHeaders }).then((r) => r.json());
+    assert.equal(listJson.files.some((f: { name: string }) => f.name === 'leak-link.json'), false);
 
     // Create password-protected 1-download share link
     const shareRes = await fetch(`${started.baseUrl}/api/shares`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         filePath: 'Uploads/notes.txt',
         expiresInMinutes: 60,
@@ -154,10 +268,14 @@ describe('Tabby Gateway API & Security', () => {
     });
     assert.equal(shareRes.status, 201);
     const { share } = await shareRes.json();
-    assert.ok(share.token);
-    assert.equal(share.hasPassword, true);
 
-    // Wrong password rejected
+    // Query-string GET password attempt must be rejected (405) so secrets never hit access logs
+    const getPwRes = await fetch(
+      `${started.baseUrl}/api/public/share/${share.token}/download?password=share-secret`
+    );
+    assert.equal(getPwRes.status, 405);
+
+    // Wrong POST password rejected
     const badShareDl = await fetch(`${started.baseUrl}/api/public/share/${share.token}/download`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -165,7 +283,7 @@ describe('Tabby Gateway API & Security', () => {
     });
     assert.equal(badShareDl.status, 401);
 
-    // Correct password downloads and consumes single-use limit
+    // Correct POST password succeeds and consumes single-use limit
     const goodShareDl = await fetch(`${started.baseUrl}/api/public/share/${share.token}/download`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -174,36 +292,32 @@ describe('Tabby Gateway API & Security', () => {
     assert.equal(goodShareDl.status, 200);
     assert.equal(await goodShareDl.text(), 'hello tabby vault');
 
-    // Second attempt is expired/exhausted
-    const exhaustedDl = await fetch(`${started.baseUrl}/api/public/share/${share.token}`);
-    assert.equal(exhaustedDl.status, 404);
+    // Second attempt is exhausted
+    assert.equal((await fetch(`${started.baseUrl}/api/public/share/${share.token}`)).status, 404);
   });
 
-  it('serves portal HTML, vendored noVNC ES module, PWA manifest, and Pangolin identity headers', async () => {
-    const started = await startTestGateway({ authMode: 'pangolin', trustProxy: true });
+  it('serves strict CSP headers, vendored noVNC ES module, share.js, and PWA manifest', async () => {
+    const started = await startTestGateway({ authMode: 'hybrid' });
     gw = started.gw;
     dir = started.dir;
 
     const indexRes = await fetch(`${started.baseUrl}/`);
     assert.equal(indexRes.status, 200);
-    const html = await indexRes.text();
-    assert.ok(html.includes('Tabby — Personal Workspace'));
+    const csp = indexRes.headers.get('content-security-policy') || '';
+    assert.ok(csp.includes("script-src 'self'"));
+    assert.ok(!csp.includes('unsafe-inline'));
+    assert.equal(indexRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(indexRes.headers.get('x-content-type-options'), 'nosniff');
 
     const novncRes = await fetch(`${started.baseUrl}/vendor/novnc/core/rfb.js`);
     assert.equal(novncRes.status, 200);
-    const rfbSrc = await novncRes.text();
-    assert.ok(rfbSrc.includes('class RFB'));
+    assert.ok((await novncRes.text()).includes('class RFB'));
+
+    const shareJsRes = await fetch(`${started.baseUrl}/share.js`);
+    assert.equal(shareJsRes.status, 200);
 
     const manifestRes = await fetch(`${started.baseUrl}/manifest.json`);
     assert.equal(manifestRes.status, 200);
-    const manifest = await manifestRes.json();
-    assert.equal(manifest.short_name, 'Tabby');
-
-    const authRes = await fetch(`${started.baseUrl}/api/auth/status`, {
-      headers: { 'Remote-User': 'owner@yourdomain.com' },
-    });
-    const authJson = await authRes.json();
-    assert.equal(authJson.authenticated, true);
-    assert.equal(authJson.pangolinUser, 'owner@yourdomain.com');
+    assert.equal((await manifestRes.json()).short_name, 'Tabby');
   });
 });

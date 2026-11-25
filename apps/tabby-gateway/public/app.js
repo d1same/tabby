@@ -26,6 +26,14 @@ function showToast(message, type = 'success') {
   }, 3600);
 }
 
+function setEmptyMessage(container, text) {
+  container.textContent = '';
+  const el = document.createElement('div');
+  el.className = 'empty-state';
+  el.textContent = text;
+  container.appendChild(el);
+}
+
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   const units = ['KB', 'MB', 'GB', 'TB'];
@@ -83,32 +91,37 @@ function renderAuthState(auth) {
   }
 
   if (auth.needsSetup) {
-    $('auth-heading').textContent = 'Set up your Tabby Vault';
+    $('auth-heading').textContent = 'Set up your Tabby Admin Account';
     $('auth-description').textContent =
-      'Create a master password to protect your persistent chats, emails, and File Vault.';
+      'Create your admin username and master password. You can add additional user logins anytime in Security.';
     setupForm.classList.remove('hidden');
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
     disconnectVnc();
-    $('setup-password').focus();
+    $('setup-username').focus();
     return;
   }
 
   if (!auth.authenticated) {
-    $('auth-heading').textContent = 'Sign in to Tabby';
+    $('auth-heading').textContent = auth.mode === 'pangolin' ? 'Pangolin Authentication Required' : 'Sign in to Tabby';
     $('auth-description').textContent =
-      'Sign in once to resume Telegram, WhatsApp, Gmail, SMS, Discord & Home Assistant right where you left off.';
-    loginForm.classList.remove('hidden');
+      auth.mode === 'pangolin'
+        ? 'Direct access without a verified Pangolin identity header is blocked. Open Tabby through your Pangolin domain.'
+        : 'Sign in with your Tabby account to resume Telegram, WhatsApp, Gmail, SMS, Discord & Home Assistant.';
+    if (auth.mode !== 'pangolin') {
+      loginForm.classList.remove('hidden');
+      $('login-username').focus();
+    }
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
     disconnectVnc();
-    $('login-password').focus();
     return;
   }
 
   if (auth.locked) {
     $('auth-heading').textContent = 'Workspace Locked';
-    $('auth-description').textContent = 'Your apps remain running safely in the background. Enter your PIN or password to resume.';
+    $('auth-description').textContent =
+      'Your apps remain running safely in Docker. Enter your PIN or account password to resume.';
     unlockForm.classList.remove('hidden');
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
@@ -118,6 +131,8 @@ function renderAuthState(auth) {
   }
 
   // Authorized & unlocked!
+  $('dock-user-label').textContent = auth.username ? `Tabby (${auth.username})` : 'Tabby';
+  $('admin-users-section').classList.toggle('hidden', auth.role !== 'admin');
   screen.classList.add('hidden');
   $('dock-anchor').classList.remove('hidden');
   resetIdleTimer();
@@ -169,7 +184,7 @@ function disconnectVnc() {
     }
     state.rfb = null;
   }
-  $('vnc-screen').innerHTML = '';
+  $('vnc-screen').textContent = '';
 }
 
 function connectVnc() {
@@ -177,7 +192,7 @@ function connectVnc() {
   if (!state.auth || !state.auth.authenticated || state.auth.locked) return;
 
   const target = $('vnc-screen');
-  target.innerHTML = '';
+  target.textContent = '';
   setStatusDot('connecting');
   showConnectBanner(
     'Connecting to your workspace…',
@@ -263,6 +278,73 @@ async function lockWorkspace() {
   }
 }
 
+// Admin Users Management
+async function refreshUsersList() {
+  if (state.auth?.role !== 'admin') return;
+  const list = $('users-list');
+  try {
+    const data = await apiJson('/api/users');
+    list.textContent = '';
+    for (const u of data.users || []) {
+      const row = document.createElement('div');
+      row.className = 'file-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'file-meta';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'file-name';
+      nameEl.textContent = `${u.username} (${u.role})${u.disabled ? ' — Disabled' : ''}`;
+      const det = document.createElement('div');
+      det.className = 'file-details';
+      det.textContent = u.lastLoginAt
+        ? `Last login: ${new Date(u.lastLoginAt).toLocaleString()}`
+        : 'Never signed in yet';
+      meta.append(nameEl, det);
+
+      const actions = document.createElement('div');
+      actions.className = 'file-actions';
+
+      if (u.username !== state.auth?.username) {
+        const toggleBtn = document.createElement('button');
+        toggleBtn.className = 'btn btn-secondary btn-sm';
+        toggleBtn.textContent = u.disabled ? 'Enable' : 'Disable';
+        toggleBtn.addEventListener('click', async () => {
+          try {
+            await apiJson(`/api/users/${encodeURIComponent(u.id)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ disabled: !u.disabled }),
+            });
+            showToast(`${u.username} ${u.disabled ? 'enabled' : 'disabled & signed out'}`);
+            refreshUsersList();
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn btn-danger btn-sm';
+        delBtn.textContent = 'Delete';
+        delBtn.addEventListener('click', async () => {
+          if (!confirm(`Delete user "${u.username}"?`)) return;
+          try {
+            await apiJson(`/api/users/${encodeURIComponent(u.id)}`, { method: 'DELETE' });
+            showToast(`Deleted user ${u.username}`);
+            refreshUsersList();
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        });
+        actions.append(toggleBtn, delBtn);
+      }
+
+      row.append(meta, actions);
+      list.appendChild(row);
+    }
+  } catch (err) {
+    setEmptyMessage(list, err.message);
+  }
+}
+
 // File Vault Logic
 function connectFileEvents() {
   if (state.vaultEventSource) return;
@@ -290,16 +372,18 @@ async function refreshVault() {
     const data = await apiJson(`/api/files${query}`);
     renderFilesList(data.files || []);
   } catch (err) {
-    list.innerHTML = `<div class="empty-state">${err.message}</div>`;
+    setEmptyMessage(list, err.message);
   }
 }
 
 function renderFilesList(items) {
   const list = $('vault-list');
-  list.innerHTML = '';
+  list.textContent = '';
   if (!items.length) {
-    list.innerHTML =
-      '<div class="empty-state">No files here yet.<br/>Drop files anywhere on this window or download something inside WhatsApp, Telegram, Discord, or Gmail.</div>';
+    setEmptyMessage(
+      list,
+      'No files here yet. Drop files anywhere on this window or download something inside WhatsApp, Telegram, Discord, or Gmail.'
+    );
     return;
   }
 
@@ -355,9 +439,9 @@ function renderFilesList(items) {
 
 function renderSharesList(shares) {
   const list = $('vault-list');
-  list.innerHTML = '';
+  list.textContent = '';
   if (!shares.length) {
-    list.innerHTML = '<div class="empty-state">No active share links. Click "Share" on any file to create an expiring link.</div>';
+    setEmptyMessage(list, 'No active share links. Click "Share" on any file to create an expiring link.');
     return;
   }
 
@@ -451,6 +535,7 @@ function openShareModal(fileItem) {
 $('setup-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   setAuthError('');
+  const username = $('setup-username').value;
   const password = $('setup-password').value;
   const confirmPw = $('setup-confirm').value;
   const pin = $('setup-pin').value;
@@ -461,10 +546,10 @@ $('setup-form').addEventListener('submit', async (e) => {
   try {
     const data = await apiJson('/api/auth/setup', {
       method: 'POST',
-      body: JSON.stringify({ password, pin: pin || undefined }),
+      body: JSON.stringify({ username, password, pin: pin || undefined }),
     });
     renderAuthState(data.status);
-    showToast('Tabby Vault secured!');
+    showToast('Tabby Admin account created!');
   } catch (err) {
     setAuthError(err.message);
   }
@@ -476,7 +561,10 @@ $('login-form').addEventListener('submit', async (e) => {
   try {
     const data = await apiJson('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ password: $('login-password').value }),
+      body: JSON.stringify({
+        username: $('login-username').value,
+        password: $('login-password').value,
+      }),
     });
     $('login-password').value = '';
     renderAuthState(data.status);
@@ -612,8 +700,11 @@ $('copy-share-url-btn').addEventListener('click', async () => {
   showToast('Share URL copied!');
 });
 
-// Security Modal
-$('settings-btn').addEventListener('click', () => $('security-modal').classList.remove('hidden'));
+// Security & Users Modal
+$('settings-btn').addEventListener('click', () => {
+  $('security-modal').classList.remove('hidden');
+  refreshUsersList();
+});
 $('close-security-btn').addEventListener('click', () => $('security-modal').classList.add('hidden'));
 $('credentials-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -630,11 +721,32 @@ $('credentials-form').addEventListener('submit', async (e) => {
     $('sec-new-pw').value = '';
     $('sec-new-pin').value = '';
     $('security-modal').classList.add('hidden');
-    showToast('Security settings updated');
+    showToast('Credentials updated — other sessions revoked');
   } catch (err) {
     showToast(err.message, 'error');
   }
 });
+
+$('create-user-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const res = await apiJson('/api/users', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: $('new-user-name').value,
+        password: $('new-user-pw').value,
+        role: $('new-user-role').value,
+      }),
+    });
+    $('new-user-name').value = '';
+    $('new-user-pw').value = '';
+    showToast(`Created user "${res.user.username}"`);
+    refreshUsersList();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+});
+
 $('logout-btn').addEventListener('click', async () => {
   await apiJson('/api/auth/logout', { method: 'POST' });
   $('security-modal').classList.add('hidden');
@@ -670,7 +782,7 @@ window.addEventListener('drop', (e) => {
   }
 });
 
-// Keyboard Shortcut: Ctrl+Shift+L locks workspace, Ctrl+Shift+U opens File Vault
+// Keyboard Shortcuts
 window.addEventListener('keydown', (e) => {
   if (!state.auth?.authenticated || state.auth?.locked) return;
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
@@ -684,7 +796,7 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Expose hook for Tabby Desktop (Windows wrapper)
+// Expose minimal hook for Tabby Desktop (Windows wrapper)
 window.__tabbyPortal = {
   openVault: openVaultDrawer,
   lock: lockWorkspace,
