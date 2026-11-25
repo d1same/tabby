@@ -1,0 +1,34 @@
+services:
+  tabby:
+    image: ghcr.io/d1same/tabby:latest
+    container_name: tabby
+    restart: unless-stopped
+    shm_size: "2gb"
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # Change 8088 if another Unraid container already uses that host port
+      - "8088:8080"
+    environment:
+      - TZ=America/Los_Angeles
+      - TABBY_AUTH_MODE=hybrid
+      - TABBY_ADMIN_USERNAME=admin
+      - TABBY_TRUST_PROXY=true
+      - TABBY_PUBLIC_URL=https://tabby.yourdomain.com
+      - TABBY_MAX_UPLOAD_MB=1024
+      - TABBY_IDLE_LOCK_MINUTES=60
+      - TABBY_DISPLAY_RESOLUTION=1600x960
+    volumes:
+      - /mnt/user/appdata/tabby/profiles:/data/profiles
+      - /mnt/user/appdata/tabby/config:/data/config
+      - /mnt/user/appdata/tabby/shared-files:/data/shared-files
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
+      - net.unraid.docker.webui=http://[IP]:[PORT:8080]/
+      - net.unraid.docker.icon=https://raw.githubusercontent.com/d1same/tabby/main/apps/tabby-gateway/public/icons/tabby.svg
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
