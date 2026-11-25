@@ -207,7 +207,7 @@ function createStarterState(): TabbyWorkspaceState {
   };
 }
 
-let workspaceState: TabbyWorkspaceState = loadWorkspaceState();
+let workspaceState: TabbyWorkspaceState;
 let mainWindow: BrowserWindow | null = null;
 let contentBounds: Rectangle = { x: 76, y: 44, width: 1200, height: 800 };
 let contentVisible = true;
@@ -217,6 +217,12 @@ const serviceViews = new Map<string, WebContentsView>();
 const runtimeStatuses = new Map<string, ServiceRuntimeStatus>();
 const configuredPartitions = new Set<string>();
 const webContentsToServiceId = new Map<number, string>();
+
+function writeWorkspaceFile(next: TabbyWorkspaceState): void {
+  const tmp = `${WORKSPACE_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
+  fs.renameSync(tmp, WORKSPACE_FILE);
+}
 
 function loadWorkspaceState(): TabbyWorkspaceState {
   if (fs.existsSync(WORKSPACE_FILE)) {
@@ -230,16 +236,16 @@ function loadWorkspaceState(): TabbyWorkspaceState {
     }
   }
   const initial = createStarterState();
-  saveWorkspaceState(initial);
+  writeWorkspaceFile(initial);
   return initial;
 }
 
 function saveWorkspaceState(next: TabbyWorkspaceState): void {
   workspaceState = next;
-  const tmp = `${WORKSPACE_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
-  fs.renameSync(tmp, WORKSPACE_FILE);
+  writeWorkspaceFile(next);
 }
+
+workspaceState = loadWorkspaceState();
 
 function uniqueDownloadPath(fileName: string): string {
   const safe = path.basename(fileName || 'download.bin').replace(/[\x00-\x1f<>:"/\\|?*]/g, '_');

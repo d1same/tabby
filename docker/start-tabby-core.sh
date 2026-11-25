@@ -22,4 +22,4 @@ ELECTRON_BIN="/app/node_modules/.bin/electron"
 if [ ! -x "$ELECTRON_BIN" ]; then
   ELECTRON_BIN="/app/apps/tabby-core/node_modules/.bin/electron"
 fi
-exec "$ELECTRON_BIN" . --no-sandbox --disable-dev-shm-usage
+exec "$ELECTRON_BIN" . --no-sandbox --disable-dev-shm-usage --disable-gpu
