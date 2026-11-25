@@ -320,6 +320,15 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     const manifestRes = await fetch(`${started.baseUrl}/manifest.json`);
     assert.equal(manifestRes.status, 200);
     assert.equal((await manifestRes.json()).short_name, 'Tabby');
+
+    // Integrity check: every $('id') referenced in app.js MUST exist in index.html
+    const appJsRes = await fetch(`${started.baseUrl}/app.js`);
+    assert.equal(appJsRes.status, 200);
+    const appJsSrc = await appJsRes.text();
+    const indexHtml = await (await fetch(`${started.baseUrl}/`)).text();
+    const referencedIds = [...new Set([...appJsSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))];
+    const missingIds = referencedIds.filter((id) => !indexHtml.includes(`id="${id}"`));
+    assert.deepEqual(missingIds, [], `app.js references missing HTML element IDs: ${missingIds.join(', ')}`);
   });
 
   it('guards /api/clipboard endpoints with auth, PNG magic-byte validation, and File Vault containment', async () => {

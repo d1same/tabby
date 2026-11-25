@@ -39,9 +39,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Silence ALSA soundcard errors inside headless Docker containers
 RUN printf 'pcm.!default {\n  type null\n}\nctl.!default {\n  type null\n}\n' > /etc/asound.conf
 
-# Create non-root tabby user
+# Create non-root tabby user and X11 socket directory
 RUN useradd -m -s /bin/bash -u 1001 tabby && \
-    mkdir -p /app /data && \
+    mkdir -p /app /data /tmp/.X11-unix && \
+    chmod 1777 /tmp/.X11-unix && \
     chown -R tabby:tabby /app /data
 
 WORKDIR /app

@@ -7,7 +7,7 @@
     <meta name="theme-color" content="#0c0f14" />
     <title>Tabby — Personal Workspace</title>
     <link rel="icon" type="image/svg+xml" href="/icons/tabby.svg" />
-    <link rel="manifest" href="/manifest.json" />
+    <link rel="manifest" href="/manifest.json" crossorigin="use-credentials" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -104,6 +104,9 @@
         </button>
         <button id="open-clipboard-btn" class="dock-btn" title="Sync clipboard with remote workspace">
           <span>Clipboard</span>
+        </button>
+        <button id="open-alerts-btn" class="dock-btn" title="Windows notifications &amp; recent SMS/MFA codes">
+          <span id="alerts-btn-label">Alerts</span>
         </button>
         <select id="quality-select" class="dock-select" aria-label="Stream quality" title="Stream quality">
           <option value="fast" selected>Fast &amp; Smooth</option>
