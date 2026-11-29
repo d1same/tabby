@@ -22,4 +22,8 @@
   <Config Name="Max Upload Size (MB)" Target="TABBY_MAX_UPLOAD_MB" Default="1024" Type="Variable" Display="advanced" Required="false">1024</Config>
   <Config Name="Idle Auto-Lock (Minutes)" Target="TABBY_IDLE_LOCK_MINUTES" Default="60" Type="Variable" Display="advanced" Required="false">60</Config>
   <Config Name="Initial Display Resolution" Target="TABBY_DISPLAY_RESOLUTION" Default="1600x960" Type="Variable" Display="advanced" Required="false">1600x960</Config>
+  <Config Name="Stream Transport Mode (websockets or webrtc)" Target="TABBY_STREAM_MODE" Default="websockets" Type="Variable" Display="advanced" Required="false">websockets</Config>
+  <Config Name="Crisp 4:4:4 Text Mode (Full Color)" Target="TABBY_SELKIES_FULLCOLOR" Default="true" Type="Variable" Display="advanced" Required="false">true</Config>
+  <Config Name="Target Bitrate (kbps)" Target="TABBY_SELKIES_BITRATE" Default="12000" Type="Variable" Display="advanced" Required="false">12000</Config>
+  <Config Name="Optional WebRTC Single UDP Port" Target="TABBY_WEBRTC_UDP_PORT" Default="" Type="Variable" Display="advanced" Required="false"></Config>
 </Container>

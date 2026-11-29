@@ -9,6 +9,11 @@ services:
     ports:
       # Change 8088 if another Unraid container already uses that host port
       - "8088:8080"
+      # Optional: uncomment for ultra-low-latency WebRTC UDP streaming (single port!)
+      # - "59000:59000/udp"
+    # Optional: uncomment to enable Intel QuickSync / AMD VA-API hardware encoding
+    # devices:
+    #   - /dev/dri:/dev/dri
     environment:
       - TZ=America/Los_Angeles
       - TABBY_AUTH_MODE=hybrid
@@ -18,6 +23,11 @@ services:
       - TABBY_MAX_UPLOAD_MB=1024
       - TABBY_IDLE_LOCK_MINUTES=60
       - TABBY_DISPLAY_RESOLUTION=1600x960
+      # Crisp 4:4:4 text & low-latency streaming tuning (WebSockets default behind Pangolin; set webrtc for UDP)
+      - TABBY_STREAM_MODE=websockets
+      - TABBY_SELKIES_FULLCOLOR=true
+      - TABBY_SELKIES_BITRATE=12000
+      # - TABBY_WEBRTC_UDP_PORT=59000
     volumes:
       - /mnt/user/appdata/tabby/profiles:/data/profiles
       - /mnt/user/appdata/tabby/config:/data/config

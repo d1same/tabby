@@ -331,12 +331,23 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     assert.deepEqual(missingIds, [], `app.js references missing HTML element IDs: ${missingIds.join(', ')}`);
   });
 
-  it('guards Selkies /stream/* HTTP & WebSocket proxy with auth, CSWSH Origin checks, loopback Origin normalization, and lock teardown', async () => {
+  it('guards Selkies /stream/* HTTP & WebSocket proxy with auth, CSWSH/CSRF Origin checks, POST body forwarding, loopback Origin normalization, and lock teardown', async () => {
     let seenCookieHeader: string | undefined;
     let seenWsOrigin: string | undefined;
+    let seenPostBody = '';
 
     const dummySelkies = http.createServer((req, res) => {
       seenCookieHeader = req.headers.cookie;
+      if (req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(Buffer.from(c)));
+        req.on('end', () => {
+          seenPostBody = Buffer.concat(chunks).toString('utf8');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, echoed: seenPostBody }));
+        });
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<html><body>Selkies OK</body></html>');
     });
@@ -371,6 +382,31 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
       assert.ok((streamRes.headers.get('content-security-policy') || '').includes("frame-ancestors 'self'"));
       assert.equal(seenCookieHeader, undefined, 'Tabby session cookie must never leak to internal Selkies');
       assert.ok((await streamRes.text()).includes('Selkies OK'));
+
+      // Cross-origin CSRF POST to /stream/api/switch MUST be rejected (403)
+      const csrfSwitchRes = await fetch(`${started.baseUrl}/stream/api/switch`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          Origin: 'https://evil.attacker.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'webrtc' }),
+      });
+      assert.equal(csrfSwitchRes.status, 403);
+
+      // Same-origin authenticated POST to /stream/api/switch MUST forward JSON body intact (not consumed by express.json)
+      const switchRes = await fetch(`${started.baseUrl}/stream/api/switch`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          Origin: started.baseUrl,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'webrtc' }),
+      });
+      assert.equal(switchRes.status, 200);
+      assert.equal(seenPostBody, '{"mode":"webrtc"}');
 
       // CSWSH: cross-origin WebSocket upgrade on /stream/websockets MUST be rejected
       await assert.rejects(

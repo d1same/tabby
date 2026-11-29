@@ -96,7 +96,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   });
 
   app.use(cookieParser());
-  app.use(express.json({ limit: '2mb' }));
+  app.use('/api', express.json({ limit: '2mb' }));
 
   // CSRF & Cross-Site Origin guard for all state-changing API requests
   app.use('/api', (req, res, next) => {

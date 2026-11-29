@@ -38,7 +38,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxss1 \
     libxtst6 \
     libxshmfence1 \
-    && ( [ "$(dpkg --print-architecture)" != "amd64" ] || apt-get install -y --no-install-recommends intel-media-va-driver || true ) \
+    vainfo \
+    && ( [ "$(dpkg --print-architecture)" != "amd64" ] || apt-get install -y --no-install-recommends intel-media-va-driver i965-va-driver || true ) \
     && ARCH="$(dpkg --print-architecture)" \
     && DEB="selkies-2.2.1-debianbookworm-${ARCH}.deb" \
     && case "${ARCH}" in \
@@ -55,8 +56,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Route ALSA audio to PulseAudio so Electron apps stream audio & mic over Selkies Opus
 RUN printf 'pcm.!default {\n  type pulse\n}\nctl.!default {\n  type pulse\n}\n' > /etc/asound.conf
 
-# Create non-root tabby user, X11 socket directory, and PulseAudio runtime directories
-RUN useradd -m -s /bin/bash -u 1001 tabby && \
+# Create non-root tabby user (with video/render groups for /dev/dri VA-API), X11, and PulseAudio runtime dirs
+RUN groupadd -f render && \
+    groupadd -f video && \
+    useradd -m -s /bin/bash -u 1001 -G video,render tabby && \
     mkdir -p /app /data /tmp/.X11-unix /tmp/pulse /tmp/runtime-tabby && \
     chmod 1777 /tmp/.X11-unix && \
     chmod 700 /tmp/runtime-tabby && \
@@ -88,7 +91,7 @@ RUN npm run build:docker && \
 
 USER tabby
 
-EXPOSE 8080
+EXPOSE 8080 59000/udp
 
 VOLUME ["/data/profiles", "/data/config", "/data/shared-files"]
 

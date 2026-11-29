@@ -33,15 +33,78 @@ done
 INIT_RES="${TABBY_DISPLAY_RESOLUTION:-1600x960}"
 /usr/bin/selkies resize "${INIT_RES}" || true
 
+STREAM_MODE="${TABBY_STREAM_MODE:-websockets}"
+ENCODER="${TABBY_SELKIES_ENCODER:-h264enc}"
+FULLCOLOR="${TABBY_SELKIES_FULLCOLOR:-true}"
+RATE_CONTROL="${TABBY_SELKIES_RATE_CONTROL:-cbr}"
+BITRATE="${TABBY_SELKIES_BITRATE:-12000}"
+VIDEO_CRF="${TABBY_SELKIES_CRF:-18}"
+MAX_QP="${TABBY_SELKIES_MAX_QP:-32}"
+PAINTOVER_CRF="${TABBY_SELKIES_PAINTOVER_CRF:-14}"
+FPS="${TABBY_SELKIES_FPS:-60}"
+BACKPRESSURE="${TABBY_SELKIES_BACKPRESSURE:-12}"
+
+EXTRA_ARGS=()
+
+# Hardware GPU detection (/dev/dri for Intel QuickSync / AMD VA-API or NVIDIA NVENC)
+DRI_NODE="${TABBY_DRI_NODE:-/dev/dri/renderD128}"
+if [ -r "${DRI_NODE}" ] && [ -w "${DRI_NODE}" ]; then
+  echo "[selkies] Hardware GPU detected (${DRI_NODE}) — enabling VA-API hardware encoding"
+  EXTRA_ARGS+=("--encode-dri=${DRI_NODE}" "--auto-gpu=true")
+elif [ -e "${DRI_NODE}" ]; then
+  echo "[selkies] WARNING: ${DRI_NODE} exists but is not readable/writable by $(id). On Unraid run 'chmod -R 777 /dev/dri' or add '--group-add' for the host render/video GID."
+else
+  echo "[selkies] No /dev/dri GPU mounted — using multi-threaded CPU x264. Add '--device=/dev/dri' in Unraid Extra Parameters for hardware encoding."
+fi
+
+/usr/bin/selkies gpu-probe 2>/dev/null | sed 's/^/[selkies-gpu] /' || true
+
+# Optional single-port WebRTC UDP multiplexing (e.g. TABBY_WEBRTC_UDP_PORT=59000 with -p 59000:59000/udp)
+if [ -n "${TABBY_WEBRTC_UDP_PORT:-}" ] && [ "${TABBY_WEBRTC_UDP_PORT}" != "0" ]; then
+  EXTRA_ARGS+=("--webrtc-udp-mux-port=${TABBY_WEBRTC_UDP_PORT}")
+fi
+
+if [ -n "${TABBY_WEBRTC_PUBLIC_IP:-}" ]; then
+  EXTRA_ARGS+=("--webrtc-public-ip=${TABBY_WEBRTC_PUBLIC_IP}")
+fi
+
+if [ -n "${TABBY_STUN_HOST:-}" ]; then
+  EXTRA_ARGS+=("--stun-host=${TABBY_STUN_HOST}")
+fi
+
+if [ -n "${TABBY_TURN_HOST:-}" ]; then
+  EXTRA_ARGS+=("--turn-host=${TABBY_TURN_HOST}" "--turn-port=${TABBY_TURN_PORT:-443}")
+  if [ -n "${TABBY_TURN_SHARED_SECRET:-}" ]; then
+    EXTRA_ARGS+=("--turn-shared-secret=${TABBY_TURN_SHARED_SECRET}")
+  elif [ -n "${TABBY_TURN_USERNAME:-}" ]; then
+    EXTRA_ARGS+=("--turn-username=${TABBY_TURN_USERNAME}" "--turn-password=${TABBY_TURN_PASSWORD:-}")
+  fi
+fi
+
+echo "[selkies] Starting mode=${STREAM_MODE} encoder=${ENCODER} fullcolor=${FULLCOLOR} rc=${RATE_CONTROL} bitrate=${BITRATE}kbps max_qp=${MAX_QP} paintover_crf=${PAINTOVER_CRF} fps=${FPS} queue=${BACKPRESSURE}"
+
 exec /usr/bin/selkies \
-  --mode=websockets \
+  --mode="${STREAM_MODE}" \
   --addr=127.0.0.1 \
   --port="${TABBY_SELKIES_PORT:-8081}" \
   --subfolder=/stream \
   --enable-basic-auth=false \
   --enable-https=false \
-  --encoder="${TABBY_SELKIES_ENCODER:-h264enc}" \
+  --encoder="${ENCODER}" \
+  --video-fullcolor="${FULLCOLOR}" \
+  --rate-control-mode="${RATE_CONTROL}" \
+  --video-bitrate="${BITRATE},1000-50000" \
+  --video-crf="${VIDEO_CRF},5-50" \
+  --video-max-qp="${MAX_QP}" \
+  --use-paint-over-quality=true \
+  --video-paintover-crf="${PAINTOVER_CRF},5-50" \
+  --framerate="${FPS},15-120" \
+  --use-css-scaling=false \
+  --congestion-control=true \
+  --backpressure-queue-size="${BACKPRESSURE}" \
+  --audio-frame-duration-ms=10 \
   --enable-resize=true \
+  --enable-cursors=true \
   --enable-clipboard=true \
   --file-transfers=none \
   --ui-title=Tabby \
@@ -50,4 +113,5 @@ exec /usr/bin/selkies \
   --ui-sidebar-show-files=false \
   --ui-sidebar-show-apps=false \
   --ui-sidebar-show-sharing=false \
-  --ui-sidebar-show-gamepads=false
+  --ui-sidebar-show-gamepads=false \
+  "${EXTRA_ARGS[@]}"

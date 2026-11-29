@@ -46,6 +46,14 @@ export function createSelkiesProxy(
         return;
       }
 
+      if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+        const fetchSite = (req.get('sec-fetch-site') || '').toLowerCase();
+        if (fetchSite === 'cross-site' || !isAllowedOrigin(req, config)) {
+          res.status(403).json({ error: 'Cross-site stream request blocked' });
+          return;
+        }
+      }
+
       if (req.originalUrl === '/stream') {
         res.redirect(302, '/stream/');
         return;

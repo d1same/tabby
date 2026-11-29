@@ -25,11 +25,12 @@ if [ ! -x "$ELECTRON_BIN" ]; then
   ELECTRON_BIN="/app/apps/tabby-core/node_modules/.bin/electron"
 fi
 
-# Auto-detect Intel/AMD GPU passthrough (/dev/dri) on Unraid; otherwise use fast CPU Skia 2D rendering (avoids SwiftShader ReadPixels stalls)
+# On headless Xvfb, fast CPU Skia avoids GLX/EGL black-screen issues while Selkies uses /dev/dri directly for VA-API encoding.
+# Set TABBY_ELECTRON_GPU=true to also opt Electron into experimental /dev/dri EGL acceleration.
 GPU_FLAGS=(--disable-gpu --disable-software-rasterizer --disable-accelerated-2d-canvas --disable-gpu-rasterization)
-if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
-  echo "[tabby-core] Hardware GPU detected (/dev/dri/renderD128) — enabling accelerated rendering"
-  GPU_FLAGS=(--enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist)
+if [ "${TABBY_ELECTRON_GPU:-false}" = "true" ] && [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+  echo "[tabby-core] Hardware GPU opted in (/dev/dri/renderD128) — enabling Electron EGL acceleration"
+  GPU_FLAGS=(--use-gl=angle --use-angle=gl-egl --enable-gpu-rasterization --ignore-gpu-blocklist)
 fi
 
 exec "$ELECTRON_BIN" . \
