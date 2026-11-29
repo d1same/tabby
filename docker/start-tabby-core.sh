@@ -38,5 +38,8 @@ exec "$ELECTRON_BIN" . \
   --disable-dev-shm-usage \
   --disable-smooth-scrolling \
   --wm-window-animations-disabled \
+  --disable-background-timer-throttling \
+  --disable-backgrounding-occluded-windows \
+  --disable-renderer-backgrounding \
   --disable-blink-features=AutomationControlled \
   "${GPU_FLAGS[@]}"

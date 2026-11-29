@@ -541,7 +541,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
-      backgroundThrottling: true,
+      backgroundThrottling: false,
     },
   });
 
@@ -637,12 +637,31 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     });
   });
 
-  // Intercept Ctrl+K inside embedded apps so Quick Switcher always works
+  // Intercept Ctrl+K (Quick Switcher) and Ctrl+R / F5 / Ctrl+Shift+R (Reload / Hard Reload)
   wc.on('before-input-event', (event, input) => {
-    if ((input.control || input.meta) && !input.alt && input.key.toLowerCase() === 'k' && input.type === 'keyDown') {
+    if (input.type !== 'keyDown') return;
+    const mod = input.control || input.meta;
+    const key = input.key.toLowerCase();
+    if (mod && !input.alt && key === 'k') {
       event.preventDefault();
       mainWindow?.webContents.send('tabby:shortcut', 'quick-switcher');
+      return;
     }
+    if ((mod && !input.alt && key === 'r') || key === 'f5') {
+      event.preventDefault();
+      if (input.shift) wc.reloadIgnoringCache();
+      else wc.reload();
+    }
+  });
+
+  // Auto-recover if a service renderer crashes or gets OOM-killed so apps never stay frozen
+  wc.on('render-process-gone', (_event, details) => {
+    if (details.reason === 'clean-exit') return;
+    setTimeout(() => {
+      if (!wc.isDestroyed()) {
+        wc.reload();
+      }
+    }, 1500);
   });
 
   wc.on('did-start-loading', () => {
@@ -767,6 +786,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       { label: 'Back', enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() },
       { label: 'Forward', enabled: wc.navigationHistory.canGoForward(), click: () => wc.navigationHistory.goForward() },
       { label: 'Reload', click: () => wc.reload() },
+      { label: 'Hard Reload (Clear Cache)', click: () => wc.reloadIgnoringCache() },
       { label: 'Inspect Element', click: () => wc.inspectElement(params.x, params.y) }
     );
     Menu.buildFromTemplate(menuItems).popup();
@@ -784,18 +804,20 @@ function layoutActiveView(): void {
 
   for (const [id, view] of serviceViews.entries()) {
     const shouldShow = contentVisible && id === activeViewServiceId && contentBounds.width > 0 && contentBounds.height > 0;
+    if (!mainWindow.contentView.children.includes(view)) {
+      mainWindow.contentView.addChildView(view);
+    }
     if (shouldShow) {
-      if (!mainWindow.contentView.children.includes(view)) {
-        mainWindow.contentView.addChildView(view);
-      }
       view.setBounds({
         x: Math.round(contentBounds.x),
         y: Math.round(contentBounds.y),
         width: Math.round(contentBounds.width),
         height: Math.round(contentBounds.height),
       });
-    } else if (mainWindow.contentView.children.includes(view)) {
-      mainWindow.contentView.removeChildView(view);
+      view.setVisible(true);
+      view.webContents.focus();
+    } else {
+      view.setVisible(false);
     }
   }
 }
