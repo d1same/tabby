@@ -1,15 +1,32 @@
 import { ipcRenderer, webFrame } from 'electron';
 
-// When running under Firefox Desktop UA (Google Sign-In session), remove Chromium-only
-// navigator.userAgentData and vendor in the page's main world so there is no UA contradiction.
+// Keep JS navigator properties 100% consistent with our Firefox Desktop HTTP headers
+// on persist:group-google AND on third-party Google OAuth popups (accounts.google.com).
 try {
-  if (/Firefox\//.test(navigator.userAgent)) {
+  const host = (window.location?.hostname || '').toLowerCase();
+  const isGoogleHost =
+    host === 'accounts.google.com' ||
+    host === 'accounts.youtube.com' ||
+    host.endsWith('.accounts.google.com');
+  const isFirefoxUa = /Firefox\//.test(navigator.userAgent);
+
+  if (isFirefoxUa || isGoogleHost) {
+    const firefoxUa =
+      navigator.platform && /Win/i.test(navigator.platform)
+        ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0'
+        : navigator.platform && /Mac/i.test(navigator.platform)
+          ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0'
+          : 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0';
     webFrame
       .executeJavaScript(
         `(() => {
           try {
             Object.defineProperty(Navigator.prototype, 'userAgentData', { get: () => undefined, configurable: true });
             Object.defineProperty(Navigator.prototype, 'vendor', { get: () => '', configurable: true });
+            if (!/Firefox\\//.test(navigator.userAgent)) {
+              Object.defineProperty(Navigator.prototype, 'userAgent', { get: () => ${JSON.stringify(firefoxUa)}, configurable: true });
+              Object.defineProperty(Navigator.prototype, 'appVersion', { get: () => '5.0', configurable: true });
+            }
           } catch {}
         })();`
       )

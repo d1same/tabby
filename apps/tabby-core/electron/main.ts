@@ -99,8 +99,15 @@ function extractOtpCode(title: string, body: string): string | null {
 
 function isGoogleAuthUrl(rawUrl: string): boolean {
   try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    return host === 'accounts.google.com' || host === 'accounts.youtube.com';
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'accounts.google.com' || host === 'accounts.youtube.com' || host === 'oauth2.googleapis.com') {
+      return true;
+    }
+    if ((host === 'google.com' || host.endsWith('.google.com')) && /^\/(gsi|o\/oauth2|signin|ServiceLogin)/i.test(parsed.pathname)) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -336,7 +343,13 @@ function configurePartitionSession(partition: string): Electron.Session {
   // and on accounts.google.com in any other session.
   const filterUrls = useFirefoxForSession
     ? ['*://*/*']
-    : ['*://accounts.google.com/*', '*://accounts.youtube.com/*'];
+    : [
+        '*://accounts.google.com/*',
+        '*://accounts.youtube.com/*',
+        '*://oauth2.googleapis.com/*',
+        '*://*.google.com/gsi/*',
+        '*://*.google.com/o/oauth2/*',
+      ];
 
   ses.webRequest.onBeforeSendHeaders({ urls: filterUrls }, (details, callback) => {
     const headers = { ...details.requestHeaders };
@@ -624,19 +637,22 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
   // Keep Gmail/Google Sign-In & regular links inside the same tab (no clunky X11 popups).
   // Only allow native Electron popups when a third-party site explicitly needs a window.opener OAuth popup.
   wc.setWindowOpenHandler(({ url, disposition, features }) => {
-    if (!isAllowedWebUrl(url)) {
+    const isBlankPopup = url === 'about:blank' || url === '';
+    if (!isBlankPopup && !isAllowedWebUrl(url)) {
       return { action: 'deny' };
     }
 
     const isSameGoogleFlow =
+      !isBlankPopup &&
       isGoogleSessionPartition(service.sessionPartition) &&
       (isGoogleAuthUrl(url) || /(^|\.)google\.com$/i.test(new URL(url).hostname));
 
     const looksLikeThirdPartyOAuthPopup =
       !isSameGoogleFlow &&
-      (disposition === 'new-window' ||
+      (isBlankPopup ||
+        disposition === 'new-window' ||
         /width=|height=|popup/i.test(features || '') ||
-        /\/oauth|\/authorize|accounts\.google\.com\/o\/oauth|login\.microsoftonline\.com|appleid\.apple\.com/i.test(url));
+        /\/oauth|\/authorize|accounts\.google\.com|\/gsi\/|login\.microsoftonline\.com|appleid\.apple\.com/i.test(url));
 
     if (looksLikeThirdPartyOAuthPopup) {
       return {
@@ -660,16 +676,25 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       };
     }
 
-    // Navigate cleanly in-place inside the active tab (use TopBar Back / Home buttons to return)
+    // Navigate cleanly in-place inside the active tab (use right-click Back / Home to return)
     syncWebContentsUserAgent(wc, url, service.sessionPartition);
     wc.loadURL(url).catch(() => {});
     return { action: 'deny' };
   });
 
   wc.on('did-create-window', (childWin, details) => {
-    syncWebContentsUserAgent(childWin.webContents, details.url, service.sessionPartition);
+    const likelyGooglePopup =
+      !details.url ||
+      details.url === 'about:blank' ||
+      isGoogleAuthUrl(details.url) ||
+      /google|gsi|oauth/i.test(details.url);
+    if (likelyGooglePopup) {
+      childWin.webContents.setUserAgent(FIREFOX_UA);
+    } else {
+      syncWebContentsUserAgent(childWin.webContents, details.url, service.sessionPartition);
+    }
     childWin.webContents.on('will-navigate', (event, targetUrl) => {
-      if (!isAllowedWebUrl(targetUrl)) {
+      if (targetUrl !== 'about:blank' && !isAllowedWebUrl(targetUrl)) {
         event.preventDefault();
         return;
       }
