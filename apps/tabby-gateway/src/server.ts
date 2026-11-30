@@ -166,8 +166,8 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     };
     try {
       const admin = auth.setupAdmin(username ?? 'admin', password ?? '', pin);
-      auth.createSessionCookie(req, res, admin, false);
-      res.json({ ok: true, status: auth.getRequestAuthStatus(req) });
+      const session = auth.createSessionCookie(req, res, admin, false);
+      res.json({ ok: true, status: auth.getRequestAuthStatus(req, session) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Setup failed' });
     }
@@ -196,8 +196,8 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     }
 
     auth.clearRateLimit(clientKey);
-    auth.createSessionCookie(req, res, user, false);
-    res.json({ ok: true, status: auth.getRequestAuthStatus(req) });
+    const session = auth.createSessionCookie(req, res, user, false);
+    res.json({ ok: true, status: auth.getRequestAuthStatus(req, session) });
   });
 
   app.post('/api/auth/lock', (req, res) => {

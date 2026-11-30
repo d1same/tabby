@@ -559,9 +559,9 @@ export class AuthManager {
     return this.resolveSessionFromToken(token);
   }
 
-  public getRequestAuthStatus(req: Request): AuthStatus {
+  public getRequestAuthStatus(req: Request, overrideSession?: ServerSession | null): AuthStatus {
     const pangolinUser = this.getPangolinUser(req);
-    const session = this.getRequestSession(req);
+    const session = overrideSession !== undefined ? overrideSession : this.getRequestSession(req);
 
     if (this.config.authMode === 'pangolin') {
       // Fail-closed: require a non-empty Pangolin identity header from the trusted proxy

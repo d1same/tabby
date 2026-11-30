@@ -74,6 +74,9 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
       body: JSON.stringify({ username: 'owner', password: 'SuperSecretPassword123!', pin: '2468' }),
     });
     assert.equal(setupRes.status, 200);
+    const setupJson = await setupRes.json();
+    assert.equal(setupJson.status.authenticated, true, 'setup response must report authenticated: true immediately');
+    assert.equal(setupJson.status.username, 'owner');
     const adminCookie = extractCookie(setupRes);
     assert.ok(adminCookie.startsWith('tabby_session='));
 
@@ -93,6 +96,9 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
       body: JSON.stringify({ username: 'guest1', password: 'GuestStrongPassword123!' }),
     });
     assert.equal(guestLoginRes.status, 200);
+    const guestLoginJson = await guestLoginRes.json();
+    assert.equal(guestLoginJson.status.authenticated, true, 'login response must report authenticated: true on first attempt');
+    assert.equal(guestLoginJson.status.username, 'guest1');
     const guestCookie = extractCookie(guestLoginRes);
 
     // Standard user can access files, but CANNOT manage users (403)
