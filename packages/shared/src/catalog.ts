@@ -15,11 +15,11 @@ export const SERVICE_CATALOG: ServicePreset[] = [
   {
     id: 'telegram',
     name: 'Telegram',
-    url: 'https://web.telegram.org/a/',
+    url: 'https://web.telegram.org/k/',
     category: 'messaging',
     accentColor: '#2AABEE',
     iconKey: 'telegram',
-    description: 'Telegram Web A — fast chats, channels & large files',
+    description: 'Telegram Web K — fast, reliable chats, channels & large files',
     defaultEnabled: true,
     badgeMode: 'title-count',
   },

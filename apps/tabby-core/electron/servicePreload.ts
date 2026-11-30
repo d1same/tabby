@@ -56,36 +56,61 @@ function forwardNotification(title: unknown, options?: NotificationOptions) {
   }
 }
 
-// Intercept both window.Notification and ServiceWorkerRegistration.showNotification
+// Bridge main-world Notification & ServiceWorkerRegistration.showNotification across contextIsolation
 // so Android SMS (Google Messages), WhatsApp, Telegram, Discord & Gmail forward live alerts & MFA codes!
 try {
-  const NativeNotification = window.Notification;
-  if (NativeNotification) {
-    const WrappedNotification = function (this: unknown, title: string, options?: NotificationOptions) {
-      forwardNotification(title, options);
-      return new NativeNotification(title, options);
-    } as unknown as typeof Notification;
-
-    WrappedNotification.prototype = NativeNotification.prototype;
-    Object.defineProperty(WrappedNotification, 'permission', {
-      get: () => NativeNotification.permission,
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+    const payload = event.data as { __tabbyNotif?: boolean; title?: unknown; body?: unknown; tag?: unknown } | null;
+    if (!payload || payload.__tabbyNotif !== true) return;
+    forwardNotification(payload.title, {
+      body: typeof payload.body === 'string' ? payload.body : '',
+      tag: typeof payload.tag === 'string' ? payload.tag : '',
     });
-    WrappedNotification.requestPermission = NativeNotification.requestPermission.bind(NativeNotification);
+  });
 
-    Object.defineProperty(window, 'Notification', {
-      value: WrappedNotification,
-      configurable: true,
-      writable: true,
-    });
-  }
-
-  if (typeof ServiceWorkerRegistration !== 'undefined' && ServiceWorkerRegistration.prototype?.showNotification) {
-    const origShow = ServiceWorkerRegistration.prototype.showNotification;
-    ServiceWorkerRegistration.prototype.showNotification = function (title: string, options?: NotificationOptions) {
-      forwardNotification(title, options);
-      return origShow.call(this, title, options);
-    };
-  }
+  webFrame
+    .executeJavaScript(
+      `(() => {
+        if (window.__tabbyNotifHooked) return;
+        window.__tabbyNotifHooked = true;
+        const relay = (title, options) => {
+          try {
+            window.postMessage({
+              __tabbyNotif: true,
+              title: typeof title === 'string' ? title : '',
+              body: typeof options?.body === 'string' ? options.body : '',
+              tag: typeof options?.tag === 'string' ? options.tag : '',
+            }, '*');
+          } catch {}
+        };
+        try {
+          const NativeNotification = window.Notification;
+          if (NativeNotification) {
+            const WrappedNotification = function (title, options) {
+              relay(title, options);
+              return new NativeNotification(title, options);
+            };
+            WrappedNotification.prototype = NativeNotification.prototype;
+            Object.defineProperty(WrappedNotification, 'permission', { get: () => NativeNotification.permission });
+            WrappedNotification.requestPermission = NativeNotification.requestPermission.bind(NativeNotification);
+            Object.defineProperty(window, 'Notification', {
+              value: WrappedNotification,
+              configurable: true,
+              writable: true,
+            });
+          }
+          if (typeof ServiceWorkerRegistration !== 'undefined' && ServiceWorkerRegistration.prototype?.showNotification) {
+            const origShow = ServiceWorkerRegistration.prototype.showNotification;
+            ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+              relay(title, options);
+              return origShow.call(this, title, options);
+            };
+          }
+        } catch {}
+      })();`
+    )
+    .catch(() => {});
 } catch {
   // Never break page execution if site freezes globals
 }

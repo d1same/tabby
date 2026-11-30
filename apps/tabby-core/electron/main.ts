@@ -4,19 +4,26 @@ import {
   app,
   BrowserWindow,
   WebContentsView,
+  Notification,
+  Tray,
   clipboard,
+  globalShortcut,
   ipcMain,
+  nativeImage,
   session,
   Menu,
   type Rectangle,
 } from 'electron';
 import type { ServiceInstance, ServiceRuntimeStatus, TabbyWorkspaceState } from '@tabby/shared';
 
-const DATA_DIR = process.env.TABBY_DATA_DIR || path.join(app.getPath('home'), '.tabby-data');
+const IS_DOCKER = process.env.TABBY_DOCKER === '1';
+const DATA_DIR =
+  process.env.TABBY_DATA_DIR ||
+  (IS_DOCKER ? '/data' : path.join(app.getPath('appData'), 'Tabby'));
 const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const CONFIG_DIR = path.join(DATA_DIR, 'config');
 const FILES_DIR = path.join(DATA_DIR, 'shared-files');
-const DOWNLOADS_DIR = path.join(FILES_DIR, 'Downloads');
+const DOWNLOADS_DIR = IS_DOCKER ? path.join(FILES_DIR, 'Downloads') : app.getPath('downloads');
 const WORKSPACE_FILE = path.join(CONFIG_DIR, 'workspace.json');
 const INTERNAL_TOKEN_FILE = path.join(CONFIG_DIR, '.internal-token');
 const GATEWAY_INTERNAL_URL = process.env.TABBY_GATEWAY_INTERNAL_URL || 'http://127.0.0.1:8080';
@@ -24,12 +31,24 @@ const GATEWAY_INTERNAL_URL = process.env.TABBY_GATEWAY_INTERNAL_URL || 'http://1
 fs.mkdirSync(PROFILES_DIR, { recursive: true });
 fs.mkdirSync(CONFIG_DIR, { recursive: true });
 fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
-fs.mkdirSync(path.join(FILES_DIR, 'Uploads'), { recursive: true });
+if (IS_DOCKER) {
+  fs.mkdirSync(path.join(FILES_DIR, 'Uploads'), { recursive: true });
+}
 
-// Persist all Chromium cookies, IndexedDB & sessions in the Docker volume
+// Persist all Chromium cookies, IndexedDB & sessions in the data directory
 app.setPath('userData', PROFILES_DIR);
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.d1same.tabby');
+}
 
-if (process.env.TABBY_DOCKER === '1') {
+if (!IS_DOCKER) {
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.quit();
+  }
+}
+
+if (IS_DOCKER) {
   app.commandLine.appendSwitch('no-sandbox');
   app.commandLine.appendSwitch('disable-dev-shm-usage');
   app.commandLine.appendSwitch('disable-gpu-sandbox');
@@ -48,9 +67,35 @@ function buildChromeUserAgent(): string {
   return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
 }
 
+function buildFirefoxUserAgent(): string {
+  if (process.platform === 'win32') {
+    return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0';
+  }
+  if (process.platform === 'darwin') {
+    return 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0';
+  }
+  return 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0';
+}
+
 const CHROME_UA = buildChromeUserAgent();
-const FIREFOX_UA = 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0';
+const FIREFOX_UA = buildFirefoxUserAgent();
 app.userAgentFallback = CHROME_UA;
+
+function extractOtpCode(title: string, body: string): string | null {
+  const combined = `${title} ${body}`;
+  const hasContext =
+    /\b(code|otp|pin|passcode|verification|verify|2fa|mfa|security|login|sign[\s-]?in|confirm|token|one[\s-]?time|auth)\b/i.test(
+      combined
+    );
+  const prefixed = combined.match(/\bG-(\d{6})\b/);
+  if (prefixed) return prefixed[1];
+  if (!hasContext) return null;
+  const hyphenated = combined.match(/(?<!\d)(\d{3})[-\s](\d{3})(?!\d|\.\d)/);
+  if (hyphenated) return `${hyphenated[1]}${hyphenated[2]}`;
+  const digits = combined.match(/(?<!\d)(\d{4,8})(?!\d|\.\d)/);
+  if (digits) return digits[1];
+  return null;
+}
 
 function isGoogleAuthUrl(rawUrl: string): boolean {
   try {
@@ -89,7 +134,7 @@ function createStarterState(): TabbyWorkspaceState {
       id: 'svc-telegram',
       presetId: 'telegram',
       name: 'Telegram',
-      url: 'https://web.telegram.org/a/',
+      url: 'https://web.telegram.org/k/',
       category: 'messaging',
       workspaceIds: ['all', 'chats'],
       accentColor: '#2AABEE',
@@ -654,9 +699,14 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     }
   });
 
-  // Auto-recover if a service renderer crashes or gets OOM-killed so apps never stay frozen
+  // Auto-recover if a service renderer crashes (capped at 2 reloads/min to prevent crash loops)
+  let crashTimestamps: number[] = [];
   wc.on('render-process-gone', (_event, details) => {
     if (details.reason === 'clean-exit') return;
+    const now = Date.now();
+    crashTimestamps = crashTimestamps.filter((t) => now - t < 60_000);
+    if (crashTimestamps.length >= 2) return;
+    crashTimestamps.push(now);
     setTimeout(() => {
       if (!wc.isDestroyed()) {
         wc.reload();
@@ -787,6 +837,18 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       { label: 'Forward', enabled: wc.navigationHistory.canGoForward(), click: () => wc.navigationHistory.goForward() },
       { label: 'Reload', click: () => wc.reload() },
       { label: 'Hard Reload (Clear Cache)', click: () => wc.reloadIgnoringCache() },
+      {
+        label: 'Fix Stuck App (Reset Workers & Cache — Keeps Login)',
+        click: async () => {
+          try {
+            await wc.session.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] });
+            await wc.session.clearCache();
+          } catch {
+            // ignore partial clear failures
+          }
+          if (!wc.isDestroyed()) wc.reloadIgnoringCache();
+        },
+      },
       { label: 'Inspect Element', click: () => wc.inspectElement(params.x, params.y) }
     );
     Menu.buildFromTemplate(menuItems).popup();
@@ -861,17 +923,74 @@ function readInternalToken(): string | null {
   }
 }
 
+let tray: Tray | null = null;
+let isQuitting = false;
+
+function createTabbyIcon(): Electron.NativeImage {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="16" fill="#14171D"/>
+    <rect x="13" y="15" width="12" height="34" rx="4" fill="#F59E0B"/>
+    <rect x="29" y="15" width="22" height="15" rx="4" fill="#E6EDF3"/>
+    <rect x="29" y="34" width="22" height="15" rx="4" fill="#38BDF8"/>
+  </svg>`;
+  return nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+}
+
+function showAndFocusWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  layoutActiveView();
+}
+
+function setupDesktopTray(): void {
+  if (IS_DOCKER || tray) return;
+  tray = new Tray(createTabbyIcon().resize({ width: 16, height: 16 }));
+  tray.setToolTip('Tabby — Personal Workspace (Alt+Shift+T)');
+  const rebuildMenu = () => {
+    const menu = Menu.buildFromTemplate([
+      { label: 'Show Tabby (Alt+Shift+T)', click: () => showAndFocusWindow() },
+      {
+        label: workspaceState.dndEnabled ? 'Disable Do Not Disturb' : 'Enable Do Not Disturb',
+        click: () => {
+          workspaceState.dndEnabled = !workspaceState.dndEnabled;
+          saveWorkspaceState(workspaceState);
+          rebuildMenu();
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit Tabby',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]);
+    tray?.setContextMenu(menu);
+  };
+  rebuildMenu();
+  tray.on('click', () => {
+    if (mainWindow?.isVisible() && mainWindow.isFocused()) {
+      mainWindow.hide();
+    } else {
+      showAndFocusWindow();
+    }
+  });
+}
+
 async function createMainWindow(): Promise<void> {
-  const isDocker = process.env.TABBY_DOCKER === '1';
   mainWindow = new BrowserWindow({
     width: 1520,
     height: 920,
     minWidth: 720,
     minHeight: 500,
-    frame: !isDocker,
+    frame: !IS_DOCKER,
     autoHideMenuBar: true,
     backgroundColor: '#0c0f14',
-    title: 'Tabby Workspace',
+    title: 'Tabby',
+    icon: createTabbyIcon(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -891,8 +1010,18 @@ async function createMainWindow(): Promise<void> {
   });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
-  if (isDocker) {
+  if (IS_DOCKER) {
     mainWindow.maximize();
+  } else {
+    setupDesktopTray();
+    mainWindow.on('close', (event) => {
+      if (!isQuitting) {
+        event.preventDefault();
+        mainWindow?.hide();
+      }
+    });
+    mainWindow.on('show', () => layoutActiveView());
+    mainWindow.on('restore', () => layoutActiveView());
   }
 
   mainWindow.on('resize', () => layoutActiveView());
@@ -930,6 +1059,31 @@ ipcMain.on('tabby:service-notification', (event, data: { title?: string; body?: 
   const svc = workspaceState.services.find((s) => s.id === serviceId);
   if (!svc || !svc.notificationsEnabled) return;
 
+  const title = String(data?.title || svc.name).slice(0, 180);
+  const body = String(data?.body || '').slice(0, 500);
+
+  if (!IS_DOCKER) {
+    // Native Windows/macOS desktop mode: auto-copy MFA/2FA codes to clipboard + pop OS notification
+    const otpCode = extractOtpCode(title, body);
+    if (otpCode) {
+      clipboard.writeText(otpCode);
+      if (Notification.isSupported()) {
+        const osNotif = new Notification({
+          title: `[${svc.name}] Code Copied: ${otpCode}`,
+          body: body || title,
+          icon: createTabbyIcon(),
+        });
+        osNotif.on('click', () => {
+          clipboard.writeText(otpCode);
+          showAndFocusWindow();
+          activateService(svc.id);
+        });
+        osNotif.show();
+      }
+    }
+    return;
+  }
+
   const token = readInternalToken();
   fetch(`${GATEWAY_INTERNAL_URL}/api/notifications/emit`, {
     method: 'POST',
@@ -940,8 +1094,8 @@ ipcMain.on('tabby:service-notification', (event, data: { title?: string; body?: 
     body: JSON.stringify({
       serviceId: svc.id,
       serviceName: svc.name,
-      title: String(data?.title || svc.name).slice(0, 180),
-      body: String(data?.body || '').slice(0, 500),
+      title,
+      body,
     }),
   }).catch(() => {
     // ignore transient gateway disconnect
@@ -1176,8 +1330,37 @@ app.on('certificate-error', (event, _wc, url, _error, _cert, callback) => {
   callback(false);
 });
 
-app.whenReady().then(createMainWindow);
+app.on('second-instance', () => {
+  showAndFocusWindow();
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+});
+
+app.on('will-quit', () => {
+  if (!IS_DOCKER) {
+    globalShortcut.unregisterAll();
+  }
+});
+
+app.whenReady().then(async () => {
+  await createMainWindow();
+  if (!IS_DOCKER) {
+    try {
+      globalShortcut.register('Alt+Shift+T', () => {
+        if (mainWindow?.isVisible() && mainWindow.isFocused()) {
+          mainWindow.hide();
+        } else {
+          showAndFocusWindow();
+        }
+      });
+    } catch {
+      // ignore if another app holds the hotkey
+    }
+  }
+});
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (IS_DOCKER || process.platform !== 'darwin') app.quit();
 });

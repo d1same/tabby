@@ -1,0 +1,29 @@
+appId: com.d1same.tabby
+productName: Tabby
+electronVersion: "33.4.11"
+npmRebuild: false
+buildDependenciesFromSource: false
+directories:
+  output: release
+files:
+  - dist-electron/**/*
+  - dist-renderer/**/*
+  - package.json
+  - "!node_modules/**/*"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Tabby
+  artifactName: Tabby-Setup-${version}.exe
+portable:
+  artifactName: Tabby-Portable-${version}.exe
