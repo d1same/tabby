@@ -58,13 +58,35 @@ export const App: React.FC = () => {
     const offShortcut = window.tabbyAPI.onShortcut((shortcut) => {
       if (shortcut === 'quick-switcher') {
         setShowQuickSwitcher((open) => !open);
+      } else if (shortcut === 'toggle-topbar') {
+        setState((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev, showTopBar: !prev.showTopBar };
+          window.tabbyAPI.saveState(next);
+          return next;
+        });
       }
+    });
+
+    const offEdit = window.tabbyAPI.onOpenEditService((serviceId) => {
+      setState((prev) => {
+        if (!prev) return prev;
+        const found = prev.services.find((s) => s.id === serviceId) ?? null;
+        if (found) setEditingService(found);
+        return prev;
+      });
+    });
+
+    const offStateUpdated = window.tabbyAPI.onStateUpdated((nextState) => {
+      setState(nextState);
     });
 
     return () => {
       offRuntime();
       offDownload();
       offShortcut();
+      offEdit();
+      offStateUpdated();
     };
   }, [showToast]);
 
@@ -79,13 +101,23 @@ export const App: React.FC = () => {
       observer.disconnect();
       window.removeEventListener('resize', syncBounds);
     };
-  }, [syncBounds, state?.sidebarCollapsed]);
+  }, [syncBounds, state?.sidebarCollapsed, state?.showTopBar]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && !e.shiftKey && key === 'k') {
         e.preventDefault();
         setShowQuickSwitcher((open) => !open);
+      } else if (mod && e.shiftKey && key === 'b') {
+        e.preventDefault();
+        setState((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev, showTopBar: !prev.showTopBar };
+          window.tabbyAPI.saveState(next);
+          return next;
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -148,6 +180,9 @@ export const App: React.FC = () => {
         onToggleCollapse={() => persistState({ ...state, sidebarCollapsed: !state.sidebarCollapsed })}
         onSelectWorkspace={(wsId) => persistState({ ...state, activeWorkspaceId: wsId })}
         onSelectService={handleSelectService}
+        onServiceContextMenu={(serviceId) => {
+          window.tabbyAPI.openServiceContextMenu(serviceId);
+        }}
         onOpenAdd={() => setShowAddModal(true)}
         onOpenQuickSwitcher={() => setShowQuickSwitcher(true)}
         onOpenFileVault={() => setShowFileVault(true)}
@@ -159,13 +194,15 @@ export const App: React.FC = () => {
       />
 
       <div className="main-column">
-        <TopBar
-          service={activeService}
-          runtime={activeService ? runtimeMap[activeService.id] : undefined}
-          onAction={handleServiceAction}
-          onEditService={() => activeService && setEditingService(activeService)}
-          onOpenVault={() => setShowFileVault(true)}
-        />
+        {state.showTopBar && (
+          <TopBar
+            service={activeService}
+            runtime={activeService ? runtimeMap[activeService.id] : undefined}
+            onAction={handleServiceAction}
+            onEditService={() => activeService && setEditingService(activeService)}
+            onOpenVault={() => setShowFileVault(true)}
+          />
+        )}
 
         <div ref={stageRef} className="content-stage">
           {!activeService && (

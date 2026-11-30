@@ -16,9 +16,9 @@
   --teal-soft: rgba(45, 212, 191, 0.14);
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.15);
-  --rail-width: 224px;
-  --rail-collapsed: 68px;
-  --topbar-height: 44px;
+  --rail-width: 212px;
+  --rail-collapsed: 56px;
+  --topbar-height: 40px;
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -68,8 +68,13 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  padding: 0 10px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.sidebar.collapsed .sidebar-header {
+  justify-content: center;
+  padding: 0;
 }
 
 .brand-mark {

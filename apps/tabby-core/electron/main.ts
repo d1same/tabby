@@ -263,7 +263,8 @@ function createStarterState(): TabbyWorkspaceState {
     services,
     activeWorkspaceId: 'all',
     activeServiceId: services[0].id,
-    sidebarCollapsed: false,
+    sidebarCollapsed: true,
+    showTopBar: false,
     dndEnabled: false,
     theme: 'dark',
   };
@@ -271,7 +272,7 @@ function createStarterState(): TabbyWorkspaceState {
 
 let workspaceState: TabbyWorkspaceState;
 let mainWindow: BrowserWindow | null = null;
-let contentBounds: Rectangle = { x: 76, y: 44, width: 1200, height: 800 };
+let contentBounds: Rectangle = { x: 56, y: 0, width: 1200, height: 800 };
 let contentVisible = true;
 let activeViewServiceId: string | null = null;
 
@@ -682,14 +683,19 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     });
   });
 
-  // Intercept Ctrl+K (Quick Switcher) and Ctrl+R / F5 / Ctrl+Shift+R (Reload / Hard Reload)
+  // Intercept Ctrl+K (Quick Switcher), Ctrl+Shift+B (Top Bar), and Ctrl+R / F5 / Ctrl+Shift+R (Reload)
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
     const mod = input.control || input.meta;
     const key = input.key.toLowerCase();
-    if (mod && !input.alt && key === 'k') {
+    if (mod && !input.alt && !input.shift && key === 'k') {
       event.preventDefault();
       mainWindow?.webContents.send('tabby:shortcut', 'quick-switcher');
+      return;
+    }
+    if (mod && input.shift && !input.alt && key === 'b') {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', 'toggle-topbar');
       return;
     }
     if ((mod && !input.alt && key === 'r') || key === 'f5') {
@@ -1248,6 +1254,150 @@ ipcMain.handle('tabby:get-runtime-statuses', (event) => {
 ipcMain.handle('tabby:copy-text', (event, text: string) => {
   assertMainWindowSender(event);
   clipboard.writeText(String(text ?? ''));
+  return { ok: true };
+});
+
+ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
+  assertMainWindowSender(event);
+  const svc = workspaceState.services.find((s) => s.id === serviceId);
+  if (!svc || !mainWindow || mainWindow.isDestroyed()) return { ok: false };
+
+  const existingView = serviceViews.get(svc.id);
+  const getOrCreateWc = () => {
+    const view = ensureServiceView(svc);
+    if (activeViewServiceId === svc.id) layoutActiveView();
+    return view.webContents;
+  };
+  const syncStateToRenderer = () => {
+    saveWorkspaceState(workspaceState);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('tabby:state-updated', workspaceState);
+    }
+  };
+  const setZoom = (nextZoom: number) => {
+    const clamped = Math.round(Math.min(2, Math.max(0.5, nextZoom)) * 100) / 100;
+    svc.zoomFactor = clamped;
+    serviceViews.get(svc.id)?.webContents.setZoomFactor(clamped);
+    syncStateToRenderer();
+  };
+
+  const sessionTag = svc.sessionPartition.startsWith('persist:group-')
+    ? `Shared (${svc.sessionPartition.replace('persist:group-', '')})`
+    : 'Isolated Session';
+  const zoomPct = Math.round((svc.zoomFactor || 1) * 100);
+
+  const menu = Menu.buildFromTemplate([
+    { label: `${svc.name}  •  ${sessionTag}`, enabled: false },
+    { type: 'separator' },
+    {
+      label: 'Reload',
+      accelerator: 'CmdOrCtrl+R',
+      click: () => getOrCreateWc().reload(),
+    },
+    {
+      label: 'Hard Reload (Clear Cache)',
+      accelerator: 'CmdOrCtrl+Shift+R',
+      click: () => getOrCreateWc().reloadIgnoringCache(),
+    },
+    {
+      label: 'Fix Stuck App (Reset Workers & Cache — Keeps Login)',
+      click: async () => {
+        const wc = getOrCreateWc();
+        try {
+          await wc.session.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] });
+          await wc.session.clearCache();
+        } catch {
+          // ignore partial clear failures
+        }
+        if (!wc.isDestroyed()) wc.reloadIgnoringCache();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Back',
+      enabled: Boolean(existingView?.webContents.navigationHistory.canGoBack()),
+      click: () => existingView?.webContents.navigationHistory.goBack(),
+    },
+    {
+      label: 'Forward',
+      enabled: Boolean(existingView?.webContents.navigationHistory.canGoForward()),
+      click: () => existingView?.webContents.navigationHistory.goForward(),
+    },
+    {
+      label: 'Go to App Home URL',
+      click: () => {
+        if (isAllowedWebUrl(svc.url)) getOrCreateWc().loadURL(svc.url).catch(() => {});
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Mute Audio',
+      type: 'checkbox',
+      checked: svc.muted,
+      click: () => {
+        svc.muted = !svc.muted;
+        serviceViews.get(svc.id)?.webContents.setAudioMuted(svc.muted);
+        syncStateToRenderer();
+      },
+    },
+    {
+      label: `Zoom (${zoomPct}%)`,
+      submenu: [
+        { label: 'Zoom In (+10%)', click: () => setZoom((svc.zoomFactor || 1) + 0.1) },
+        { label: 'Zoom Out (-10%)', click: () => setZoom((svc.zoomFactor || 1) - 0.1) },
+        { type: 'separator' },
+        { label: 'Reset Zoom (100%)', click: () => setZoom(1) },
+      ],
+    },
+    {
+      label: 'Sleep Tab (Free RAM — Keeps Login)',
+      enabled: Boolean(existingView),
+      click: () => destroyServiceView(svc.id),
+    },
+    { type: 'separator' },
+    {
+      label: 'Edit App Settings & URL…',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tabby:open-edit-service', svc.id);
+        }
+      },
+    },
+    {
+      label: 'Show Top Header Bar',
+      type: 'checkbox',
+      accelerator: 'CmdOrCtrl+Shift+B',
+      checked: Boolean(workspaceState.showTopBar),
+      click: () => {
+        workspaceState.showTopBar = !workspaceState.showTopBar;
+        syncStateToRenderer();
+      },
+    },
+    {
+      label: 'Open DevTools',
+      click: () => {
+        const wc = getOrCreateWc();
+        if (wc.isDevToolsOpened()) wc.closeDevTools();
+        else wc.openDevTools({ mode: 'detach' });
+      },
+    },
+    { type: 'separator' },
+    {
+      label: `Remove ${svc.name}`,
+      click: () => {
+        destroyServiceView(svc.id);
+        runtimeStatuses.delete(svc.id);
+        workspaceState.services = workspaceState.services.filter((s) => s.id !== svc.id);
+        if (workspaceState.activeServiceId === svc.id) {
+          const next = workspaceState.services[0]?.id ?? null;
+          activateService(next);
+        }
+        syncStateToRenderer();
+      },
+    },
+  ]);
+
+  menu.popup({ window: mainWindow });
   return { ok: true };
 });
 

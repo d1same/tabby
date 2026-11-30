@@ -291,7 +291,8 @@ export function createDefaultWorkspaceState(): TabbyWorkspaceState {
     services,
     activeWorkspaceId: 'all',
     activeServiceId: services[0]?.id ?? null,
-    sidebarCollapsed: false,
+    sidebarCollapsed: true,
+    showTopBar: false,
     dndEnabled: false,
     theme: 'dark',
   };

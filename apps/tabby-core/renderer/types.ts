@@ -32,9 +32,12 @@ export interface TabbyBridgeAPI {
     password?: string;
   }) => Promise<{ ok: boolean; share: ShareLinkRecord }>;
   copyText: (text: string) => Promise<{ ok: boolean }>;
+  openServiceContextMenu: (serviceId: string) => Promise<{ ok: boolean }>;
   onRuntimeUpdate: (cb: (status: ServiceRuntimeStatus) => void) => () => void;
   onDownloadComplete: (cb: (info: { fileName: string; path: string }) => void) => () => void;
   onShortcut: (cb: (shortcut: string) => void) => () => void;
+  onOpenEditService: (cb: (serviceId: string) => void) => () => void;
+  onStateUpdated: (cb: (state: TabbyWorkspaceState) => void) => () => void;
 }
 
 declare global {

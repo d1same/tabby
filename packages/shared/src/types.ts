@@ -61,6 +61,8 @@ export interface TabbyWorkspaceState {
   activeWorkspaceId: string;
   activeServiceId: string | null;
   sidebarCollapsed: boolean;
+  /** Hidden by default for maximum vertical space; toggle via right-click menu or Ctrl+Shift+B */
+  showTopBar?: boolean;
   dndEnabled: boolean;
   theme: 'dark' | 'light';
   /** Base URL of local tabby-gateway inside container (or remote gateway) */

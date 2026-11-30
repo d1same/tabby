@@ -13,6 +13,7 @@ interface Props {
   onToggleCollapse: () => void;
   onSelectWorkspace: (wsId: string) => void;
   onSelectService: (serviceId: string) => void;
+  onServiceContextMenu: (serviceId: string) => void;
   onOpenAdd: () => void;
   onOpenQuickSwitcher: () => void;
   onOpenFileVault: () => void;
@@ -37,6 +38,7 @@ export const Sidebar: React.FC<Props> = ({
   onToggleCollapse,
   onSelectWorkspace,
   onSelectService,
+  onServiceContextMenu,
   onOpenAdd,
   onOpenQuickSwitcher,
   onOpenFileVault,
@@ -91,14 +93,18 @@ export const Sidebar: React.FC<Props> = ({
               key={svc.id}
               className={`service-item ${isActive ? 'active' : ''}`}
               onClick={() => onSelectService(svc.id)}
-              title={`${svc.name}${groupLabel ? ` (${groupLabel})` : ''}`}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onServiceContextMenu(svc.id);
+              }}
+              title={`${svc.name}${groupLabel ? ` (${groupLabel})` : ''} — Right-click for Refresh, Settings & More`}
             >
               <span className="service-icon-wrap">
                 <ServiceIcon
                   iconKey={svc.iconKey}
                   accentColor={svc.accentColor}
                   faviconUrl={rt?.faviconUrl}
-                  size={17}
+                  size={18}
                 />
                 {rt?.loaded && <span className="loaded-dot" title="Running in background" />}
               </span>

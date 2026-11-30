@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
   createShareLink: (payload: { filePath: string; expiresInMinutes?: number | null; password?: string }) =>
     ipcRenderer.invoke('tabby:vault-share', payload),
   copyText: (text: string) => ipcRenderer.invoke('tabby:copy-text', text),
+  openServiceContextMenu: (serviceId: string) => ipcRenderer.invoke('tabby:service-context-menu', serviceId),
   onRuntimeUpdate: (cb: (status: unknown) => void) => {
     const handler = (_e: unknown, status: unknown) => cb(status);
     ipcRenderer.on('tabby:runtime-update', handler);
@@ -29,5 +30,15 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     const handler = (_e: unknown, shortcut: string) => cb(shortcut);
     ipcRenderer.on('tabby:shortcut', handler);
     return () => ipcRenderer.removeListener('tabby:shortcut', handler);
+  },
+  onOpenEditService: (cb: (serviceId: string) => void) => {
+    const handler = (_e: unknown, serviceId: string) => cb(serviceId);
+    ipcRenderer.on('tabby:open-edit-service', handler);
+    return () => ipcRenderer.removeListener('tabby:open-edit-service', handler);
+  },
+  onStateUpdated: (cb: (state: unknown) => void) => {
+    const handler = (_e: unknown, state: unknown) => cb(state);
+    ipcRenderer.on('tabby:state-updated', handler);
+    return () => ipcRenderer.removeListener('tabby:state-updated', handler);
   },
 });
