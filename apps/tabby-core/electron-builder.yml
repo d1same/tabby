@@ -1,6 +1,6 @@
 appId: com.d1same.tabby
 productName: Tabby
-electronVersion: "33.4.11"
+electronVersion: "45.5.0"
 npmRebuild: false
 buildDependenciesFromSource: false
 directories:

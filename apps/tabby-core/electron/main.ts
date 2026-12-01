@@ -54,10 +54,15 @@ if (IS_DOCKER) {
   app.commandLine.appendSwitch('disable-gpu-sandbox');
   app.commandLine.appendSwitch('disable-smooth-scrolling');
 }
-app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 
+// Standard Chrome Desktop User-Agent matching the exact Chromium version compiled into Electron.
+// Keeping User-Agent, Sec-CH-UA Client Hints, TLS/JA4, and V8 100% consistent is required for
+// Google Sign-In (Gmail, Calendar, Google Messages) without triggering "browser may not be secure".
 function buildChromeUserAgent(): string {
-  const chromeVersion = process.versions.chrome || '130.0.6723.118';
+  const chromeVersion = process.versions.chrome || '156.0.8078.109';
   if (process.platform === 'win32') {
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
   }
@@ -67,18 +72,7 @@ function buildChromeUserAgent(): string {
   return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
 }
 
-function buildFirefoxUserAgent(): string {
-  if (process.platform === 'win32') {
-    return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0';
-  }
-  if (process.platform === 'darwin') {
-    return 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0';
-  }
-  return 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0';
-}
-
 const CHROME_UA = buildChromeUserAgent();
-const FIREFOX_UA = buildFirefoxUserAgent();
 app.userAgentFallback = CHROME_UA;
 
 function extractOtpCode(title: string, body: string): string | null {
@@ -335,34 +329,8 @@ function configurePartitionSession(partition: string): Electron.Session {
   if (configuredPartitions.has(partition)) return ses;
   configuredPartitions.add(partition);
 
-  const useFirefoxForSession = isGoogleSessionPartition(partition);
-  ses.setUserAgent(useFirefoxForSession ? FIREFOX_UA : CHROME_UA);
-
-  // Google Sign-In (Gmail, Calendar, Google Messages SMS) rejects Electron's Chromium Client Hints.
-  // Use a 100% consistent Firefox Desktop UA with zero Sec-CH-UA headers across persist:group-google
-  // and on accounts.google.com in any other session.
-  const filterUrls = useFirefoxForSession
-    ? ['*://*/*']
-    : [
-        '*://accounts.google.com/*',
-        '*://accounts.youtube.com/*',
-        '*://oauth2.googleapis.com/*',
-        '*://*.google.com/gsi/*',
-        '*://*.google.com/o/oauth2/*',
-      ];
-
-  ses.webRequest.onBeforeSendHeaders({ urls: filterUrls }, (details, callback) => {
-    const headers = { ...details.requestHeaders };
-    for (const key of Object.keys(headers)) {
-      const lower = key.toLowerCase();
-      if (lower.startsWith('sec-ch-ua')) {
-        delete headers[key];
-      } else if (lower === 'user-agent') {
-        headers[key] = FIREFOX_UA;
-      }
-    }
-    callback({ requestHeaders: headers });
-  });
+  // Use one consistent Chrome Desktop User-Agent everywhere (never spoof Firefox or strip Sec-CH-UA).
+  ses.setUserAgent(CHROME_UA);
 
   ses.setPermissionRequestHandler((_wc, permission, callback) => {
     if (permission === 'notifications') {
@@ -377,9 +345,33 @@ function configurePartitionSession(partition: string): Electron.Session {
       'fullscreen',
       'display-capture',
       'pointerLock',
+      'idle-detection',
+      'speaker-selection',
       'openExternal',
     ]);
     callback(allowed.has(permission));
+  });
+
+  // Enable feature detection for Passkeys / hardware FIDO2 security keys (hid/serial/usb) during Google Sign-In
+  ses.setPermissionCheckHandler((_wc, permission) => {
+    if (permission === 'notifications') {
+      return !workspaceState.dndEnabled;
+    }
+    const allowedChecks = new Set([
+      'media',
+      'mediaKeySystem',
+      'clipboard-read',
+      'clipboard-sanitized-write',
+      'fullscreen',
+      'display-capture',
+      'pointerLock',
+      'idle-detection',
+      'speaker-selection',
+      'hid',
+      'serial',
+      'usb',
+    ]);
+    return allowedChecks.has(permission);
   });
 
   ses.on('will-download', (_event, item) => {
@@ -408,13 +400,6 @@ function configurePartitionSession(partition: string): Electron.Session {
   });
 
   return ses;
-}
-
-function syncWebContentsUserAgent(wc: Electron.WebContents, targetUrl: string, partition: string): void {
-  const desired = isGoogleSessionPartition(partition) || isGoogleAuthUrl(targetUrl) ? FIREFOX_UA : CHROME_UA;
-  if (wc.getUserAgent() !== desired) {
-    wc.setUserAgent(desired);
-  }
 }
 
 function emitRuntimeStatus(serviceId: string): void {
@@ -475,34 +460,42 @@ function openPopupWindow(url: string, partition: string): void {
       sandbox: true,
     },
   });
-  const initialUa = isGoogleSessionPartition(partition) || isGoogleAuthUrl(url) ? FIREFOX_UA : CHROME_UA;
-  popup.webContents.setUserAgent(initialUa);
+  popup.webContents.setUserAgent(CHROME_UA);
   popup.webContents.on('will-navigate', (event, targetUrl) => {
     if (!isAllowedWebUrl(targetUrl)) {
       event.preventDefault();
-      return;
     }
-    syncWebContentsUserAgent(popup.webContents, targetUrl, partition);
   });
-  popup.webContents.on('did-redirect-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
-    if (isMainFrame) syncWebContentsUserAgent(popup.webContents, targetUrl, partition);
-  });
-  popup.webContents.on('did-start-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
-    if (isMainFrame) syncWebContentsUserAgent(popup.webContents, targetUrl, partition);
-  });
-  popup.loadURL(url, { userAgent: initialUa });
+  popup.loadURL(url);
 }
 
 /**
  * Intercepts <input type="file"> dialogs inside Docker via Chromium DevTools Protocol
  * so clicking Attach/Upload in WhatsApp, Telegram, Discord, Gmail, or SMS opens the
  * user's OWN computer's File Explorer instead of a Linux VM dialog.
+ * Never attaches CDP while on Google Sign-In pages so accounts.google.com never sees a debugger.
  */
 function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstance): void {
   if (process.env.TABBY_DOCKER !== '1') return;
 
+  const detachIfAttached = () => {
+    if (wc.isDestroyed()) return;
+    try {
+      if (wc.debugger.isAttached()) {
+        wc.debugger.detach();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const enableInterception = async () => {
     if (wc.isDestroyed()) return;
+    const currentUrl = wc.getURL() || service.url;
+    if (isGoogleAuthUrl(currentUrl)) {
+      detachIfAttached();
+      return;
+    }
     try {
       if (!wc.debugger.isAttached()) {
         wc.debugger.attach('1.3');
@@ -580,7 +573,11 @@ function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstan
     }
   });
 
-  void enableInterception();
+  wc.on('did-start-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
+    if (isMainFrame && isGoogleAuthUrl(targetUrl)) {
+      detachIfAttached();
+    }
+  });
   wc.on('did-finish-load', () => {
     void enableInterception();
   });
@@ -606,7 +603,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
   view.setBackgroundColor('#0c0f14');
   const wc = view.webContents;
-  syncWebContentsUserAgent(wc, service.url, service.sessionPartition);
+  wc.setUserAgent(CHROME_UA);
   wc.setAudioMuted(service.muted);
   wc.setZoomFactor(service.zoomFactor || 1);
   attachRemoteFilePicker(wc, service);
@@ -617,21 +614,11 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
   status.loading = true;
   emitRuntimeStatus(service.id);
 
-  // Block dangerous schemes (file://, javascript:, chrome://) and keep UA consistent on redirects
+  // Block dangerous schemes (file://, javascript:, chrome://)
   wc.on('will-navigate', (event, targetUrl) => {
     if (!isAllowedWebUrl(targetUrl)) {
       event.preventDefault();
-      return;
     }
-    syncWebContentsUserAgent(wc, targetUrl, service.sessionPartition);
-  });
-
-  wc.on('did-redirect-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
-    if (isMainFrame) syncWebContentsUserAgent(wc, targetUrl, service.sessionPartition);
-  });
-
-  wc.on('did-start-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
-    if (isMainFrame) syncWebContentsUserAgent(wc, targetUrl, service.sessionPartition);
   });
 
   // Keep Gmail/Google Sign-In & regular links inside the same tab (no clunky X11 popups).
@@ -677,34 +664,16 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     }
 
     // Navigate cleanly in-place inside the active tab (use right-click Back / Home to return)
-    syncWebContentsUserAgent(wc, url, service.sessionPartition);
     wc.loadURL(url).catch(() => {});
     return { action: 'deny' };
   });
 
-  wc.on('did-create-window', (childWin, details) => {
-    const likelyGooglePopup =
-      !details.url ||
-      details.url === 'about:blank' ||
-      isGoogleAuthUrl(details.url) ||
-      /google|gsi|oauth/i.test(details.url);
-    if (likelyGooglePopup) {
-      childWin.webContents.setUserAgent(FIREFOX_UA);
-    } else {
-      syncWebContentsUserAgent(childWin.webContents, details.url, service.sessionPartition);
-    }
+  wc.on('did-create-window', (childWin) => {
+    childWin.webContents.setUserAgent(CHROME_UA);
     childWin.webContents.on('will-navigate', (event, targetUrl) => {
       if (targetUrl !== 'about:blank' && !isAllowedWebUrl(targetUrl)) {
         event.preventDefault();
-        return;
       }
-      syncWebContentsUserAgent(childWin.webContents, targetUrl, service.sessionPartition);
-    });
-    childWin.webContents.on('did-redirect-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
-      if (isMainFrame) syncWebContentsUserAgent(childWin.webContents, targetUrl, service.sessionPartition);
-    });
-    childWin.webContents.on('did-start-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
-      if (isMainFrame) syncWebContentsUserAgent(childWin.webContents, targetUrl, service.sessionPartition);
     });
   });
 
@@ -1335,6 +1304,23 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
           // ignore partial clear failures
         }
         if (!wc.isDestroyed()) wc.reloadIgnoringCache();
+      },
+    },
+    {
+      label: 'Reset Login & Clear Cookies (Sign Out)',
+      click: async () => {
+        const wc = getOrCreateWc();
+        try {
+          await wc.session.clearStorageData({
+            storages: ['cookies', 'localstorage', 'serviceworkers', 'cachestorage'],
+          });
+          await wc.session.clearCache();
+        } catch {
+          // ignore partial clear failures
+        }
+        if (!wc.isDestroyed() && isAllowedWebUrl(svc.url)) {
+          wc.loadURL(svc.url).catch(() => {});
+        }
       },
     },
     { type: 'separator' },

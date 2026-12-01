@@ -41,5 +41,4 @@ exec "$ELECTRON_BIN" . \
   --disable-background-timer-throttling \
   --disable-backgrounding-occluded-windows \
   --disable-renderer-backgrounding \
-  --disable-blink-features=AutomationControlled \
   "${GPU_FLAGS[@]}"
