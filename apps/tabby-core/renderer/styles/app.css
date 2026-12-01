@@ -343,7 +343,7 @@ body,
   padding: 8px 0;
 }
 
-.sidebar.collapsed .sidebar-action span {
+.sidebar.collapsed .sidebar-action > span:not(.sidebar-icon-badge-wrap) {
   display: none;
 }
 
