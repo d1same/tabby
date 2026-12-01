@@ -452,6 +452,7 @@ function openPopupWindow(url: string, partition: string): void {
     parent: mainWindow ?? undefined,
     backgroundColor: '#0c0f14',
     autoHideMenuBar: true,
+    icon: getWindowIconPath(),
     webPreferences: {
       partition,
       preload: path.join(__dirname, 'servicePreload.js'),
@@ -652,6 +653,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
           alwaysOnTop: true,
           autoHideMenuBar: true,
           backgroundColor: '#0c0f14',
+          icon: getWindowIconPath(),
           webPreferences: {
             partition: service.sessionPartition,
             preload: path.join(__dirname, 'servicePreload.js'),
@@ -926,14 +928,38 @@ function readInternalToken(): string | null {
 let tray: Tray | null = null;
 let isQuitting = false;
 
+function resolveAssetPath(fileName: string): string {
+  // When packaged in app.asar with asarUnpack: ["assets/**"], Windows native LoadImageW
+  // prefers the unpacked path on disk (app.asar.unpacked/assets/...).
+  const unpacked = path.join(__dirname, '..', 'assets', fileName).replace('app.asar', 'app.asar.unpacked');
+  if (fs.existsSync(unpacked)) return unpacked;
+  return path.join(__dirname, '..', 'assets', fileName);
+}
+
+function getWindowIconPath(): string {
+  if (process.platform === 'win32') {
+    const ico = resolveAssetPath('icon.ico');
+    if (fs.existsSync(ico)) return ico;
+  }
+  return resolveAssetPath('icon.png');
+}
+
 function createTabbyIcon(): Electron.NativeImage {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-    <rect width="64" height="64" rx="16" fill="#14171D"/>
-    <rect x="13" y="15" width="12" height="34" rx="4" fill="#F59E0B"/>
-    <rect x="29" y="15" width="22" height="15" rx="4" fill="#E6EDF3"/>
-    <rect x="29" y="34" width="22" height="15" rx="4" fill="#38BDF8"/>
-  </svg>`;
-  return nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+  const iconPath = getWindowIconPath();
+  const img = nativeImage.createFromPath(iconPath);
+  if (!img.isEmpty()) return img;
+  return nativeImage.createFromPath(resolveAssetPath('icon.png'));
+}
+
+function createTrayIcon(): Electron.NativeImage | string {
+  if (process.platform === 'win32') {
+    const ico = resolveAssetPath('icon.ico');
+    if (fs.existsSync(ico)) return ico;
+  }
+  const trayPng = resolveAssetPath('tray-icon.png');
+  const img = nativeImage.createFromPath(trayPng);
+  if (!img.isEmpty()) return img;
+  return createTabbyIcon().resize({ width: 16, height: 16 });
 }
 
 function showAndFocusWindow(): void {
@@ -946,7 +972,7 @@ function showAndFocusWindow(): void {
 
 function setupDesktopTray(): void {
   if (IS_DOCKER || tray) return;
-  tray = new Tray(createTabbyIcon().resize({ width: 16, height: 16 }));
+  tray = new Tray(createTrayIcon());
   tray.setToolTip('Tabby — Personal Workspace (Alt+Shift+T)');
   const rebuildMenu = () => {
     const menu = Menu.buildFromTemplate([
@@ -990,7 +1016,7 @@ async function createMainWindow(): Promise<void> {
     autoHideMenuBar: true,
     backgroundColor: '#0c0f14',
     title: 'Tabby',
-    icon: createTabbyIcon(),
+    icon: getWindowIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,

@@ -10,6 +10,7 @@ files:
   - assets/**/*
   - package.json
 win:
+  icon: assets/icon.ico
   target:
     - target: nsis
       arch:
@@ -23,5 +24,8 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Tabby
+  installerIcon: assets/icon.ico
+  uninstallerIcon: assets/icon.ico
+  installerHeaderIcon: assets/icon.ico
 portable:
   artifactName: Tabby-Portable-${version}.exe
