@@ -16,6 +16,17 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     ipcRenderer.invoke('tabby:vault-share', payload),
   copyText: (text: string) => ipcRenderer.invoke('tabby:copy-text', text),
   openServiceContextMenu: (serviceId: string) => ipcRenderer.invoke('tabby:service-context-menu', serviceId),
+  syncGetStatus: () => ipcRenderer.invoke('tabby:sync-get-status'),
+  syncConnect: (payload: { serverUrl: string; username: string; password: string }) =>
+    ipcRenderer.invoke('tabby:sync-connect', payload),
+  syncDisconnect: () => ipcRenderer.invoke('tabby:sync-disconnect'),
+  syncPull: () => ipcRenderer.invoke('tabby:sync-pull'),
+  syncPush: () => ipcRenderer.invoke('tabby:sync-push'),
+  previewSiteIcon: (payload: { url: string; partition?: string }) =>
+    ipcRenderer.invoke('tabby:preview-site-icon', payload),
+  refreshAllIcons: () => ipcRenderer.invoke('tabby:refresh-all-icons'),
+  sleepInactiveTabs: () => ipcRenderer.invoke('tabby:sleep-inactive-tabs'),
+  setStartOnLogin: (enabled: boolean) => ipcRenderer.invoke('tabby:set-start-on-login', enabled),
   onRuntimeUpdate: (cb: (status: unknown) => void) => {
     const handler = (_e: unknown, status: unknown) => cb(status);
     ipcRenderer.on('tabby:runtime-update', handler);
@@ -40,5 +51,10 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     const handler = (_e: unknown, state: unknown) => cb(state);
     ipcRenderer.on('tabby:state-updated', handler);
     return () => ipcRenderer.removeListener('tabby:state-updated', handler);
+  },
+  onSyncStatus: (cb: (status: unknown) => void) => {
+    const handler = (_e: unknown, status: unknown) => cb(status);
+    ipcRenderer.on('tabby:sync-status', handler);
+    return () => ipcRenderer.removeListener('tabby:sync-status', handler);
   },
 });

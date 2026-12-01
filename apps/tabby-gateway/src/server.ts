@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cookieParser from 'cookie-parser';
 import Busboy from 'busboy';
-import type { UserRole, VaultFileItem } from '@tabby/shared';
+import type { ServiceInstance, TabbyWorkspaceState, UserRole, VaultFileItem, Workspace } from '@tabby/shared';
 import { AuthManager } from './auth.js';
 import { X11ClipboardBridge, MAX_CLIPBOARD_IMAGE_BYTES } from './clipboard.js';
 import { loadGatewayConfig, type GatewayConfig } from './config.js';
@@ -96,7 +96,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   });
 
   app.use(cookieParser());
-  app.use('/api', express.json({ limit: '2mb' }));
+  app.use('/api', express.json({ limit: '5mb' }));
 
   // CSRF & Cross-Site Origin guard for all state-changing API requests
   app.use('/api', (req, res, next) => {
@@ -308,6 +308,202 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete user' });
     }
+  });
+
+  // --- Workspace Layout Sync Routes (apps, websites, icons, workspaces — NEVER cookies or passwords) ---
+  const workspaceFilePath = path.join(config.configDir, 'workspace.json');
+
+  const isSafeHttpUrl = (raw: unknown): boolean => {
+    if (typeof raw !== 'string' || raw.length > 2048) return false;
+    try {
+      const u = new URL(raw);
+      return u.protocol === 'http:' || u.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  };
+
+  const isSafeCustomIconUrl = (raw: unknown): raw is string => {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > 400_000) return false;
+    if (isSafeHttpUrl(raw)) return true;
+    const match = raw.match(
+      /^data:image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,([A-Za-z0-9+/=]+)$/
+    );
+    if (!match) return false;
+    if (match[1] === 'svg+xml') {
+      try {
+        const decoded = Buffer.from(match[2], 'base64').toString('utf8');
+        if (/<script\b|javascript:|on[a-z]+\s*=/i.test(decoded)) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const readWorkspaceFile = (): TabbyWorkspaceState | null => {
+    try {
+      if (!fs.existsSync(workspaceFilePath)) return null;
+      const parsed = JSON.parse(fs.readFileSync(workspaceFilePath, 'utf8')) as TabbyWorkspaceState;
+      if (Array.isArray(parsed.services) && Array.isArray(parsed.workspaces)) {
+        return parsed;
+      }
+    } catch {
+      // ignore corrupted file
+    }
+    return null;
+  };
+
+  const sanitizeWorkspacePayload = (raw: unknown): TabbyWorkspaceState | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const input = raw as Partial<TabbyWorkspaceState>;
+    if (!Array.isArray(input.workspaces) || !Array.isArray(input.services)) return null;
+    if (input.workspaces.length === 0 || input.workspaces.length > 30 || input.services.length > 200) {
+      return null;
+    }
+
+    const workspaces: Workspace[] = [];
+    for (const w of input.workspaces) {
+      if (!w || typeof w !== 'object') return null;
+      const id = String(w.id ?? '').trim().slice(0, 64);
+      const name = String(w.name ?? '').trim().slice(0, 64);
+      const icon = String(w.icon ?? 'grid').trim().slice(0, 32);
+      const order = Number.isFinite(Number(w.order)) ? Number(w.order) : workspaces.length;
+      if (!id || !name) return null;
+      workspaces.push({ id, name, icon, order });
+    }
+
+    const validCategories = new Set([
+      'messaging',
+      'mail-calendar',
+      'social',
+      'home-tools',
+      'ai',
+      'media',
+      'custom',
+    ]);
+    const services: ServiceInstance[] = [];
+    for (const s of input.services) {
+      if (!s || typeof s !== 'object') return null;
+      const id = String(s.id ?? '').trim().slice(0, 96);
+      const name = String(s.name ?? '').trim().slice(0, 100);
+      if (!id || !name || typeof s.url !== 'string' || !isSafeHttpUrl(s.url)) return null;
+      const partition = String(s.sessionPartition ?? `persist:service-${id}`).trim().slice(0, 120);
+      if (!partition.startsWith('persist:')) return null;
+      const category = validCategories.has(String(s.category)) ? (s.category as ServiceInstance['category']) : 'custom';
+      const customIconUrl =
+        s.customIconUrl === undefined || s.customIconUrl === ''
+          ? undefined
+          : isSafeCustomIconUrl(s.customIconUrl)
+            ? s.customIconUrl
+            : null;
+      if (customIconUrl === null) return null;
+
+      services.push({
+        id,
+        presetId: String(s.presetId ?? 'custom').trim().slice(0, 64),
+        name,
+        url: s.url,
+        category,
+        workspaceIds: Array.isArray(s.workspaceIds)
+          ? Array.from(new Set(s.workspaceIds.map((x) => String(x).slice(0, 64)))).slice(0, 30)
+          : ['all'],
+        accentColor: typeof s.accentColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(s.accentColor) ? s.accentColor : '#38BDF8',
+        iconKey: String(s.iconKey ?? 'globe').trim().slice(0, 40),
+        ...(customIconUrl ? { customIconUrl } : {}),
+        sessionPartition: partition,
+        muted: Boolean(s.muted),
+        notificationsEnabled: s.notificationsEnabled !== false,
+        pinned: s.pinned !== false,
+        zoomFactor: Number.isFinite(Number(s.zoomFactor)) ? Math.min(2, Math.max(0.5, Number(s.zoomFactor))) : 1,
+        order: Number.isFinite(Number(s.order)) ? Number(s.order) : services.length,
+        createdAt: typeof s.createdAt === 'string' ? s.createdAt.slice(0, 64) : new Date().toISOString(),
+      });
+    }
+
+    return {
+      version: 1,
+      workspaces,
+      services,
+      activeWorkspaceId: typeof input.activeWorkspaceId === 'string' ? input.activeWorkspaceId.slice(0, 64) : 'all',
+      activeServiceId: typeof input.activeServiceId === 'string' ? input.activeServiceId.slice(0, 96) : services[0]?.id ?? null,
+      sidebarCollapsed: input.sidebarCollapsed !== false,
+      showTopBar: Boolean(input.showTopBar),
+      dndEnabled: Boolean(input.dndEnabled),
+      theme: input.theme === 'light' ? 'light' : 'dark',
+      updatedAt: new Date().toISOString(),
+    };
+  };
+
+  const requireWorkspaceAuth = (req: Request, res: Response, next: NextFunction) => {
+    if (auth.isAuthorized(req) || auth.verifySyncToken(req)) {
+      next();
+      return;
+    }
+    res.status(401).json({ error: 'Authentication required' });
+  };
+
+  app.post('/api/workspace/pair', (req, res) => {
+    const clientKey = `login:${getClientKey(req)}`;
+    const limit = auth.checkRateLimit(clientKey);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      res.status(429).json({ error: `Too many login attempts. Try again in ${limit.retryAfterSec}s.` });
+      return;
+    }
+    if (auth.needsSetup()) {
+      res.status(400).json({ error: 'Please complete initial setup on your Tabby server first.' });
+      return;
+    }
+    const { username, password, deviceName } = (req.body ?? {}) as {
+      username?: string;
+      password?: string;
+      deviceName?: string;
+    };
+    const user = auth.authenticateUser(username ?? '', password ?? '');
+    if (!user) {
+      auth.recordFailedAttempt(clientKey);
+      res.status(401).json({ error: 'Invalid username or password' });
+      return;
+    }
+    auth.clearRateLimit(clientKey);
+    const { token } = auth.createSyncToken(user, deviceName);
+    const workspace = readWorkspaceFile();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      token,
+      username: user.username,
+      workspace,
+      updatedAt: workspace?.updatedAt ?? null,
+    });
+  });
+
+  app.post('/api/workspace/unpair', (req, res) => {
+    auth.revokeSyncToken(req);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/workspace', requireWorkspaceAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const workspace = readWorkspaceFile();
+    res.json({
+      workspace,
+      updatedAt: workspace?.updatedAt ?? null,
+    });
+  });
+
+  app.put('/api/workspace', requireWorkspaceAuth, (req, res) => {
+    const body = (req.body ?? {}) as { workspace?: unknown };
+    const sanitized = sanitizeWorkspacePayload(body.workspace ?? req.body);
+    if (!sanitized) {
+      res.status(400).json({ error: 'Invalid workspace payload' });
+      return;
+    }
+    const tmp = `${workspaceFilePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(sanitized, null, 2));
+    fs.renameSync(tmp, workspaceFilePath);
+    res.json({ ok: true, updatedAt: sanitized.updatedAt });
   });
 
   // --- File Vault Routes ---

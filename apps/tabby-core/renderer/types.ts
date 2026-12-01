@@ -1,4 +1,5 @@
 import type {
+  ServerSyncStatus,
   ServiceInstance,
   ServiceRuntimeStatus,
   ShareLinkRecord,
@@ -33,11 +34,28 @@ export interface TabbyBridgeAPI {
   }) => Promise<{ ok: boolean; share: ShareLinkRecord }>;
   copyText: (text: string) => Promise<{ ok: boolean }>;
   openServiceContextMenu: (serviceId: string) => Promise<{ ok: boolean }>;
+  syncGetStatus: () => Promise<ServerSyncStatus>;
+  syncConnect: (payload: {
+    serverUrl: string;
+    username: string;
+    password: string;
+  }) => Promise<{ ok: boolean; status: ServerSyncStatus; state: TabbyWorkspaceState }>;
+  syncDisconnect: () => Promise<{ ok: boolean; status: ServerSyncStatus }>;
+  syncPull: () => Promise<{ ok: boolean; status: ServerSyncStatus; state: TabbyWorkspaceState }>;
+  syncPush: () => Promise<{ ok: boolean; status: ServerSyncStatus }>;
+  previewSiteIcon: (payload: {
+    url: string;
+    partition?: string;
+  }) => Promise<{ iconDataUrl: string | null; brandIconKey: string | null }>;
+  refreshAllIcons: () => Promise<{ ok: boolean; count: number; state: TabbyWorkspaceState }>;
+  sleepInactiveTabs: () => Promise<{ ok: boolean; slept: number }>;
+  setStartOnLogin: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean }>;
   onRuntimeUpdate: (cb: (status: ServiceRuntimeStatus) => void) => () => void;
   onDownloadComplete: (cb: (info: { fileName: string; path: string }) => void) => () => void;
   onShortcut: (cb: (shortcut: string) => void) => () => void;
   onOpenEditService: (cb: (serviceId: string) => void) => () => void;
   onStateUpdated: (cb: (state: TabbyWorkspaceState) => void) => () => void;
+  onSyncStatus: (cb: (status: ServerSyncStatus) => void) => () => void;
 }
 
 declare global {

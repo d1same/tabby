@@ -1,5 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import type { ServiceInstance, ServiceRuntimeStatus } from '@tabby/shared';
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  HomeIcon,
+  MoonIcon,
+  RefreshIcon,
+  SettingsIcon,
+  VolumeIcon,
+  VolumeOffIcon,
+} from './UiIcons';
 
 interface Props {
   service: ServiceInstance | null;
@@ -44,7 +54,7 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
           onClick={() => onAction('back')}
           title="Back"
         >
-          ←
+          <ArrowLeftIcon size={16} />
         </button>
         <button
           className="icon-btn"
@@ -52,13 +62,13 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
           onClick={() => onAction('forward')}
           title="Forward"
         >
-          →
+          <ArrowRightIcon size={16} />
         </button>
         <button className="icon-btn" onClick={() => onAction('reload')} title="Reload">
-          {runtime?.loading ? '⋯' : '↻'}
+          <RefreshIcon size={15} className={runtime?.loading ? 'spin' : undefined} />
         </button>
         <button className="icon-btn" onClick={() => onAction('home')} title="Return to app home URL">
-          ⌂
+          <HomeIcon size={15} />
         </button>
       </div>
 
@@ -94,27 +104,27 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
           onClick={() => onAction('toggle-mute')}
           title={service.muted ? 'Unmute app audio' : 'Mute app audio'}
         >
-          {service.muted ? '🔇' : '🔊'}
+          {service.muted ? <VolumeOffIcon size={16} /> : <VolumeIcon size={16} />}
         </button>
-        <button className="topbar-chip" onClick={onEditService} title="Edit app URL, workspace, or session">
+        <button className="topbar-chip" onClick={onEditService} title="Edit app URL, icon, workspace, or session">
           Edit App
         </button>
         <button className="topbar-chip" onClick={onOpenVault} title="Shared Files & Expiring Links">
-          Shared Files
+          Files
         </button>
         <button
           className="icon-btn"
           onClick={() => onAction('devtools')}
           title="Open DevTools inspector for this app"
         >
-          ⚙
+          <SettingsIcon size={15} />
         </button>
         <button
           className="icon-btn"
           onClick={() => onAction('hibernate')}
           title="Sleep tab to free memory (keeps login cookies)"
         >
-          ☾
+          <MoonIcon size={15} />
         </button>
       </div>
     </header>

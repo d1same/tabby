@@ -65,8 +65,21 @@ export interface TabbyWorkspaceState {
   showTopBar?: boolean;
   dndEnabled: boolean;
   theme: 'dark' | 'light';
+  /** Launch Tabby automatically on OS login (native desktop mode) */
+  startOnLogin?: boolean;
   /** Base URL of local tabby-gateway inside container (or remote gateway) */
   gatewayUrl?: string;
+  /** ISO timestamp of last workspace modification (used for server sync) */
+  updatedAt?: string;
+}
+
+export interface ServerSyncStatus {
+  connected: boolean;
+  serverUrl: string;
+  username: string | null;
+  lastSyncedAt: string | null;
+  syncing: boolean;
+  lastError: string | null;
 }
 
 export interface ServiceRuntimeStatus {

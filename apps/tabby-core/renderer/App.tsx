@@ -1,29 +1,49 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { ServiceInstance, ServiceRuntimeStatus, TabbyWorkspaceState } from '@tabby/shared';
+import type { ServerSyncStatus, ServiceInstance, ServiceRuntimeStatus, TabbyWorkspaceState } from '@tabby/shared';
 import './types';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { AddServiceModal } from './components/AddServiceModal';
 import { QuickSwitcher } from './components/QuickSwitcher';
 import { FileVaultModal } from './components/FileVaultModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+
+const DEFAULT_SYNC_STATUS: ServerSyncStatus = {
+  connected: false,
+  serverUrl: '',
+  username: null,
+  lastSyncedAt: null,
+  syncing: false,
+  lastError: null,
+};
 
 export const App: React.FC = () => {
   const [state, setState] = useState<TabbyWorkspaceState | null>(null);
   const [runtimeMap, setRuntimeMap] = useState<Record<string, ServiceRuntimeStatus>>({});
+  const [syncStatus, setSyncStatus] = useState<ServerSyncStatus>(DEFAULT_SYNC_STATUS);
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingService, setEditingService] = useState<ServiceInstance | null>(null);
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
   const [showFileVault, setShowFileVault] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const stateRef = useRef<TabbyWorkspaceState | null>(null);
+  stateRef.current = state;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3600);
   }, []);
 
-  const hasOverlayOpen = showAddModal || Boolean(editingService) || showQuickSwitcher || showFileVault;
+  const hasOverlayOpen =
+    showAddModal || Boolean(editingService) || showQuickSwitcher || showFileVault || settingsTab !== null;
+
+  // Apply Dark / Light theme attribute to document root
+  useEffect(() => {
+    document.documentElement.dataset.theme = state?.theme === 'light' ? 'light' : 'dark';
+  }, [state?.theme]);
 
   const syncBounds = useCallback(() => {
     const el = stageRef.current;
@@ -38,9 +58,43 @@ export const App: React.FC = () => {
     });
   }, [hasOverlayOpen, state?.activeServiceId]);
 
+  const handleSelectService = useCallback(async (serviceId: string) => {
+    setState((prev) => (prev ? { ...prev, activeServiceId: serviceId } : prev));
+    await window.tabbyAPI.activateService(serviceId);
+  }, []);
+
+  const switchServiceByShortcut = useCallback(
+    (action: string) => {
+      const current = stateRef.current;
+      if (!current) return;
+      const visible = current.services
+        .filter((s) => current.activeWorkspaceId === 'all' || s.workspaceIds.includes(current.activeWorkspaceId))
+        .sort((a, b) => a.order - b.order);
+      if (visible.length === 0) return;
+
+      if (action.startsWith('switch-index:')) {
+        const idx = Number(action.slice('switch-index:'.length));
+        if (visible[idx]) {
+          void handleSelectService(visible[idx].id);
+        }
+        return;
+      }
+      const currIdx = visible.findIndex((s) => s.id === current.activeServiceId);
+      if (action === 'switch-next') {
+        const next = visible[(currIdx + 1) % visible.length];
+        if (next) void handleSelectService(next.id);
+      } else if (action === 'switch-prev') {
+        const prev = visible[(currIdx - 1 + visible.length) % visible.length];
+        if (prev) void handleSelectService(prev.id);
+      }
+    },
+    [handleSelectService]
+  );
+
   useEffect(() => {
     if (!window.tabbyAPI) return;
     window.tabbyAPI.getState().then((loaded) => setState(loaded));
+    window.tabbyAPI.syncGetStatus().then((st) => setSyncStatus(st)).catch(() => {});
     window.tabbyAPI.getRuntimeStatuses().then((list) => {
       const map: Record<string, ServiceRuntimeStatus> = {};
       for (const item of list) map[item.serviceId] = item;
@@ -52,12 +106,14 @@ export const App: React.FC = () => {
     });
 
     const offDownload = window.tabbyAPI.onDownloadComplete((info) => {
-      showToast(`Saved "${info.fileName}" to Shared Files/Downloads`);
+      showToast(`Saved "${info.fileName}" to Downloads`);
     });
 
     const offShortcut = window.tabbyAPI.onShortcut((shortcut) => {
       if (shortcut === 'quick-switcher') {
         setShowQuickSwitcher((open) => !open);
+      } else if (shortcut === 'open-settings') {
+        setSettingsTab((curr) => (curr ? null : 'general'));
       } else if (shortcut === 'toggle-topbar') {
         setState((prev) => {
           if (!prev) return prev;
@@ -65,6 +121,8 @@ export const App: React.FC = () => {
           window.tabbyAPI.saveState(next);
           return next;
         });
+      } else if (shortcut.startsWith('switch-')) {
+        switchServiceByShortcut(shortcut);
       }
     });
 
@@ -81,14 +139,19 @@ export const App: React.FC = () => {
       setState(nextState);
     });
 
+    const offSyncStatus = window.tabbyAPI.onSyncStatus((nextSync) => {
+      setSyncStatus(nextSync);
+    });
+
     return () => {
       offRuntime();
       offDownload();
       offShortcut();
       offEdit();
       offStateUpdated();
+      offSyncStatus();
     };
-  }, [showToast]);
+  }, [showToast, switchServiceByShortcut]);
 
   useEffect(() => {
     syncBounds();
@@ -110,6 +173,9 @@ export const App: React.FC = () => {
       if (mod && !e.shiftKey && key === 'k') {
         e.preventDefault();
         setShowQuickSwitcher((open) => !open);
+      } else if (mod && !e.shiftKey && key === ',') {
+        e.preventDefault();
+        setSettingsTab((curr) => (curr ? null : 'general'));
       } else if (mod && e.shiftKey && key === 'b') {
         e.preventDefault();
         setState((prev) => {
@@ -118,11 +184,17 @@ export const App: React.FC = () => {
           window.tabbyAPI.saveState(next);
           return next;
         });
+      } else if (mod && !e.shiftKey && !e.altKey && /^[1-9]$/.test(key)) {
+        e.preventDefault();
+        switchServiceByShortcut(`switch-index:${Number(key) - 1}`);
+      } else if (mod && !e.altKey && key === 'tab') {
+        e.preventDefault();
+        switchServiceByShortcut(e.shiftKey ? 'switch-prev' : 'switch-next');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [switchServiceByShortcut]);
 
   if (!state) {
     return (
@@ -139,9 +211,15 @@ export const App: React.FC = () => {
     await window.tabbyAPI.saveState(next);
   };
 
-  const handleSelectService = async (serviceId: string) => {
-    setState((prev) => (prev ? { ...prev, activeServiceId: serviceId } : prev));
-    await window.tabbyAPI.activateService(serviceId);
+  const handleReorderServices = async (fromId: string, toId: string) => {
+    const ordered = [...state.services].sort((a, b) => a.order - b.order);
+    const fromIdx = ordered.findIndex((s) => s.id === fromId);
+    const toIdx = ordered.findIndex((s) => s.id === toId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    const [moved] = ordered.splice(fromIdx, 1);
+    ordered.splice(toIdx, 0, moved);
+    const reindexed = ordered.map((svc, i) => ({ ...svc, order: i }));
+    await persistState({ ...state, services: reindexed });
   };
 
   const handleSaveService = async (svc: ServiceInstance) => {
@@ -177,15 +255,19 @@ export const App: React.FC = () => {
         runtimeMap={runtimeMap}
         collapsed={state.sidebarCollapsed}
         dndEnabled={state.dndEnabled}
+        syncConnected={syncStatus.connected}
         onToggleCollapse={() => persistState({ ...state, sidebarCollapsed: !state.sidebarCollapsed })}
         onSelectWorkspace={(wsId) => persistState({ ...state, activeWorkspaceId: wsId })}
         onSelectService={handleSelectService}
+        onReorderServices={handleReorderServices}
         onServiceContextMenu={(serviceId) => {
           window.tabbyAPI.openServiceContextMenu(serviceId);
         }}
         onOpenAdd={() => setShowAddModal(true)}
         onOpenQuickSwitcher={() => setShowQuickSwitcher(true)}
         onOpenFileVault={() => setShowFileVault(true)}
+        onOpenSync={() => setSettingsTab('sync')}
+        onOpenSettings={() => setSettingsTab('general')}
         onToggleDnd={() => {
           const next = !state.dndEnabled;
           persistState({ ...state, dndEnabled: next });
@@ -209,7 +291,7 @@ export const App: React.FC = () => {
             <div className="empty-stage">
               <h2>Welcome to Tabby</h2>
               <p>
-                Sign in once to WhatsApp, Telegram, Android SMS, Discord, Gmail, Calendar, X, Home Assistant, or any favorite website — and resume from Windows or any browser right where you left off.
+                Sign in once to WhatsApp, Telegram, Android SMS, Discord, Gmail, Calendar, X, Home Assistant, or any favorite website — and keep your apps &amp; icons synced effortlessly.
               </p>
               <button className="btn btn-primary" onClick={() => setShowAddModal(true)}>
                 + Add Your First App
@@ -238,11 +320,25 @@ export const App: React.FC = () => {
           onSelectService={handleSelectService}
           onOpenAdd={() => setShowAddModal(true)}
           onOpenVault={() => setShowFileVault(true)}
+          onOpenSettings={() => setSettingsTab('general')}
           onClose={() => setShowQuickSwitcher(false)}
         />
       )}
 
       {showFileVault && <FileVaultModal onClose={() => setShowFileVault(false)} onToast={showToast} />}
+
+      {settingsTab !== null && (
+        <SettingsModal
+          initialTab={settingsTab}
+          state={state}
+          syncStatus={syncStatus}
+          onClose={() => setSettingsTab(null)}
+          onUpdateState={persistState}
+          onSyncStateReplaced={(next) => setState(next)}
+          onSyncStatusUpdated={(st) => setSyncStatus(st)}
+          onToast={showToast}
+        />
+      )}
 
       {toast && <div className="toast-banner">{toast}</div>}
     </div>

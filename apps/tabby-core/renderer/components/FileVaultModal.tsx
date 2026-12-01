@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import type { VaultFileItem } from '@tabby/shared';
+import { CloseIcon } from './UiIcons';
 
 interface Props {
   onClose: () => void;
@@ -69,8 +70,8 @@ export const FileVaultModal: React.FC<Props> = ({ onClose, onToast }) => {
               Drag & drop files onto the outer Tabby window to upload here — attach from <code>{rootDir}</code> in any app.
             </p>
           </div>
-          <button className="icon-btn" onClick={onClose}>
-            ✕
+          <button className="icon-btn" onClick={onClose} title="Close">
+            <CloseIcon size={16} />
           </button>
         </div>
         <div className="modal-body">

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   app,
@@ -10,11 +11,12 @@ import {
   globalShortcut,
   ipcMain,
   nativeImage,
+  safeStorage,
   session,
   Menu,
   type Rectangle,
 } from 'electron';
-import type { ServiceInstance, ServiceRuntimeStatus, TabbyWorkspaceState } from '@tabby/shared';
+import type { ServerSyncStatus, ServiceInstance, ServiceRuntimeStatus, TabbyWorkspaceState } from '@tabby/shared';
 
 const IS_DOCKER = process.env.TABBY_DOCKER === '1';
 const DATA_DIR =
@@ -25,6 +27,7 @@ const CONFIG_DIR = path.join(DATA_DIR, 'config');
 const FILES_DIR = path.join(DATA_DIR, 'shared-files');
 const DOWNLOADS_DIR = IS_DOCKER ? path.join(FILES_DIR, 'Downloads') : app.getPath('downloads');
 const WORKSPACE_FILE = path.join(CONFIG_DIR, 'workspace.json');
+const SYNC_CONFIG_FILE = path.join(CONFIG_DIR, 'sync.json');
 const INTERNAL_TOKEN_FILE = path.join(CONFIG_DIR, '.internal-token');
 const GATEWAY_INTERNAL_URL = process.env.TABBY_GATEWAY_INTERNAL_URL || 'http://127.0.0.1:8080';
 
@@ -304,12 +307,23 @@ function loadWorkspaceState(): TabbyWorkspaceState {
   return initial;
 }
 
-function saveWorkspaceState(next: TabbyWorkspaceState): void {
-  workspaceState = next;
-  writeWorkspaceFile(next);
+let scheduleSyncPushHook: (() => void) | null = null;
+let lastWrittenWorkspaceUpdatedAt = '';
+
+function saveWorkspaceState(next: TabbyWorkspaceState, options?: { skipSyncPush?: boolean }): void {
+  const stamped: TabbyWorkspaceState = options?.skipSyncPush
+    ? next
+    : { ...next, updatedAt: new Date().toISOString() };
+  workspaceState = stamped;
+  lastWrittenWorkspaceUpdatedAt = stamped.updatedAt || '';
+  writeWorkspaceFile(stamped);
+  if (!options?.skipSyncPush && scheduleSyncPushHook) {
+    scheduleSyncPushHook();
+  }
 }
 
 workspaceState = loadWorkspaceState();
+lastWrittenWorkspaceUpdatedAt = workspaceState.updatedAt || '';
 
 function uniqueDownloadPath(fileName: string): string {
   const safe = path.basename(fileName || 'download.bin').replace(/[\x00-\x1f<>:"/\\|?*]/g, '_');
@@ -441,6 +455,14 @@ function assertMainWindowSender(event: Electron.IpcMainInvokeEvent): void {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
     throw new Error('Unauthorized IPC caller');
   }
+  const frameUrl = event.senderFrame?.url || '';
+  const devUrl = process.env.TABBY_DEV_URL;
+  const isAllowedShellFrame =
+    event.senderFrame === mainWindow.webContents.mainFrame &&
+    (frameUrl.startsWith('file://') || (devUrl ? frameUrl.startsWith(devUrl) : false));
+  if (!isAllowedShellFrame) {
+    throw new Error('Unauthorized IPC frame origin');
+  }
 }
 
 const MAX_ICON_BYTES = 256 * 1024;
@@ -464,6 +486,12 @@ function matchKnownBrandIconKey(rawUrl: string): string | null {
     if (host === 'mail.google.com') return 'gmail';
     if (host === 'calendar.google.com') return 'calendar';
     if (host === 'messages.google.com') return 'sms';
+    if (host === 'drive.google.com' || host === 'docs.google.com') return 'drive';
+    if (host === 'notion.so' || host.endsWith('.notion.so')) return 'notion';
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'instagram';
+    if (host === 'linkedin.com' || host.endsWith('.linkedin.com')) return 'linkedin';
+    if (host === 'netflix.com' || host.endsWith('.netflix.com')) return 'netflix';
+    if (host === 'twitch.tv' || host.endsWith('.twitch.tv')) return 'twitch';
     return null;
   } catch {
     return null;
@@ -502,7 +530,8 @@ function scoreFaviconCandidate(url: string, rel = '', sizes = ''): number {
   const lowerUrl = url.toLowerCase();
   const lowerRel = rel.toLowerCase();
   if (lowerRel.includes('apple-touch-icon')) score += 110;
-  else if (lowerRel.includes('icon')) score += 40;
+  else if (lowerRel.includes('manifest')) score += 95;
+  else if (lowerRel.includes('icon')) score += 45;
   if (lowerUrl.endsWith('.svg') || lowerUrl.includes('.svg?')) score += 95;
   else if (lowerUrl.endsWith('.png') || lowerUrl.includes('.png?')) score += 55;
   else if (lowerUrl.endsWith('.webp') || lowerUrl.includes('.webp?')) score += 50;
@@ -544,6 +573,39 @@ async function fetchIconAsDataUrl(ses: Electron.Session, iconUrl: string): Promi
   }
 }
 
+async function extractManifestIcons(ses: Electron.Session, manifestUrl: string): Promise<Array<{ url: string; score: number }>> {
+  if (!isAllowedWebUrl(manifestUrl)) return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await ses.fetch(manifestUrl, {
+      signal: controller.signal,
+      headers: { Accept: 'application/manifest+json,application/json;q=0.9,*/*;q=0.5' },
+    });
+    if (!res.ok) return [];
+    const text = (await res.text()).slice(0, 32 * 1024);
+    const json = JSON.parse(text) as { icons?: Array<{ src?: string; sizes?: string }> };
+    if (!Array.isArray(json.icons)) return [];
+    const out: Array<{ url: string; score: number }> = [];
+    for (const ic of json.icons.slice(0, 10)) {
+      if (typeof ic?.src !== 'string' || !ic.src || ic.src.startsWith('data:')) continue;
+      try {
+        const resolved = new URL(ic.src, res.url || manifestUrl).toString();
+        if (isAllowedWebUrl(resolved)) {
+          out.push({ url: resolved, score: scoreFaviconCandidate(resolved, 'manifest', String(ic.sizes || '')) });
+        }
+      } catch {
+        // ignore invalid icon src
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string): Promise<Array<{ url: string; score: number }>> {
   if (!isAllowedWebUrl(pageUrl)) return [];
   const controller = new AbortController();
@@ -556,18 +618,25 @@ async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string)
     if (!res.ok) return [];
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     if (ct && !ct.includes('html') && !ct.includes('xml')) return [];
-    const html = (await res.text()).slice(0, 64 * 1024);
+    const html = (await res.text()).slice(0, 96 * 1024);
     const baseUrl = res.url || pageUrl;
     const results: Array<{ url: string; score: number }> = [];
+    let manifestHref: string | null = null;
     const linkRe = /<link\b[^>]*>/gi;
     let m: RegExpExecArray | null;
     while ((m = linkRe.exec(html)) !== null) {
       const tag = m[0];
-      const rel = tag.match(/\brel\s*=\s*["']([^"']+)["']/i)?.[1] || '';
-      if (!/icon/i.test(rel)) continue;
-      const href = tag.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1];
+      const rel = tag.match(/\brel\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[1] ||
+        tag.match(/\brel\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[2] || '';
+      const href = tag.match(/\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[1] ||
+        tag.match(/\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[2];
       if (!href || href.startsWith('data:')) continue;
-      const sizes = tag.match(/\bsizes\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+      if (/^manifest$/i.test(rel.trim()) && !manifestHref) {
+        manifestHref = href;
+        continue;
+      }
+      if (!/icon/i.test(rel)) continue;
+      const sizes = tag.match(/\bsizes\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[1] || '';
       try {
         const resolved = new URL(href, baseUrl).toString();
         if (isAllowedWebUrl(resolved)) {
@@ -577,12 +646,81 @@ async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string)
         // ignore invalid href
       }
     }
+    if (manifestHref) {
+      try {
+        const manifestUrl = new URL(manifestHref, baseUrl).toString();
+        const manifestIcons = await extractManifestIcons(ses, manifestUrl);
+        results.push(...manifestIcons);
+      } catch {
+        // ignore invalid manifest href
+      }
+    }
     return results;
   } catch {
     return [];
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function resolveBestSiteIconDataUrl(
+  ses: Electron.Session,
+  targetUrl: string,
+  extraCandidates: Array<{ url: string; rel?: string; sizes?: string }> = [],
+  includeHtmlScan = true
+): Promise<string | null> {
+  if (!isAllowedWebUrl(targetUrl)) return null;
+  const scored: Array<{ url: string; score: number }> = [];
+
+  for (const c of extraCandidates) {
+    if (isAllowedWebUrl(c.url)) {
+      scored.push({ url: c.url, score: scoreFaviconCandidate(c.url, c.rel, c.sizes) + 20 });
+    }
+  }
+
+  if (includeHtmlScan || scored.length === 0) {
+    const fromHtml = await extractHtmlIconCandidates(ses, targetUrl);
+    scored.push(...fromHtml);
+  }
+
+  try {
+    const parsed = new URL(targetUrl);
+    const origin = parsed.origin;
+    scored.push({ url: `${origin}/apple-touch-icon.png`, score: 65 });
+    scored.push({ url: `${origin}/favicon.svg`, score: 60 });
+    scored.push({ url: `${origin}/favicon-32x32.png`, score: 45 });
+    scored.push({ url: `${origin}/favicon.png`, score: 40 });
+    scored.push({ url: `${origin}/favicon.ico`, score: 15 });
+
+    // High-res fallbacks for public internet domains (e.g., sites behind Cloudflare before first render)
+    if (!isPrivateLanHost(targetUrl) && parsed.hostname.includes('.')) {
+      scored.push({
+        url: `https://www.google.com/s2/favicons?domain=${encodeURIComponent(parsed.hostname)}&sz=128`,
+        score: 8,
+      });
+      scored.push({
+        url: `https://icons.duckduckgo.com/ip3/${encodeURIComponent(parsed.hostname)}.ico`,
+        score: 4,
+      });
+    }
+  } catch {
+    // ignore invalid URL
+  }
+
+  const seen = new Set<string>();
+  const ordered = scored
+    .sort((a, b) => b.score - a.score)
+    .filter((item) => {
+      if (seen.has(item.url)) return false;
+      seen.add(item.url);
+      return true;
+    });
+
+  for (const candidate of ordered.slice(0, 10)) {
+    const dataUrl = await fetchIconAsDataUrl(ses, candidate.url);
+    if (dataUrl) return dataUrl;
+  }
+  return null;
 }
 
 async function discoverAndPersistServiceIcon(
@@ -613,60 +751,21 @@ async function discoverAndPersistServiceIcon(
 
   try {
     const ses = configurePartitionSession(svc.sessionPartition);
-    const scored: Array<{ url: string; score: number }> = [];
-
-    for (const c of extraCandidates) {
-      if (isAllowedWebUrl(c.url)) {
-        scored.push({ url: c.url, score: scoreFaviconCandidate(c.url, c.rel, c.sizes) + 20 });
-      }
-    }
-
-    if (scored.length === 0 || forceRefresh) {
-      const fromHtml = await extractHtmlIconCandidates(ses, svc.url);
-      scored.push(...fromHtml);
-    }
-
-    try {
-      const parsed = new URL(svc.url);
-      const origin = parsed.origin;
-      scored.push({ url: `${origin}/apple-touch-icon.png`, score: 65 });
-      scored.push({ url: `${origin}/favicon.svg`, score: 60 });
-      scored.push({ url: `${origin}/favicon.ico`, score: 10 });
-
-      // High-res fallback for public internet domains (e.g., sites behind Cloudflare before first render)
-      if (!isPrivateLanHost(svc.url) && parsed.hostname.includes('.')) {
-        scored.push({
-          url: `https://www.google.com/s2/favicons?domain=${encodeURIComponent(parsed.hostname)}&sz=128`,
-          score: 5,
-        });
-      }
-    } catch {
-      // ignore invalid URL
-    }
-
-    // Deduplicate and sort highest score first
-    const seen = new Set<string>();
-    const ordered = scored
-      .sort((a, b) => b.score - a.score)
-      .filter((item) => {
-        if (seen.has(item.url)) return false;
-        seen.add(item.url);
-        return true;
-      });
-
-    for (const candidate of ordered.slice(0, 8)) {
-      const dataUrl = await fetchIconAsDataUrl(ses, candidate.url);
-      if (dataUrl) {
-        const currentSvc = workspaceState.services.find((s) => s.id === serviceId);
-        if (!currentSvc) return;
-        if (currentSvc.customIconUrl !== dataUrl) {
-          currentSvc.customIconUrl = dataUrl;
-          saveWorkspaceState(workspaceState);
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('tabby:state-updated', workspaceState);
-          }
+    const dataUrl = await resolveBestSiteIconDataUrl(
+      ses,
+      svc.url,
+      extraCandidates,
+      extraCandidates.length === 0 || forceRefresh
+    );
+    if (dataUrl) {
+      const currentSvc = workspaceState.services.find((s) => s.id === serviceId);
+      if (!currentSvc) return;
+      if (currentSvc.customIconUrl !== dataUrl) {
+        currentSvc.customIconUrl = dataUrl;
+        saveWorkspaceState(workspaceState);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tabby:state-updated', workspaceState);
         }
-        return;
       }
     }
   } finally {
@@ -910,7 +1009,8 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     });
   });
 
-  // Intercept Ctrl+K (Quick Switcher), Ctrl+Shift+B (Top Bar), and Ctrl+R / F5 / Ctrl+Shift+R (Reload)
+  // Intercept Ctrl+K (Quick Switcher), Ctrl+, (Settings), Ctrl+1..9 / Ctrl+Tab (Switch Apps),
+  // Ctrl+Shift+B (Top Bar), and Ctrl+R / F5 / Ctrl+Shift+R (Reload)
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
     const mod = input.control || input.meta;
@@ -918,6 +1018,21 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     if (mod && !input.alt && !input.shift && key === 'k') {
       event.preventDefault();
       mainWindow?.webContents.send('tabby:shortcut', 'quick-switcher');
+      return;
+    }
+    if (mod && !input.alt && !input.shift && key === ',') {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', 'open-settings');
+      return;
+    }
+    if (mod && !input.alt && !input.shift && /^[1-9]$/.test(key)) {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', `switch-index:${Number(key) - 1}`);
+      return;
+    }
+    if (mod && !input.alt && key === 'tab') {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', input.shift ? 'switch-prev' : 'switch-next');
       return;
     }
     if (mod && input.shift && !input.alt && key === 'b') {
@@ -1161,7 +1276,7 @@ function layoutActiveView(): void {
 function activateService(serviceId: string | null): void {
   activeViewServiceId = serviceId;
   workspaceState.activeServiceId = serviceId;
-  saveWorkspaceState(workspaceState);
+  saveWorkspaceState(workspaceState, { skipSyncPush: true });
 
   if (serviceId) {
     const svc = workspaceState.services.find((s) => s.id === serviceId);
@@ -1414,6 +1529,14 @@ ipcMain.handle('tabby:get-state', (event) => {
 
 ipcMain.handle('tabby:save-state', (event, nextState: TabbyWorkspaceState) => {
   assertMainWindowSender(event);
+  if (!nextState || !Array.isArray(nextState.services) || !Array.isArray(nextState.workspaces)) {
+    throw new Error('Invalid workspace state');
+  }
+  for (const svc of nextState.services) {
+    if (!isAllowedWebUrl(svc.url) || !String(svc.sessionPartition || '').startsWith('persist:')) {
+      throw new Error('Invalid service URL or session partition');
+    }
+  }
   saveWorkspaceState(nextState);
   return { ok: true };
 });
@@ -1807,6 +1930,473 @@ ipcMain.handle(
   }
 );
 
+// --- Tabby Server Workspace Sync (DPAPI-encrypted revocable token; syncs apps, URLs, icons & workspaces) ---
+interface StoredSyncConfig {
+  serverUrl: string;
+  username: string;
+  encrypted: boolean;
+  tokenData: string;
+  lastSyncedAt: string | null;
+}
+
+let syncConfig: StoredSyncConfig | null = null;
+let syncInProgress = false;
+let syncLastError: string | null = null;
+let syncPushTimer: ReturnType<typeof setTimeout> | null = null;
+let syncPollTimer: ReturnType<typeof setInterval> | null = null;
+
+function normalizeServerBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const parsed = new URL(withProto);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Server URL must start with http:// or https://');
+  }
+  if (parsed.protocol === 'http:' && !isPrivateLanHost(parsed.toString())) {
+    throw new Error('HTTPS is required for remote servers (HTTP is only allowed for private LAN addresses).');
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+}
+
+function encryptSyncToken(plainToken: string): { encrypted: boolean; tokenData: string } {
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      return {
+        encrypted: true,
+        tokenData: safeStorage.encryptString(plainToken).toString('base64'),
+      };
+    }
+  } catch {
+    // fallback if OS keystore unavailable
+  }
+  return {
+    encrypted: false,
+    tokenData: Buffer.from(plainToken, 'utf8').toString('base64'),
+  };
+}
+
+function decryptSyncToken(cfg: StoredSyncConfig): string | null {
+  try {
+    const rawBuf = Buffer.from(cfg.tokenData, 'base64');
+    if (cfg.encrypted) {
+      if (!safeStorage.isEncryptionAvailable()) return null;
+      return safeStorage.decryptString(rawBuf);
+    }
+    return rawBuf.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+function loadSyncConfig(): StoredSyncConfig | null {
+  if (IS_DOCKER || !fs.existsSync(SYNC_CONFIG_FILE)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(SYNC_CONFIG_FILE, 'utf8')) as Partial<StoredSyncConfig>;
+    if (parsed.serverUrl && parsed.username && parsed.tokenData) {
+      return {
+        serverUrl: parsed.serverUrl,
+        username: parsed.username,
+        encrypted: Boolean(parsed.encrypted),
+        tokenData: parsed.tokenData,
+        lastSyncedAt: parsed.lastSyncedAt ?? null,
+      };
+    }
+  } catch {
+    // ignore corrupt sync file
+  }
+  return null;
+}
+
+function persistSyncConfig(next: StoredSyncConfig | null): void {
+  syncConfig = next;
+  if (!next) {
+    try {
+      if (fs.existsSync(SYNC_CONFIG_FILE)) fs.unlinkSync(SYNC_CONFIG_FILE);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  const tmp = `${SYNC_CONFIG_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, SYNC_CONFIG_FILE);
+}
+
+function getSyncStatusSnapshot(): ServerSyncStatus {
+  return {
+    connected: Boolean(syncConfig),
+    serverUrl: syncConfig?.serverUrl || '',
+    username: syncConfig?.username || null,
+    lastSyncedAt: syncConfig?.lastSyncedAt || null,
+    syncing: syncInProgress,
+    lastError: syncLastError,
+  };
+}
+
+function emitSyncStatus(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('tabby:sync-status', getSyncStatusSnapshot());
+  }
+}
+
+function applyRemoteWorkspace(remote: TabbyWorkspaceState): void {
+  if (!Array.isArray(remote.services) || !Array.isArray(remote.workspaces)) return;
+
+  const remoteById = new Map(remote.services.map((s) => [s.id, s]));
+  // Clean up views for services removed on the server; keep unchanged running tabs alive!
+  for (const [id, view] of Array.from(serviceViews.entries())) {
+    const prevSvc = workspaceState.services.find((s) => s.id === id);
+    const nextSvc = remoteById.get(id);
+    if (!nextSvc) {
+      destroyServiceView(id);
+      runtimeStatuses.delete(id);
+    } else if (prevSvc && prevSvc.sessionPartition !== nextSvc.sessionPartition) {
+      destroyServiceView(id);
+    } else {
+      view.webContents.setAudioMuted(nextSvc.muted);
+      view.webContents.setZoomFactor(nextSvc.zoomFactor || 1);
+      if (prevSvc && prevSvc.url !== nextSvc.url) {
+        view.webContents.loadURL(nextSvc.url).catch(() => {});
+      }
+    }
+  }
+
+  // Keep the user's currently focused tab if it still exists
+  const keepActiveId =
+    activeViewServiceId && remoteById.has(activeViewServiceId)
+      ? activeViewServiceId
+      : remote.activeServiceId && remoteById.has(remote.activeServiceId)
+        ? remote.activeServiceId
+        : remote.services[0]?.id ?? null;
+
+  const merged: TabbyWorkspaceState = {
+    ...remote,
+    activeServiceId: keepActiveId,
+    sidebarCollapsed: workspaceState.sidebarCollapsed,
+    showTopBar: workspaceState.showTopBar,
+  };
+
+  saveWorkspaceState(merged, { skipSyncPush: true });
+
+  if (keepActiveId && keepActiveId !== activeViewServiceId) {
+    activeViewServiceId = keepActiveId;
+    const svc = merged.services.find((s) => s.id === keepActiveId);
+    if (svc) ensureServiceView(svc);
+    layoutActiveView();
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('tabby:state-updated', workspaceState);
+  }
+
+  // Backfill any custom site icons if missing
+  for (const svc of workspaceState.services) {
+    if ((svc.iconKey === 'globe' || svc.presetId === 'custom') && !svc.customIconUrl) {
+      void discoverAndPersistServiceIcon(svc.id);
+    }
+  }
+}
+
+async function parseSyncJsonResponse(res: Response): Promise<Record<string, unknown>> {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('application/json')) {
+    throw new Error(
+      'Server returned a web page instead of the Tabby API. If Pangolin SSO sits in front, use your Unraid LAN URL (e.g. http://unraid-ip:8080) or allow /api/workspace through.'
+    );
+  }
+  return (await res.json()) as Record<string, unknown>;
+}
+
+async function pushWorkspaceToServer(throwOnError = false): Promise<void> {
+  if (IS_DOCKER || !syncConfig || syncInProgress) return;
+  const token = decryptSyncToken(syncConfig);
+  if (!token) return;
+  const origin = new URL(syncConfig.serverUrl).origin;
+
+  syncInProgress = true;
+  emitSyncStatus();
+  try {
+    const res = await fetch(`${syncConfig.serverUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        Origin: origin,
+      },
+      body: JSON.stringify({ workspace: workspaceState }),
+    });
+    if (res.status === 401) {
+      syncLastError = 'Sync session expired or password changed — please reconnect in Server Sync.';
+      persistSyncConfig(null);
+      if (throwOnError) throw new Error(syncLastError);
+      return;
+    }
+    const data = await parseSyncJsonResponse(res);
+    if (!res.ok) {
+      throw new Error(String(data.error || `Server error (${res.status})`));
+    }
+    const serverUpdatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString();
+    workspaceState.updatedAt = serverUpdatedAt;
+    lastWrittenWorkspaceUpdatedAt = serverUpdatedAt;
+    writeWorkspaceFile(workspaceState);
+    syncLastError = null;
+    persistSyncConfig({ ...syncConfig, lastSyncedAt: serverUpdatedAt });
+  } catch (err) {
+    syncLastError = err instanceof Error ? err.message : 'Failed to push workspace to server';
+    if (throwOnError) throw err;
+  } finally {
+    syncInProgress = false;
+    emitSyncStatus();
+  }
+}
+
+async function pullWorkspaceFromServer(forceApply = false, throwOnError = false): Promise<void> {
+  if (IS_DOCKER || !syncConfig || syncInProgress) return;
+  const token = decryptSyncToken(syncConfig);
+  if (!token) return;
+
+  syncInProgress = true;
+  emitSyncStatus();
+  try {
+    const res = await fetch(`${syncConfig.serverUrl}/api/workspace`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    });
+    if (res.status === 401) {
+      syncLastError = 'Sync session expired or password changed — please reconnect in Server Sync.';
+      persistSyncConfig(null);
+      if (throwOnError) throw new Error(syncLastError);
+      return;
+    }
+    const data = await parseSyncJsonResponse(res);
+    if (!res.ok) {
+      throw new Error(String(data.error || `Server error (${res.status})`));
+    }
+
+    const remote = data.workspace as TabbyWorkspaceState | null;
+    const remoteTs = remote?.updatedAt ? Date.parse(remote.updatedAt) : 0;
+    const localTs = workspaceState.updatedAt ? Date.parse(workspaceState.updatedAt) : 0;
+
+    if (remote && (forceApply || remoteTs > localTs)) {
+      applyRemoteWorkspace(remote);
+    }
+    syncLastError = null;
+    persistSyncConfig({ ...syncConfig, lastSyncedAt: new Date().toISOString() });
+  } catch (err) {
+    syncLastError = err instanceof Error ? err.message : 'Failed to pull workspace from server';
+    if (throwOnError) throw err;
+  } finally {
+    syncInProgress = false;
+    emitSyncStatus();
+  }
+}
+
+scheduleSyncPushHook = () => {
+  if (IS_DOCKER || !syncConfig) return;
+  if (syncPushTimer) clearTimeout(syncPushTimer);
+  syncPushTimer = setTimeout(() => {
+    syncPushTimer = null;
+    void pushWorkspaceToServer(false);
+  }, 1500);
+};
+
+ipcMain.handle('tabby:sync-get-status', (event) => {
+  assertMainWindowSender(event);
+  return getSyncStatusSnapshot();
+});
+
+ipcMain.handle(
+  'tabby:sync-connect',
+  async (event, payload: { serverUrl: string; username: string; password: string }) => {
+    assertMainWindowSender(event);
+    const serverUrl = normalizeServerBaseUrl(payload.serverUrl);
+    const origin = new URL(serverUrl).origin;
+
+    syncInProgress = true;
+    syncLastError = null;
+    emitSyncStatus();
+
+    try {
+      const res = await fetch(`${serverUrl}/api/workspace/pair`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: origin,
+        },
+        body: JSON.stringify({
+          username: payload.username,
+          password: payload.password,
+          deviceName: os.hostname() || 'Windows Desktop',
+        }),
+      });
+      const data = await parseSyncJsonResponse(res);
+      if (!res.ok || !data.token) {
+        throw new Error(String(data.error || `Sign-in failed (${res.status})`));
+      }
+
+      const enc = encryptSyncToken(String(data.token));
+      persistSyncConfig({
+        serverUrl,
+        username: String(data.username || payload.username),
+        encrypted: enc.encrypted,
+        tokenData: enc.tokenData,
+        lastSyncedAt: new Date().toISOString(),
+      });
+
+      const remote = data.workspace as TabbyWorkspaceState | null;
+      if (remote && Array.isArray(remote.services) && remote.services.length > 0) {
+        applyRemoteWorkspace(remote);
+      } else {
+        // Server has no workspace yet — push this PC's workspace up immediately
+        syncInProgress = false;
+        await pushWorkspaceToServer(true);
+      }
+
+      syncLastError = null;
+      emitSyncStatus();
+      return { ok: true, status: getSyncStatusSnapshot(), state: workspaceState };
+    } catch (err) {
+      syncLastError = err instanceof Error ? err.message : 'Failed to connect to server';
+      emitSyncStatus();
+      throw err;
+    } finally {
+      syncInProgress = false;
+      emitSyncStatus();
+    }
+  }
+);
+
+ipcMain.handle('tabby:sync-disconnect', async (event) => {
+  assertMainWindowSender(event);
+  if (syncConfig) {
+    const token = decryptSyncToken(syncConfig);
+    if (token) {
+      const origin = new URL(syncConfig.serverUrl).origin;
+      await fetch(`${syncConfig.serverUrl}/api/workspace/unpair`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, Origin: origin },
+      }).catch(() => {});
+    }
+  }
+  if (syncPushTimer) {
+    clearTimeout(syncPushTimer);
+    syncPushTimer = null;
+  }
+  syncLastError = null;
+  persistSyncConfig(null);
+  emitSyncStatus();
+  return { ok: true, status: getSyncStatusSnapshot() };
+});
+
+ipcMain.handle('tabby:sync-pull', async (event) => {
+  assertMainWindowSender(event);
+  await pullWorkspaceFromServer(true, true);
+  return { ok: true, status: getSyncStatusSnapshot(), state: workspaceState };
+});
+
+ipcMain.handle('tabby:sync-push', async (event) => {
+  assertMainWindowSender(event);
+  await pushWorkspaceToServer(true);
+  return { ok: true, status: getSyncStatusSnapshot() };
+});
+
+ipcMain.handle(
+  'tabby:preview-site-icon',
+  async (event, payload: { url: string; partition?: string }) => {
+    assertMainWindowSender(event);
+    const trimmed = String(payload?.url || '').trim();
+    if (!trimmed) return { iconDataUrl: null, brandIconKey: null };
+    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    if (!isAllowedWebUrl(normalized)) return { iconDataUrl: null, brandIconKey: null };
+
+    const brandIconKey = matchKnownBrandIconKey(normalized);
+    if (brandIconKey) {
+      return { iconDataUrl: null, brandIconKey };
+    }
+    const ses = configurePartitionSession(payload?.partition || 'persist:icon-preview');
+    const iconDataUrl = await resolveBestSiteIconDataUrl(ses, normalized, [], true);
+    return { iconDataUrl, brandIconKey: null };
+  }
+);
+
+ipcMain.handle('tabby:refresh-all-icons', async (event) => {
+  assertMainWindowSender(event);
+  let count = 0;
+  for (const svc of workspaceState.services) {
+    if (svc.iconKey === 'globe' || svc.presetId === 'custom') {
+      svc.customIconUrl = undefined;
+      await discoverAndPersistServiceIcon(svc.id, [], true);
+      count += 1;
+    }
+  }
+  return { ok: true, count, state: workspaceState };
+});
+
+ipcMain.handle('tabby:sleep-inactive-tabs', (event) => {
+  assertMainWindowSender(event);
+  let slept = 0;
+  for (const id of Array.from(serviceViews.keys())) {
+    if (id !== activeViewServiceId) {
+      destroyServiceView(id);
+      slept += 1;
+    }
+  }
+  return { ok: true, slept };
+});
+
+ipcMain.handle('tabby:set-start-on-login', (event, enabled: boolean) => {
+  assertMainWindowSender(event);
+  const next = Boolean(enabled);
+  workspaceState.startOnLogin = next;
+  saveWorkspaceState(workspaceState, { skipSyncPush: true });
+  if (!IS_DOCKER && (process.platform === 'win32' || process.platform === 'darwin')) {
+    try {
+      app.setLoginItemSettings({ openAtLogin: next });
+    } catch {
+      // ignore if OS restricts login item registration
+    }
+  }
+  return { ok: true, enabled: next };
+});
+
+function startSyncAndWatchers(): void {
+  if (IS_DOCKER) {
+    // Watch workspace.json inside Docker so pushes from Windows Tabby.exe appear live in Unraid too!
+    fs.watchFile(WORKSPACE_FILE, { interval: 2000 }, () => {
+      try {
+        if (!fs.existsSync(WORKSPACE_FILE)) return;
+        const parsed = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf8')) as TabbyWorkspaceState;
+        if (
+          Array.isArray(parsed.services) &&
+          Array.isArray(parsed.workspaces) &&
+          parsed.updatedAt &&
+          parsed.updatedAt !== lastWrittenWorkspaceUpdatedAt
+        ) {
+          applyRemoteWorkspace(parsed);
+        }
+      } catch {
+        // ignore transient read during rename
+      }
+    });
+    return;
+  }
+
+  syncConfig = loadSyncConfig();
+  emitSyncStatus();
+  if (syncConfig) {
+    void pullWorkspaceFromServer(false, false);
+  }
+  syncPollTimer = setInterval(() => {
+    if (syncConfig) void pullWorkspaceFromServer(false, false);
+  }, 45_000);
+  mainWindow?.on('focus', () => {
+    if (syncConfig) void pullWorkspaceFromServer(false, false);
+  });
+}
+
 function isPrivateLanHost(rawUrl: string): boolean {
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();
@@ -1840,6 +2430,8 @@ app.on('second-instance', () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (syncPollTimer) clearInterval(syncPollTimer);
+  if (syncPushTimer) clearTimeout(syncPushTimer);
 });
 
 app.on('will-quit', () => {
@@ -1850,6 +2442,7 @@ app.on('will-quit', () => {
 
 app.whenReady().then(async () => {
   await createMainWindow();
+  startSyncAndWatchers();
   if (!IS_DOCKER) {
     try {
       globalShortcut.register('Alt+Shift+T', () => {

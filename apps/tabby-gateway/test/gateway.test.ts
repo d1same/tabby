@@ -630,4 +630,198 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
 
     sseAbort.abort();
   });
+
+  it('syncs workspace layout via least-privilege revocable sync token, validates URLs/icons, and revokes on password change', async () => {
+    const started = await startTestGateway({ authMode: 'hybrid' });
+    gw = started.gw;
+    dir = started.dir;
+
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'd1same', password: 'StrongPassword123!' }),
+    });
+    assert.equal(setupRes.status, 200);
+    const cookie = extractCookie(setupRes);
+
+    // Unauthenticated workspace read must fail (401)
+    const unauthGet = await fetch(`${started.baseUrl}/api/workspace`);
+    assert.equal(unauthGet.status, 401);
+
+    // Bad password pair must fail (401)
+    const badPair = await fetch(`${started.baseUrl}/api/workspace/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'd1same', password: 'WrongPassword!' }),
+    });
+    assert.equal(badPair.status, 401);
+
+    // Valid pair returns scoped tabby_sync_ token
+    const pairRes = await fetch(`${started.baseUrl}/api/workspace/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'd1same', password: 'StrongPassword123!', deviceName: 'Windows-PC' }),
+    });
+    assert.equal(pairRes.status, 200);
+    const pairData = (await pairRes.json()) as { ok: boolean; token: string; username: string };
+    assert.equal(pairData.ok, true);
+    assert.ok(pairData.token.startsWith('tabby_sync_'));
+
+    // Least-privilege check: sync token MUST NOT access /api/files or /api/users
+    const filesDenied = await fetch(`${started.baseUrl}/api/files`, {
+      headers: { Authorization: `Bearer ${pairData.token}` },
+    });
+    assert.equal(filesDenied.status, 401);
+    const usersDenied = await fetch(`${started.baseUrl}/api/users`, {
+      headers: { Authorization: `Bearer ${pairData.token}` },
+    });
+    assert.equal(usersDenied.status, 403);
+
+    // Reject dangerous javascript: URLs and SVG scripts in customIconUrl
+    const xssSvg = `data:image/svg+xml;base64,${Buffer.from('<svg><script>alert(1)</script></svg>').toString('base64')}`;
+    const badUrlPut = await fetch(`${started.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pairData.token}`,
+        Origin: started.baseUrl,
+      },
+      body: JSON.stringify({
+        workspace: {
+          version: 1,
+          workspaces: [{ id: 'all', name: 'All', icon: 'grid', order: 0 }],
+          services: [
+            {
+              id: 'svc-evil',
+              presetId: 'custom',
+              name: 'Evil',
+              url: 'javascript:alert(1)',
+              category: 'custom',
+              workspaceIds: ['all'],
+              accentColor: '#38BDF8',
+              iconKey: 'globe',
+              sessionPartition: 'persist:service-evil',
+              muted: false,
+              notificationsEnabled: true,
+              pinned: true,
+              zoomFactor: 1,
+              order: 0,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          activeWorkspaceId: 'all',
+          activeServiceId: 'svc-evil',
+          sidebarCollapsed: true,
+          dndEnabled: false,
+          theme: 'dark',
+        },
+      }),
+    });
+    assert.equal(badUrlPut.status, 400);
+
+    const badIconPut = await fetch(`${started.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pairData.token}`,
+        Origin: started.baseUrl,
+      },
+      body: JSON.stringify({
+        workspace: {
+          version: 1,
+          workspaces: [{ id: 'all', name: 'All', icon: 'grid', order: 0 }],
+          services: [
+            {
+              id: 'svc-site',
+              presetId: 'custom',
+              name: 'Site',
+              url: 'https://example.com',
+              category: 'custom',
+              workspaceIds: ['all'],
+              accentColor: '#38BDF8',
+              iconKey: 'globe',
+              customIconUrl: xssSvg,
+              sessionPartition: 'persist:service-site',
+              muted: false,
+              notificationsEnabled: true,
+              pinned: true,
+              zoomFactor: 1,
+              order: 0,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          activeWorkspaceId: 'all',
+          activeServiceId: 'svc-site',
+          sidebarCollapsed: true,
+          dndEnabled: false,
+          theme: 'dark',
+        },
+      }),
+    });
+    assert.equal(badIconPut.status, 400);
+
+    // Valid workspace with PNG icon syncs and persists cleanly
+    const validPng = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')}`;
+    const validPut = await fetch(`${started.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pairData.token}`,
+        Origin: started.baseUrl,
+      },
+      body: JSON.stringify({
+        workspace: {
+          version: 1,
+          workspaces: [{ id: 'all', name: 'All', icon: 'grid', order: 0 }],
+          services: [
+            {
+              id: 'svc-unraid',
+              presetId: 'custom',
+              name: 'Unraid',
+              url: 'http://192.168.1.50',
+              category: 'home-tools',
+              workspaceIds: ['all'],
+              accentColor: '#F59E0B',
+              iconKey: 'globe',
+              customIconUrl: validPng,
+              sessionPartition: 'persist:service-unraid',
+              muted: false,
+              notificationsEnabled: true,
+              pinned: true,
+              zoomFactor: 1,
+              order: 0,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          activeWorkspaceId: 'all',
+          activeServiceId: 'svc-unraid',
+          sidebarCollapsed: true,
+          dndEnabled: false,
+          theme: 'dark',
+        },
+      }),
+    });
+    assert.equal(validPut.status, 200);
+
+    const getRes = await fetch(`${started.baseUrl}/api/workspace`, {
+      headers: { Authorization: `Bearer ${pairData.token}` },
+    });
+    assert.equal(getRes.status, 200);
+    const synced = (await getRes.json()) as { workspace: { services: Array<{ name: string; customIconUrl?: string }> } };
+    assert.equal(synced.workspace.services[0].name, 'Unraid');
+    assert.equal(synced.workspace.services[0].customIconUrl, validPng);
+
+    // Changing user password MUST immediately revoke the sync token
+    const pwRes = await fetch(`${started.baseUrl}/api/auth/credentials`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({ currentPassword: 'StrongPassword123!', newPassword: 'BrandNewPassword456!' }),
+    });
+    assert.equal(pwRes.status, 200);
+
+    const revokedGet = await fetch(`${started.baseUrl}/api/workspace`, {
+      headers: { Authorization: `Bearer ${pairData.token}` },
+    });
+    assert.equal(revokedGet.status, 401);
+  });
 });

@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
-import { SERVICE_CATALOG, type ServiceInstance, type ServicePreset, type Workspace } from '@tabby/shared';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { SERVICE_CATALOG, type ServiceCategory, type ServiceInstance, type ServicePreset, type Workspace } from '@tabby/shared';
 import { ServiceIcon } from './ServiceIcon';
+import { CloseIcon, GlobeIcon, PlusIcon, RefreshIcon } from './UiIcons';
 
 interface Props {
   workspaces: Workspace[];
@@ -8,6 +9,31 @@ interface Props {
   onClose: () => void;
   onSave: (service: ServiceInstance) => void;
   onDelete?: (serviceId: string) => void;
+}
+
+const CATEGORY_TABS: Array<{ id: 'all' | ServiceCategory; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'messaging', label: 'Chats' },
+  { id: 'mail-calendar', label: 'Mail' },
+  { id: 'ai', label: 'AI' },
+  { id: 'home-tools', label: 'Home & Tools' },
+  { id: 'media', label: 'Media' },
+  { id: 'social', label: 'Social' },
+];
+
+const ACCENT_SWATCHES = ['#F59E0B', '#38BDF8', '#22C55E', '#A855F7', '#EF4444', '#EC4899', '#14B8A6', '#6366F1'];
+
+function guessNameFromUrl(rawUrl: string): string {
+  try {
+    const normalized = /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : `https://${rawUrl.trim()}`;
+    const host = new URL(normalized).hostname.replace(/^www\./i, '');
+    if (!host) return '';
+    const label = host.split('.')[0];
+    if (!label) return '';
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  } catch {
+    return '';
+  }
 }
 
 export const AddServiceModal: React.FC<Props> = ({
@@ -19,12 +45,17 @@ export const AddServiceModal: React.FC<Props> = ({
 }) => {
   const [step, setStep] = useState<'catalog' | 'form'>(editingService ? 'form' : 'catalog');
   const [query, setQuery] = useState('');
+  const [activeCat, setActiveCat] = useState<'all' | ServiceCategory>('all');
+  const [quickUrl, setQuickUrl] = useState('');
 
   const [presetId, setPresetId] = useState(editingService?.presetId ?? 'custom');
   const [name, setName] = useState(editingService?.name ?? '');
   const [url, setUrl] = useState(editingService?.url ?? 'https://');
   const [accentColor, setAccentColor] = useState(editingService?.accentColor ?? '#F59E0B');
   const [iconKey, setIconKey] = useState(editingService?.iconKey ?? 'globe');
+  const [customIconUrl, setCustomIconUrl] = useState<string | undefined>(editingService?.customIconUrl);
+  const [fetchingIcon, setFetchingIcon] = useState(false);
+  const [iconHint, setIconHint] = useState<string | null>(null);
   const [category, setCategory] = useState<ServiceInstance['category']>(editingService?.category ?? 'custom');
   const [selectedWorkspaces, setSelectedWorkspaces] = useState<string[]>(
     editingService?.workspaceIds ?? ['all', 'home']
@@ -37,13 +68,75 @@ export const AddServiceModal: React.FC<Props> = ({
     : 'isolated';
   const [sessionMode, setSessionMode] = useState(initialSessionMode);
 
+  const previewSeqRef = useRef(0);
+
+  const fetchPreviewIcon = async (targetUrl: string, allowBrandUpgrade = true) => {
+    const trimmed = targetUrl.trim();
+    if (!trimmed || trimmed === 'https://' || trimmed === 'http://') return;
+    const seq = ++previewSeqRef.current;
+    setFetchingIcon(true);
+    setIconHint('Fetching website icon…');
+    try {
+      const res = await window.tabbyAPI.previewSiteIcon({
+        url: trimmed,
+        partition: editingService?.sessionPartition,
+      });
+      if (seq !== previewSeqRef.current) return;
+      if (allowBrandUpgrade && res.brandIconKey) {
+        setIconKey(res.brandIconKey);
+        setCustomIconUrl(undefined);
+        setIconHint('Matched crisp built-in brand icon');
+      } else if (res.iconDataUrl) {
+        setIconKey('globe');
+        setCustomIconUrl(res.iconDataUrl);
+        setIconHint('Website icon loaded');
+      } else {
+        setIconHint('No favicon found yet — will also check when the page opens');
+      }
+    } catch {
+      if (seq === previewSeqRef.current) {
+        setIconHint('Could not reach site yet — will retry when opened');
+      }
+    } finally {
+      if (seq === previewSeqRef.current) {
+        setFetchingIcon(false);
+      }
+    }
+  };
+
+  // Auto-preview website favicon as user types/pastes a custom URL
+  useEffect(() => {
+    if (step !== 'form') return;
+    if (presetId !== 'custom' && iconKey !== 'globe') return;
+    const trimmed = url.trim();
+    if (!trimmed || trimmed === 'https://' || trimmed === 'http://') return;
+    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const u = new URL(normalized);
+      if (!u.hostname || (!u.hostname.includes('.') && u.hostname !== 'localhost')) return;
+    } catch {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void fetchPreviewIcon(normalized, true);
+    }, 550);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, step]);
+
   const filteredCatalog = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return SERVICE_CATALOG;
-    return SERVICE_CATALOG.filter(
-      (p) => p.name.toLowerCase().includes(q) || p.description.toLowerCase().includes(q) || p.category.includes(q)
-    );
-  }, [query]);
+    return SERVICE_CATALOG.filter((p) => {
+      if (p.id === 'custom') return false; // Featured in the Quick Add Custom Website bar at the top!
+      if (activeCat !== 'all' && p.category !== activeCat) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q) ||
+        p.category.includes(q)
+      );
+    });
+  }, [query, activeCat]);
 
   const choosePreset = (preset: ServicePreset) => {
     setPresetId(preset.id);
@@ -51,6 +144,8 @@ export const AddServiceModal: React.FC<Props> = ({
     setUrl(preset.url);
     setAccentColor(preset.accentColor);
     setIconKey(preset.iconKey);
+    setCustomIconUrl(undefined);
+    setIconHint(null);
     setCategory(preset.category);
     setSessionMode(preset.defaultSessionGroup ?? 'isolated');
     const ws =
@@ -63,6 +158,26 @@ export const AddServiceModal: React.FC<Props> = ({
             : ['all', 'home'];
     setSelectedWorkspaces(ws);
     setStep('form');
+  };
+
+  const handleQuickAddWebsite = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = quickUrl.trim();
+    const normalized = raw ? (/^https?:\/\//i.test(raw) ? raw : `https://${raw}`) : 'https://';
+    setPresetId('custom');
+    setName(raw ? guessNameFromUrl(normalized) : '');
+    setUrl(normalized);
+    setAccentColor('#F59E0B');
+    setIconKey('globe');
+    setCustomIconUrl(undefined);
+    setIconHint(null);
+    setCategory('custom');
+    setSessionMode('isolated');
+    setSelectedWorkspaces(['all', 'home']);
+    setStep('form');
+    if (raw) {
+      void fetchPreviewIcon(normalized, true);
+    }
   };
 
   const toggleWorkspace = (wsId: string) => {
@@ -79,16 +194,7 @@ export const AddServiceModal: React.FC<Props> = ({
     const id = editingService?.id ?? `svc-${presetId}-${Date.now().toString(36)}`;
     const sessionPartition =
       sessionMode === 'isolated' ? `persist:service-${id}` : `persist:group-${sessionMode}`;
-    const urlChanged = editingService && editingService.url !== normalizedUrl;
-
-    let fallbackName = 'Website';
-    try {
-      const host = new URL(normalizedUrl).hostname.replace(/^www\./i, '');
-      const label = host.split('.')[0];
-      if (label) fallbackName = label.charAt(0).toUpperCase() + label.slice(1);
-    } catch {
-      // keep default
-    }
+    const fallbackName = guessNameFromUrl(normalizedUrl) || 'Website';
 
     const instance: ServiceInstance = {
       id,
@@ -99,7 +205,7 @@ export const AddServiceModal: React.FC<Props> = ({
       workspaceIds: Array.from(new Set(['all', ...selectedWorkspaces])),
       accentColor,
       iconKey,
-      customIconUrl: urlChanged ? undefined : editingService?.customIconUrl,
+      customIconUrl,
       sessionPartition,
       muted: editingService?.muted ?? false,
       notificationsEnabled: editingService?.notificationsEnabled ?? true,
@@ -115,29 +221,68 @@ export const AddServiceModal: React.FC<Props> = ({
     <div className="overlay-backdrop" onClick={onClose}>
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h2>{editingService ? `Edit ${editingService.name}` : step === 'catalog' ? 'Add App or Favorite Site' : 'Configure App'}</h2>
-          <button className="icon-btn" onClick={onClose}>
-            ✕
+          <h2>
+            {editingService
+              ? `Edit ${editingService.name}`
+              : step === 'catalog'
+                ? 'Add App or Website'
+                : 'Configure App'}
+          </h2>
+          <button className="icon-btn" onClick={onClose} title="Close">
+            <CloseIcon size={16} />
           </button>
         </div>
 
         <div className="modal-body">
           {step === 'catalog' ? (
             <>
-              <input
-                className="search-input"
-                autoFocus
-                placeholder="Search WhatsApp, Telegram, Discord, Home Assistant, Gmail, X, or Custom Website…"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
+              <form className="quick-url-banner" onSubmit={handleQuickAddWebsite}>
+                <div className="quick-url-icon">
+                  <GlobeIcon size={18} />
+                </div>
+                <input
+                  className="quick-url-input"
+                  value={quickUrl}
+                  onChange={(e) => setQuickUrl(e.target.value)}
+                  placeholder="Paste any website URL (e.g. notion.so, unraid.local, plex.tv) — auto-grabs its icon…"
+                />
+                <button type="submit" className="btn btn-primary" style={{ whiteSpace: 'nowrap' }}>
+                  <PlusIcon size={15} />
+                  <span>Add Site</span>
+                </button>
+              </form>
+
+              <div className="catalog-toolbar">
+                <input
+                  className="search-input"
+                  style={{ marginBottom: 0, flex: 1 }}
+                  autoFocus
+                  placeholder="Filter popular apps (WhatsApp, Discord, Unraid, Notion, Netflix…)"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+
+              <div className="category-pills">
+                {CATEGORY_TABS.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    className={`ws-pill ${activeCat === cat.id ? 'active' : ''}`}
+                    onClick={() => setActiveCat(cat.id)}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+
               <div className="catalog-grid">
                 {filteredCatalog.map((preset) => (
                   <button key={preset.id} className="catalog-card" onClick={() => choosePreset(preset)}>
-                    <span className="service-icon-wrap" style={{ marginTop: 2 }}>
-                      <ServiceIcon iconKey={preset.iconKey} accentColor={preset.accentColor} size={18} />
+                    <span className="service-icon-wrap" style={{ marginTop: 1 }}>
+                      <ServiceIcon iconKey={preset.iconKey} accentColor={preset.accentColor} size={26} />
                     </span>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <div className="catalog-card-name">{preset.name}</div>
                       <div className="catalog-card-desc">{preset.description}</div>
                     </div>
@@ -147,48 +292,96 @@ export const AddServiceModal: React.FC<Props> = ({
             </>
           ) : (
             <form id="service-config-form" onSubmit={handleSubmit}>
-              <div className="form-field">
-                <label htmlFor="svc-name">Display Name</label>
-                <input
-                  id="svc-name"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g., Home Assistant, Work Gmail, My Blog"
-                />
+              <div className="icon-preview-card">
+                <div className="icon-preview-box">
+                  <ServiceIcon
+                    iconKey={iconKey}
+                    accentColor={accentColor}
+                    customIconUrl={customIconUrl}
+                    name={name || guessNameFromUrl(url)}
+                    size={36}
+                  />
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 650 }}>
+                    {name.trim() || guessNameFromUrl(url) || 'Website Icon'}
+                  </div>
+                  <div className="form-hint" style={{ marginTop: 2 }}>
+                    {iconHint || 'Automatically picks up the site favicon — or click Fetch Icon anytime.'}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
+                    {ACCENT_SWATCHES.map((swatch) => (
+                      <button
+                        key={swatch}
+                        type="button"
+                        className={`color-swatch ${accentColor === swatch ? 'active' : ''}`}
+                        style={{ background: swatch }}
+                        onClick={() => setAccentColor(swatch)}
+                        title={`Accent color ${swatch}`}
+                      />
+                    ))}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={fetchingIcon}
+                    onClick={() => void fetchPreviewIcon(url, false)}
+                  >
+                    <RefreshIcon size={14} />
+                    <span>{fetchingIcon ? 'Fetching…' : 'Fetch Icon'}</span>
+                  </button>
+                  {customIconUrl && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ fontSize: 11.5, padding: '5px 10px' }}
+                      onClick={() => {
+                        setCustomIconUrl(undefined);
+                        setIconHint('Using letter badge / built-in icon');
+                      }}
+                    >
+                      Clear Icon
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="form-field">
-                <label htmlFor="svc-url">Website URL</label>
-                <input
-                  id="svc-url"
-                  required
-                  value={url}
-                  onChange={(e) => {
-                    const nextUrl = e.target.value;
-                    setUrl(nextUrl);
-                    if (!editingService && presetId === 'custom' && !name.trim()) {
-                      try {
-                        const parsed = new URL(/^https?:\/\//i.test(nextUrl.trim()) ? nextUrl.trim() : `https://${nextUrl.trim()}`);
-                        const host = parsed.hostname.replace(/^www\./i, '');
-                        if (host.includes('.')) {
-                          const label = host.split('.')[0];
-                          if (label) setName(label.charAt(0).toUpperCase() + label.slice(1));
-                        }
-                      } catch {
-                        // wait until valid URL
+
+              <div className="form-grid-2">
+                <div className="form-field">
+                  <label htmlFor="svc-name">Display Name</label>
+                  <input
+                    id="svc-name"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="e.g., Home Assistant, Work Gmail, Unraid"
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="svc-url">Website URL</label>
+                  <input
+                    id="svc-url"
+                    required
+                    value={url}
+                    onChange={(e) => {
+                      const nextUrl = e.target.value;
+                      setUrl(nextUrl);
+                      if (!editingService && presetId === 'custom' && !name.trim()) {
+                        const guessed = guessNameFromUrl(nextUrl);
+                        if (guessed) setName(guessed);
                       }
-                    }
-                  }}
-                  placeholder="https://ha.yourdomain.com or https://..."
-                />
-                <p className="form-hint">
-                  Tabby automatically detects and saves the website&apos;s icon in the sidebar.
-                </p>
+                    }}
+                    placeholder="https://ha.yourdomain.com or https://..."
+                  />
+                </div>
               </div>
+
               <div className="form-field">
                 <label htmlFor="svc-session">Login Session Profile</label>
                 <select id="svc-session" value={sessionMode} onChange={(e) => setSessionMode(e.target.value)}>
-                  <option value="google">Shared: Google (Gmail, Calendar, Android SMS, YouTube, Gemini)</option>
+                  <option value="google">Shared: Google (Gmail, Calendar, Android SMS, YouTube, Gemini, Drive)</option>
                   <option value="personal">Shared: Personal (share cookies across personal sites)</option>
                   <option value="work">Shared: Work (keep work accounts grouped together)</option>
                   <option value="isolated">Isolated Account (separate cookies — ideal for 2nd account)</option>
@@ -197,6 +390,7 @@ export const AddServiceModal: React.FC<Props> = ({
                   Apps in the same Shared profile automatically reuse your sign-in so you only log in once.
                 </p>
               </div>
+
               <div className="form-field">
                 <label>Workspaces</label>
                 <div className="checkbox-row">

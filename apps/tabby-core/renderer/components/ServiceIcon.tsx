@@ -288,6 +288,87 @@ export const ServiceIcon: React.FC<Props> = ({
         </svg>
       );
 
+    case 'server':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <rect x="5" y="5" width="38" height="38" rx="10" fill={accentColor} />
+          <rect x="12" y="13" width="24" height="9" rx="2.5" fill="#FFFFFF" />
+          <rect x="12" y="26" width="24" height="9" rx="2.5" fill="#FFFFFF" fillOpacity="0.88" />
+          <circle cx="17" cy="17.5" r="1.8" fill={accentColor} />
+          <circle cx="17" cy="30.5" r="1.8" fill={accentColor} />
+          <rect x="23" y="16.5" width="9" height="2" rx="1" fill={accentColor} />
+          <rect x="23" y="29.5" width="9" height="2" rx="1" fill={accentColor} />
+        </svg>
+      );
+
+    case 'drive':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <path d="M18 8h12l12 21-6 10H12L6 29 18 8Z" fill="#0F9D58" />
+          <path d="M18 8h12l12 21H30L18 8Z" fill="#FBBC04" />
+          <path d="M6 29h36l-6 10H12L6 29Z" fill="#4285F4" />
+        </svg>
+      );
+
+    case 'notion':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <rect x="5" y="5" width="38" height="38" rx="10" fill="#F8FAFC" />
+          <path
+            d="M16 34V14h4.2l11.8 14.3V14h4v20h-4.1L20 19.6V34h-4Z"
+            fill="#111317"
+          />
+        </svg>
+      );
+
+    case 'instagram':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <defs>
+            <linearGradient id="ig-grad" x1="6" y1="42" x2="42" y2="6" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#FCAF45" />
+              <stop offset="45%" stopColor="#E1306C" />
+              <stop offset="100%" stopColor="#5851DB" />
+            </linearGradient>
+          </defs>
+          <rect x="5" y="5" width="38" height="38" rx="11" fill="url(#ig-grad)" />
+          <rect x="13" y="13" width="22" height="22" rx="6.5" stroke="#FFFFFF" strokeWidth="2.8" />
+          <circle cx="24" cy="24" r="5.2" stroke="#FFFFFF" strokeWidth="2.8" />
+          <circle cx="30.5" cy="17.5" r="1.6" fill="#FFFFFF" />
+        </svg>
+      );
+
+    case 'linkedin':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <rect x="5" y="5" width="38" height="38" rx="9" fill="#0A66C2" />
+          <circle cx="15.5" cy="15.5" r="2.6" fill="#FFFFFF" />
+          <rect x="13.2" y="20.5" width="4.6" height="14.5" rx="1" fill="#FFFFFF" />
+          <path
+            d="M22 20.5h4.3v2.1c.9-1.4 2.5-2.5 4.8-2.5 3.8 0 5.9 2.3 5.9 6.5V35h-4.6v-7.5c0-2-.8-3.3-2.6-3.3-1.8 0-3.2 1.2-3.2 3.4V35H22V20.5Z"
+            fill="#FFFFFF"
+          />
+        </svg>
+      );
+
+    case 'netflix':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <rect x="5" y="5" width="38" height="38" rx="9" fill="#141414" stroke="rgba(255,255,255,0.12)" />
+          <path d="M15 36V12h5.2l7.6 17.5V12H33v24h-5.2L20.2 18.5V36H15Z" fill="#E50914" />
+        </svg>
+      );
+
+    case 'twitch':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <rect x="5" y="5" width="38" height="38" rx="10" fill="#9146FF" />
+          <path d="M14 12h22v15l-5 5h-6l-4 4v-4h-7V12Z" fill="#FFFFFF" />
+          <rect x="21" y="17" width="3" height="7" rx="1" fill="#9146FF" />
+          <rect x="28" y="17" width="3" height="7" rx="1" fill="#9146FF" />
+        </svg>
+      );
+
     default: {
       const initial = name?.trim()?.charAt(0)?.toUpperCase();
       if (initial && /[A-Z0-9]/.test(initial) && iconKey === 'globe') {

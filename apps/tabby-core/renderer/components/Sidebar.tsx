@@ -1,6 +1,18 @@
-import React from 'react';
+import React, { useState } from 'react';
 import type { ServiceInstance, ServiceRuntimeStatus, Workspace } from '@tabby/shared';
 import { ServiceIcon } from './ServiceIcon';
+import {
+  BellIcon,
+  BellOffIcon,
+  CloudCheckIcon,
+  CloudIcon,
+  FolderIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
+  PlusIcon,
+  SearchIcon,
+  SettingsIcon,
+} from './UiIcons';
 
 interface Props {
   workspaces: Workspace[];
@@ -10,13 +22,17 @@ interface Props {
   runtimeMap: Record<string, ServiceRuntimeStatus>;
   collapsed: boolean;
   dndEnabled: boolean;
+  syncConnected: boolean;
   onToggleCollapse: () => void;
   onSelectWorkspace: (wsId: string) => void;
   onSelectService: (serviceId: string) => void;
+  onReorderServices: (fromServiceId: string, toServiceId: string) => void;
   onServiceContextMenu: (serviceId: string) => void;
   onOpenAdd: () => void;
   onOpenQuickSwitcher: () => void;
   onOpenFileVault: () => void;
+  onOpenSync: () => void;
+  onOpenSettings: () => void;
   onToggleDnd: () => void;
 }
 
@@ -35,15 +51,22 @@ export const Sidebar: React.FC<Props> = ({
   runtimeMap,
   collapsed,
   dndEnabled,
+  syncConnected,
   onToggleCollapse,
   onSelectWorkspace,
   onSelectService,
+  onReorderServices,
   onServiceContextMenu,
   onOpenAdd,
   onOpenQuickSwitcher,
   onOpenFileVault,
+  onOpenSync,
+  onOpenSettings,
   onToggleDnd,
 }) => {
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+
   const visibleServices = services
     .filter((s) => activeWorkspaceId === 'all' || s.workspaceIds.includes(activeWorkspaceId))
     .sort((a, b) => a.order - b.order);
@@ -67,7 +90,7 @@ export const Sidebar: React.FC<Props> = ({
           onClick={onToggleCollapse}
           title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
         >
-          {collapsed ? '»' : '«'}
+          {collapsed ? <PanelLeftOpenIcon size={17} /> : <PanelLeftCloseIcon size={17} />}
         </button>
       </div>
 
@@ -84,20 +107,49 @@ export const Sidebar: React.FC<Props> = ({
       </div>
 
       <div className="service-list">
-        {visibleServices.map((svc) => {
+        {visibleServices.map((svc, idx) => {
           const rt = runtimeMap[svc.id];
           const isActive = activeServiceId === svc.id;
           const groupLabel = formatPartitionLabel(svc.sessionPartition);
+          const shortcutHint = idx < 9 ? ` (Ctrl+${idx + 1})` : '';
+          const isDragOver = dragOverId === svc.id && draggingId !== svc.id;
           return (
             <button
               key={svc.id}
-              className={`service-item ${isActive ? 'active' : ''}`}
+              draggable
+              onDragStart={(e) => {
+                setDraggingId(svc.id);
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', svc.id);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                if (dragOverId !== svc.id) setDragOverId(svc.id);
+              }}
+              onDragLeave={() => {
+                if (dragOverId === svc.id) setDragOverId(null);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const fromId = draggingId || e.dataTransfer.getData('text/plain');
+                setDraggingId(null);
+                setDragOverId(null);
+                if (fromId && fromId !== svc.id) {
+                  onReorderServices(fromId, svc.id);
+                }
+              }}
+              onDragEnd={() => {
+                setDraggingId(null);
+                setDragOverId(null);
+              }}
+              className={`service-item ${isActive ? 'active' : ''} ${draggingId === svc.id ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''}`}
               onClick={() => onSelectService(svc.id)}
               onContextMenu={(e) => {
                 e.preventDefault();
                 onServiceContextMenu(svc.id);
               }}
-              title={`${svc.name}${groupLabel ? ` (${groupLabel})` : ''} — Right-click for Refresh, Settings & More`}
+              title={`${svc.name}${shortcutHint}${groupLabel ? ` · ${groupLabel}` : ''} — Right-click for options, drag to reorder`}
             >
               <span className="service-icon-wrap">
                 <ServiceIcon
@@ -125,25 +177,37 @@ export const Sidebar: React.FC<Props> = ({
       </div>
 
       <div className="sidebar-footer">
-        <button className="sidebar-action primary" onClick={onOpenAdd} title="Add app or favorite website">
-          <strong>+</strong>
+        <button className="sidebar-action primary" onClick={onOpenAdd} title="Add App or Website">
+          <PlusIcon size={18} />
           <span>Add App / Site</span>
         </button>
-        <button className="sidebar-action" onClick={onOpenFileVault} title="Open Shared File Vault">
-          <strong>↓↑</strong>
-          <span>File Vault</span>
-        </button>
         <button className="sidebar-action" onClick={onOpenQuickSwitcher} title="Quick Switcher (Ctrl+K)">
-          <strong>⌘</strong>
-          <span>Quick Switch (Ctrl+K)</span>
+          <SearchIcon size={17} />
+          <span>Quick Switch</span>
+        </button>
+        <button
+          className={`sidebar-action ${syncConnected ? 'synced' : ''}`}
+          onClick={onOpenSync}
+          title={syncConnected ? 'Server Sync Connected — click to manage' : 'Connect to Tabby Server Sync'}
+        >
+          {syncConnected ? <CloudCheckIcon size={18} /> : <CloudIcon size={18} />}
+          <span>{syncConnected ? 'Server Synced' : 'Server Sync'}</span>
+        </button>
+        <button className="sidebar-action" onClick={onOpenFileVault} title="Shared File Vault">
+          <FolderIcon size={17} />
+          <span>File Vault</span>
         </button>
         <button
           className={`sidebar-action ${dndEnabled ? 'primary' : ''}`}
           onClick={onToggleDnd}
-          title="Toggle Do Not Disturb"
+          title={dndEnabled ? 'Do Not Disturb is ON — click to resume alerts' : 'Toggle Do Not Disturb'}
         >
-          <strong>{dndEnabled ? '🔕' : '🔔'}</strong>
-          <span>{dndEnabled ? 'DND Active' : 'Notifications On'}</span>
+          {dndEnabled ? <BellOffIcon size={17} /> : <BellIcon size={17} />}
+          <span>{dndEnabled ? 'DND Active' : 'Notifications'}</span>
+        </button>
+        <button className="sidebar-action" onClick={onOpenSettings} title="Settings (Ctrl+,)">
+          <SettingsIcon size={17} />
+          <span>Settings</span>
         </button>
       </div>
     </aside>

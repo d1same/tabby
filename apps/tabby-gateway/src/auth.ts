@@ -28,9 +28,21 @@ export interface StoredUser {
   lastLoginAt: string | null;
 }
 
+export interface StoredSyncToken {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  tokenVersion: number;
+  deviceName: string;
+  createdAt: string;
+  expiresAt?: string;
+  lastUsedAt: string | null;
+}
+
 interface StoredAuth {
   version: number;
   users: StoredUser[];
+  syncTokens?: StoredSyncToken[];
   sessionSecret: string;
   internalToken: string;
   updatedAt: string;
@@ -138,6 +150,7 @@ export class AuthManager {
       const state: StoredAuth = {
         version: 2,
         users,
+        syncTokens: Array.isArray(parsed.syncTokens) ? parsed.syncTokens : [],
         sessionSecret: this.config.sessionSecret || parsed.sessionSecret || crypto.randomBytes(32).toString('hex'),
         internalToken: parsed.internalToken || crypto.randomBytes(32).toString('hex'),
         updatedAt: parsed.updatedAt ?? new Date().toISOString(),
@@ -165,6 +178,7 @@ export class AuthManager {
     const state: StoredAuth = {
       version: 2,
       users,
+      syncTokens: [],
       sessionSecret: this.config.sessionSecret || crypto.randomBytes(32).toString('hex'),
       internalToken: crypto.randomBytes(32).toString('hex'),
       updatedAt: new Date().toISOString(),
@@ -338,6 +352,7 @@ export class AuthManager {
     if (disabled) {
       user.tokenVersion += 1;
       this.revokeAllUserSessions(user.id);
+      this.state.syncTokens = (this.state.syncTokens || []).filter((t) => t.userId !== user.id);
     }
     this.state.updatedAt = new Date().toISOString();
     this.writeState(this.state);
@@ -352,6 +367,7 @@ export class AuthManager {
     if (idx < 0) throw new Error('User not found');
     const [removed] = this.state.users.splice(idx, 1);
     this.revokeAllUserSessions(removed.id);
+    this.state.syncTokens = (this.state.syncTokens || []).filter((t) => t.userId !== removed.id);
     this.state.updatedAt = new Date().toISOString();
     this.writeState(this.state);
   }
@@ -388,9 +404,10 @@ export class AuthManager {
         throw new Error('New password must be at least 10 characters');
       }
       user.passwordHash = hashSecret(newPassword);
-      // Invalidate all existing sessions across all devices on password change
+      // Invalidate all existing sessions & sync tokens across all devices on password change
       user.tokenVersion += 1;
       this.revokeAllUserSessions(user.id);
+      this.state.syncTokens = (this.state.syncTokens || []).filter((t) => t.userId !== user.id);
     }
     if (newPin === null) {
       user.pinHash = null;
@@ -622,5 +639,85 @@ export class AuthManager {
     const session = this.resolveSessionFromToken(token);
     if (!session || session.locked) return { authorized: false, sid: '', userId: '' };
     return { authorized: true, sid: session.sid, userId: session.userId };
+  }
+
+  private extractBearerSyncToken(req: Request): string | null {
+    const raw = req.get('authorization') || '';
+    if (!raw.startsWith('Bearer ')) return null;
+    const token = raw.slice(7).trim();
+    if (!token.startsWith('tabby_sync_') || token.length < 32 || token.length > 200) return null;
+    return token;
+  }
+
+  public createSyncToken(user: StoredUser, deviceName?: string): { token: string; id: string } {
+    const raw = `tabby_sync_${crypto.randomBytes(32).toString('base64url')}`;
+    const tokenHash = crypto.createHash('sha256').update(raw).digest('hex');
+    const id = crypto.randomUUID();
+    const cleanedDevice = String(deviceName || 'Desktop').trim().slice(0, 64) || 'Desktop';
+
+    const list = Array.isArray(this.state.syncTokens) ? this.state.syncTokens : [];
+    // Keep at most 20 active sync tokens per user (FIFO eviction)
+    const userTokens = list.filter((t) => t.userId === user.id);
+    if (userTokens.length >= 20) {
+      const oldestId = userTokens[0].id;
+      const idx = list.findIndex((t) => t.id === oldestId);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+
+    const now = Date.now();
+    list.push({
+      id,
+      userId: user.id,
+      tokenHash,
+      tokenVersion: user.tokenVersion,
+      deviceName: cleanedDevice,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + 90 * 24 * 60 * 60 * 1000).toISOString(),
+      lastUsedAt: null,
+    });
+    this.state.syncTokens = list;
+    this.state.updatedAt = new Date().toISOString();
+    this.writeState(this.state);
+    return { token: raw, id };
+  }
+
+  public verifySyncToken(req: Request): StoredUser | null {
+    const raw = this.extractBearerSyncToken(req);
+    if (!raw) return null;
+    const candidateHash = Buffer.from(crypto.createHash('sha256').update(raw).digest('hex'), 'hex');
+    const list = Array.isArray(this.state.syncTokens) ? this.state.syncTokens : [];
+    for (const entry of list) {
+      const storedHash = Buffer.from(entry.tokenHash, 'hex');
+      if (storedHash.length !== candidateHash.length) continue;
+      if (crypto.timingSafeEqual(storedHash, candidateHash)) {
+        if (entry.expiresAt && Date.now() > Date.parse(entry.expiresAt)) {
+          return null;
+        }
+        const user = this.state.users.find((u) => u.id === entry.userId);
+        if (!user || user.disabled || user.tokenVersion !== entry.tokenVersion) {
+          return null;
+        }
+        entry.lastUsedAt = new Date().toISOString();
+        return user;
+      }
+    }
+    return null;
+  }
+
+  public revokeSyncToken(req: Request): boolean {
+    const raw = this.extractBearerSyncToken(req);
+    if (!raw) return false;
+    const candidateHash = Buffer.from(crypto.createHash('sha256').update(raw).digest('hex'), 'hex');
+    const list = Array.isArray(this.state.syncTokens) ? this.state.syncTokens : [];
+    const idx = list.findIndex((entry) => {
+      const storedHash = Buffer.from(entry.tokenHash, 'hex');
+      return storedHash.length === candidateHash.length && crypto.timingSafeEqual(storedHash, candidateHash);
+    });
+    if (idx < 0) return false;
+    list.splice(idx, 1);
+    this.state.syncTokens = list;
+    this.state.updatedAt = new Date().toISOString();
+    this.writeState(this.state);
+    return true;
   }
 }

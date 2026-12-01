@@ -7,6 +7,7 @@ interface Props {
   onSelectService: (id: string) => void;
   onOpenAdd: () => void;
   onOpenVault: () => void;
+  onOpenSettings: () => void;
   onClose: () => void;
 }
 
@@ -15,6 +16,7 @@ export const QuickSwitcher: React.FC<Props> = ({
   onSelectService,
   onOpenAdd,
   onOpenVault,
+  onOpenSettings,
   onClose,
 }) => {
   const [query, setQuery] = useState('');
@@ -38,25 +40,34 @@ export const QuickSwitcher: React.FC<Props> = ({
       {
         id: '__add',
         label: 'Add App or Favorite Website…',
-        sub: 'Pin Discord, Home Assistant, chats, or any custom URL',
+        sub: 'Pin any app, self-hosted tool, or custom URL',
         iconKey: 'globe',
         accentColor: '#F59E0B',
         customIconUrl: undefined,
         run: onOpenAdd,
       },
       {
+        id: '__settings',
+        label: 'Tabby Settings & Server Sync…',
+        sub: 'Theme, startup, sync, shortcuts & refresh website icons (Ctrl+,)',
+        iconKey: 'server',
+        accentColor: '#38BDF8',
+        customIconUrl: undefined,
+        run: onOpenSettings,
+      },
+      {
         id: '__vault',
         label: 'Open Shared File Vault',
-        sub: 'Browse /data/shared-files & create expiring share links',
+        sub: 'Browse shared files & create expiring share links',
         iconKey: 'cloud',
         accentColor: '#2DD4BF',
         customIconUrl: undefined,
         run: onOpenVault,
       },
-    ].filter((a) => !q || a.label.toLowerCase().includes(q));
+    ].filter((a) => !q || a.label.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q));
 
     return [...matchedServices, ...actions];
-  }, [query, services, onSelectService, onOpenAdd, onOpenVault]);
+  }, [query, services, onSelectService, onOpenAdd, onOpenVault, onOpenSettings]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {

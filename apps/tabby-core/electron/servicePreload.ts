@@ -78,7 +78,7 @@ if (!isGoogleAuthHost()) {
                 title: typeof title === 'string' ? title : '',
                 body: typeof options?.body === 'string' ? options.body : '',
                 tag: typeof options?.tag === 'string' ? options.tag : '',
-              }, '*');
+              }, window.location.origin);
             } catch {}
           };
           try {
