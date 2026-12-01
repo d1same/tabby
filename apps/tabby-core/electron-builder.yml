@@ -5,7 +5,7 @@ npmRebuild: false
 buildDependenciesFromSource: false
 directories:
   output: release
-  buildResources: build
+  buildResources: assets
 files:
   - dist-electron/**/*
   - dist-renderer/**/*
@@ -15,7 +15,7 @@ files:
 asarUnpack:
   - assets/**/*
 win:
-  icon: build/icon.ico
+  icon: assets/icon.ico
   target:
     - target: nsis
       arch:
@@ -29,9 +29,9 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Tabby
-  installerIcon: build/icon.ico
-  uninstallerIcon: build/icon.ico
-  installerHeaderIcon: build/icon.ico
+  installerIcon: assets/icon.ico
+  uninstallerIcon: assets/icon.ico
+  installerHeaderIcon: assets/icon.ico
   artifactName: Tabby-Setup-${version}.exe
 portable:
   artifactName: Tabby-Portable-${version}.exe
