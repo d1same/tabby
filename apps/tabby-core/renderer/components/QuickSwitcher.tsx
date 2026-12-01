@@ -30,6 +30,7 @@ export const QuickSwitcher: React.FC<Props> = ({
         sub: s.url,
         iconKey: s.iconKey,
         accentColor: s.accentColor,
+        customIconUrl: s.customIconUrl,
         run: () => onSelectService(s.id),
       }));
 
@@ -40,6 +41,7 @@ export const QuickSwitcher: React.FC<Props> = ({
         sub: 'Pin Discord, Home Assistant, chats, or any custom URL',
         iconKey: 'globe',
         accentColor: '#F59E0B',
+        customIconUrl: undefined,
         run: onOpenAdd,
       },
       {
@@ -48,6 +50,7 @@ export const QuickSwitcher: React.FC<Props> = ({
         sub: 'Browse /data/shared-files & create expiring share links',
         iconKey: 'cloud',
         accentColor: '#2DD4BF',
+        customIconUrl: undefined,
         run: onOpenVault,
       },
     ].filter((a) => !q || a.label.toLowerCase().includes(q));
@@ -96,7 +99,13 @@ export const QuickSwitcher: React.FC<Props> = ({
                 }}
               >
                 <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <ServiceIcon iconKey={item.iconKey} accentColor={item.accentColor} size={17} />
+                  <ServiceIcon
+                    iconKey={item.iconKey}
+                    accentColor={item.accentColor}
+                    customIconUrl={item.customIconUrl}
+                    name={item.label}
+                    size={17}
+                  />
                   <span>{item.label}</span>
                 </span>
                 <span className="qs-sub">{item.sub}</span>

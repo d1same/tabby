@@ -1,21 +1,44 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 
 interface Props {
   iconKey: string;
   accentColor?: string;
+  customIconUrl?: string;
   faviconUrl?: string;
+  name?: string;
   size?: number;
 }
 
-export const ServiceIcon: React.FC<Props> = ({ iconKey, accentColor = '#38BDF8', faviconUrl, size = 28 }) => {
-  if (iconKey === 'globe' && faviconUrl) {
+export const ServiceIcon: React.FC<Props> = ({
+  iconKey,
+  accentColor = '#38BDF8',
+  customIconUrl,
+  faviconUrl,
+  name,
+  size = 28,
+}) => {
+  const imageSrc = customIconUrl || (iconKey === 'globe' ? faviconUrl : undefined);
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [imageSrc]);
+
+  if (imageSrc && !imgFailed) {
     return (
       <img
-        src={faviconUrl}
+        src={imageSrc}
         alt=""
         width={size}
         height={size}
-        style={{ width: size, height: size, borderRadius: 6, objectFit: 'contain' }}
+        onError={() => setImgFailed(true)}
+        style={{
+          width: size,
+          height: size,
+          borderRadius: Math.max(5, Math.round(size * 0.22)),
+          objectFit: 'contain',
+          display: 'block',
+        }}
       />
     );
   }
@@ -265,7 +288,26 @@ export const ServiceIcon: React.FC<Props> = ({ iconKey, accentColor = '#38BDF8',
         </svg>
       );
 
-    default:
+    default: {
+      const initial = name?.trim()?.charAt(0)?.toUpperCase();
+      if (initial && /[A-Z0-9]/.test(initial) && iconKey === 'globe') {
+        return (
+          <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+            <rect x="4" y="4" width="40" height="40" rx="11" fill={accentColor} />
+            <text
+              x="24"
+              y="32"
+              textAnchor="middle"
+              fill="#FFFFFF"
+              fontSize="22"
+              fontWeight="700"
+              fontFamily="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+            >
+              {initial}
+            </text>
+          </svg>
+        );
+      }
       return (
         <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
           <circle cx="24" cy="24" r="18" stroke="#0EA5E9" strokeWidth="3.2" />
@@ -273,5 +315,6 @@ export const ServiceIcon: React.FC<Props> = ({ iconKey, accentColor = '#38BDF8',
           <path d="M7.5 18h33M7.5 30h33" stroke="#0EA5E9" strokeWidth="3" />
         </svg>
       );
+    }
   }
 };

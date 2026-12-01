@@ -443,6 +443,237 @@ function assertMainWindowSender(event: Electron.IpcMainInvokeEvent): void {
   }
 }
 
+const MAX_ICON_BYTES = 256 * 1024;
+const iconFetchInFlight = new Set<string>();
+
+function matchKnownBrandIconKey(rawUrl: string): string | null {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube';
+    if (host === 'chatgpt.com' || host === 'chat.openai.com') return 'chatgpt';
+    if (host === 'claude.ai') return 'claude';
+    if (host === 'gemini.google.com') return 'gemini';
+    if (host === 'github.com' || host.endsWith('.github.com')) return 'github';
+    if (host === 'reddit.com' || host.endsWith('.reddit.com')) return 'reddit';
+    if (host === 'slack.com' || host.endsWith('.slack.com')) return 'slack';
+    if (host === 'open.spotify.com' || host === 'spotify.com') return 'music';
+    if (host === 'discord.com' || host.endsWith('.discord.com')) return 'discord';
+    if (host === 'web.whatsapp.com' || host === 'whatsapp.com') return 'whatsapp';
+    if (host === 'web.telegram.org' || host === 'telegram.org') return 'telegram';
+    if (host === 'x.com' || host === 'twitter.com') return 'x';
+    if (host === 'mail.google.com') return 'gmail';
+    if (host === 'calendar.google.com') return 'calendar';
+    if (host === 'messages.google.com') return 'sms';
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function detectSafeImageMime(buf: Buffer, contentTypeHeader: string): string | null {
+  if (buf.length < 32 || buf.length > MAX_ICON_BYTES) return null;
+  // PNG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  // GIF
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  // WebP
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  // ICO / CUR
+  if (buf[0] === 0x00 && buf[1] === 0x00 && (buf[2] === 0x01 || buf[2] === 0x02) && buf[3] === 0x00) {
+    return 'image/x-icon';
+  }
+  // SVG (only allow clean static SVG without scripts or event handlers)
+  const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart();
+  if (
+    (contentTypeHeader.toLowerCase().includes('svg') || head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) &&
+    !/<script\b|javascript:|on[a-z]+\s*=/i.test(buf.toString('utf8'))
+  ) {
+    return 'image/svg+xml';
+  }
+  return null;
+}
+
+function scoreFaviconCandidate(url: string, rel = '', sizes = ''): number {
+  let score = 0;
+  const lowerUrl = url.toLowerCase();
+  const lowerRel = rel.toLowerCase();
+  if (lowerRel.includes('apple-touch-icon')) score += 110;
+  else if (lowerRel.includes('icon')) score += 40;
+  if (lowerUrl.endsWith('.svg') || lowerUrl.includes('.svg?')) score += 95;
+  else if (lowerUrl.endsWith('.png') || lowerUrl.includes('.png?')) score += 55;
+  else if (lowerUrl.endsWith('.webp') || lowerUrl.includes('.webp?')) score += 50;
+  else if (lowerUrl.endsWith('.ico') || lowerUrl.includes('.ico?')) score += 15;
+
+  const sizeMatch = sizes.match(/(\d+)\s*x\s*(\d+)/i);
+  if (sizeMatch) {
+    const dim = Number(sizeMatch[1]) || 0;
+    if (dim >= 128) score += 90;
+    else if (dim >= 64) score += 70;
+    else if (dim >= 32) score += 35;
+    else if (dim > 0 && dim <= 16) score -= 20;
+  }
+  return score;
+}
+
+async function fetchIconAsDataUrl(ses: Electron.Session, iconUrl: string): Promise<string | null> {
+  if (!isAllowedWebUrl(iconUrl)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await ses.fetch(iconUrl, {
+      signal: controller.signal,
+      headers: { Accept: 'image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5' },
+    });
+    if (!res.ok) return null;
+    const contentLength = Number(res.headers.get('content-length') || 0);
+    if (contentLength > MAX_ICON_BYTES) return null;
+    const arrayBuf = await res.arrayBuffer();
+    if (arrayBuf.byteLength > MAX_ICON_BYTES || arrayBuf.byteLength < 32) return null;
+    const buf = Buffer.from(arrayBuf);
+    const mime = detectSafeImageMime(buf, res.headers.get('content-type') || '');
+    if (!mime) return null;
+    return `data:${mime};base64,${buf.toString('base64')}`;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string): Promise<Array<{ url: string; score: number }>> {
+  if (!isAllowedWebUrl(pageUrl)) return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const res = await ses.fetch(pageUrl, {
+      signal: controller.signal,
+      headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' },
+    });
+    if (!res.ok) return [];
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct && !ct.includes('html') && !ct.includes('xml')) return [];
+    const html = (await res.text()).slice(0, 64 * 1024);
+    const baseUrl = res.url || pageUrl;
+    const results: Array<{ url: string; score: number }> = [];
+    const linkRe = /<link\b[^>]*>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = linkRe.exec(html)) !== null) {
+      const tag = m[0];
+      const rel = tag.match(/\brel\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+      if (!/icon/i.test(rel)) continue;
+      const href = tag.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1];
+      if (!href || href.startsWith('data:')) continue;
+      const sizes = tag.match(/\bsizes\s*=\s*["']([^"']+)["']/i)?.[1] || '';
+      try {
+        const resolved = new URL(href, baseUrl).toString();
+        if (isAllowedWebUrl(resolved)) {
+          results.push({ url: resolved, score: scoreFaviconCandidate(resolved, rel, sizes) });
+        }
+      } catch {
+        // ignore invalid href
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function discoverAndPersistServiceIcon(
+  serviceId: string,
+  extraCandidates: Array<{ url: string; rel?: string; sizes?: string }> = [],
+  forceRefresh = false
+): Promise<void> {
+  const svc = workspaceState.services.find((s) => s.id === serviceId);
+  if (!svc) return;
+  if (!forceRefresh && svc.iconKey !== 'globe' && svc.presetId !== 'custom') return;
+  if (!forceRefresh && svc.customIconUrl && extraCandidates.length === 0) return;
+
+  // Upgrade custom URLs that match a crisp built-in brand icon (e.g., youtube.com, chatgpt.com)
+  if (svc.iconKey === 'globe' && !svc.customIconUrl) {
+    const knownKey = matchKnownBrandIconKey(svc.url);
+    if (knownKey) {
+      svc.iconKey = knownKey;
+      saveWorkspaceState(workspaceState);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tabby:state-updated', workspaceState);
+      }
+      return;
+    }
+  }
+
+  if (iconFetchInFlight.has(serviceId)) return;
+  iconFetchInFlight.add(serviceId);
+
+  try {
+    const ses = configurePartitionSession(svc.sessionPartition);
+    const scored: Array<{ url: string; score: number }> = [];
+
+    for (const c of extraCandidates) {
+      if (isAllowedWebUrl(c.url)) {
+        scored.push({ url: c.url, score: scoreFaviconCandidate(c.url, c.rel, c.sizes) + 20 });
+      }
+    }
+
+    if (scored.length === 0 || forceRefresh) {
+      const fromHtml = await extractHtmlIconCandidates(ses, svc.url);
+      scored.push(...fromHtml);
+    }
+
+    try {
+      const parsed = new URL(svc.url);
+      const origin = parsed.origin;
+      scored.push({ url: `${origin}/apple-touch-icon.png`, score: 65 });
+      scored.push({ url: `${origin}/favicon.svg`, score: 60 });
+      scored.push({ url: `${origin}/favicon.ico`, score: 10 });
+
+      // High-res fallback for public internet domains (e.g., sites behind Cloudflare before first render)
+      if (!isPrivateLanHost(svc.url) && parsed.hostname.includes('.')) {
+        scored.push({
+          url: `https://www.google.com/s2/favicons?domain=${encodeURIComponent(parsed.hostname)}&sz=128`,
+          score: 5,
+        });
+      }
+    } catch {
+      // ignore invalid URL
+    }
+
+    // Deduplicate and sort highest score first
+    const seen = new Set<string>();
+    const ordered = scored
+      .sort((a, b) => b.score - a.score)
+      .filter((item) => {
+        if (seen.has(item.url)) return false;
+        seen.add(item.url);
+        return true;
+      });
+
+    for (const candidate of ordered.slice(0, 8)) {
+      const dataUrl = await fetchIconAsDataUrl(ses, candidate.url);
+      if (dataUrl) {
+        const currentSvc = workspaceState.services.find((s) => s.id === serviceId);
+        if (!currentSvc) return;
+        if (currentSvc.customIconUrl !== dataUrl) {
+          currentSvc.customIconUrl = dataUrl;
+          saveWorkspaceState(workspaceState);
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('tabby:state-updated', workspaceState);
+          }
+        }
+        return;
+      }
+    }
+  } finally {
+    iconFetchInFlight.delete(serviceId);
+  }
+}
+
 function openPopupWindow(url: string, partition: string): void {
   if (!isAllowedWebUrl(url)) return;
   configurePartitionSession(partition);
@@ -790,7 +1021,48 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       const s = getOrCreateRuntimeStatus(service);
       s.faviconUrl = favicons[0];
       emitRuntimeStatus(service.id);
+      const currentSvc = workspaceState.services.find((item) => item.id === service.id);
+      if (currentSvc && (currentSvc.iconKey === 'globe' || currentSvc.presetId === 'custom') && !currentSvc.customIconUrl) {
+        void discoverAndPersistServiceIcon(
+          service.id,
+          favicons.map((url) => ({ url, rel: 'icon' }))
+        );
+      }
     }
+  });
+
+  wc.on('did-finish-load', () => {
+    const currentUrl = wc.getURL();
+    if (!currentUrl || isGoogleAuthUrl(currentUrl)) return;
+    const currentSvc = workspaceState.services.find((item) => item.id === service.id);
+    if (!currentSvc || (currentSvc.iconKey !== 'globe' && currentSvc.presetId !== 'custom')) return;
+    if (currentSvc.customIconUrl) return;
+
+    // Inspect live DOM <link rel*="icon"> & apple-touch-icon (handles SPAs, Cloudflare, and LAN apps)
+    wc.executeJavaScript(
+      `(() => {
+        try {
+          return Array.from(document.querySelectorAll('link[rel*="icon" i]'))
+            .map((el) => ({
+              url: el.href || '',
+              rel: el.getAttribute('rel') || '',
+              sizes: el.getAttribute('sizes') || '',
+            }))
+            .filter((x) => x.url && !x.url.startsWith('data:'));
+        } catch {
+          return [];
+        }
+      })()`
+    )
+      .then((links) => {
+        const candidates = Array.isArray(links)
+          ? (links as Array<{ url: string; rel?: string; sizes?: string }>)
+          : [];
+        void discoverAndPersistServiceIcon(service.id, candidates);
+      })
+      .catch(() => {
+        void discoverAndPersistServiceIcon(service.id);
+      });
   });
 
   wc.on('context-menu', (_e, params) => {
@@ -1063,6 +1335,13 @@ async function createMainWindow(): Promise<void> {
   if (workspaceState.activeServiceId) {
     activateService(workspaceState.activeServiceId);
   }
+
+  // Backfill icons for any previously added custom websites that don't have a saved icon yet
+  for (const svc of workspaceState.services) {
+    if ((svc.iconKey === 'globe' || svc.presetId === 'custom') && !svc.customIconUrl) {
+      void discoverAndPersistServiceIcon(svc.id);
+    }
+  }
 }
 
 // IPC Handlers
@@ -1152,12 +1431,29 @@ ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
   }
   const idx = workspaceState.services.findIndex((s) => s.id === updated.id);
   const previous = idx >= 0 ? workspaceState.services[idx] : null;
+  const urlChanged = Boolean(previous && previous.url !== updated.url);
+
+  // If adding or changing a custom website, upgrade known brands immediately or clear stale icon for re-fetch
+  if (updated.iconKey === 'globe') {
+    const knownKey = matchKnownBrandIconKey(updated.url);
+    if (knownKey) {
+      updated.iconKey = knownKey;
+      updated.customIconUrl = undefined;
+    } else if (urlChanged) {
+      updated.customIconUrl = undefined;
+    }
+  }
+
   if (idx >= 0) {
     workspaceState.services[idx] = updated;
   } else {
     workspaceState.services.push(updated);
   }
   saveWorkspaceState(workspaceState);
+
+  if ((updated.iconKey === 'globe' || updated.presetId === 'custom') && !updated.customIconUrl) {
+    void discoverAndPersistServiceIcon(updated.id, [], urlChanged);
+  }
 
   const view = serviceViews.get(updated.id);
   if (view) {
@@ -1170,7 +1466,7 @@ ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
     } else {
       view.webContents.setAudioMuted(updated.muted);
       view.webContents.setZoomFactor(updated.zoomFactor || 1);
-      if (previous && previous.url !== updated.url) {
+      if (urlChanged) {
         view.webContents.loadURL(updated.url).catch(() => {});
       }
     }
@@ -1398,6 +1694,27 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('tabby:open-edit-service', svc.id);
         }
+      },
+    },
+    {
+      label: 'Refresh Site Icon',
+      click: async () => {
+        const liveView = serviceViews.get(svc.id);
+        let candidates: Array<{ url: string; rel?: string; sizes?: string }> = [];
+        if (liveView && !liveView.webContents.isDestroyed() && !isGoogleAuthUrl(liveView.webContents.getURL())) {
+          try {
+            const links = await liveView.webContents.executeJavaScript(
+              `(() => Array.from(document.querySelectorAll('link[rel*="icon" i]'))
+                .map((el) => ({ url: el.href || '', rel: el.getAttribute('rel') || '', sizes: el.getAttribute('sizes') || '' }))
+                .filter((x) => x.url && !x.url.startsWith('data:')))()`
+            );
+            if (Array.isArray(links)) candidates = links;
+          } catch {
+            // fallback to URL fetch
+          }
+        }
+        svc.customIconUrl = undefined;
+        await discoverAndPersistServiceIcon(svc.id, candidates, true);
       },
     },
     {

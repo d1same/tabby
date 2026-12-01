@@ -79,16 +79,27 @@ export const AddServiceModal: React.FC<Props> = ({
     const id = editingService?.id ?? `svc-${presetId}-${Date.now().toString(36)}`;
     const sessionPartition =
       sessionMode === 'isolated' ? `persist:service-${id}` : `persist:group-${sessionMode}`;
+    const urlChanged = editingService && editingService.url !== normalizedUrl;
+
+    let fallbackName = 'Website';
+    try {
+      const host = new URL(normalizedUrl).hostname.replace(/^www\./i, '');
+      const label = host.split('.')[0];
+      if (label) fallbackName = label.charAt(0).toUpperCase() + label.slice(1);
+    } catch {
+      // keep default
+    }
 
     const instance: ServiceInstance = {
       id,
       presetId,
-      name: name.trim() || 'Website',
+      name: name.trim() || fallbackName,
       url: normalizedUrl,
       category,
       workspaceIds: Array.from(new Set(['all', ...selectedWorkspaces])),
       accentColor,
       iconKey,
+      customIconUrl: urlChanged ? undefined : editingService?.customIconUrl,
       sessionPartition,
       muted: editingService?.muted ?? false,
       notificationsEnabled: editingService?.notificationsEnabled ?? true,
@@ -152,9 +163,27 @@ export const AddServiceModal: React.FC<Props> = ({
                   id="svc-url"
                   required
                   value={url}
-                  onChange={(e) => setUrl(e.target.value)}
+                  onChange={(e) => {
+                    const nextUrl = e.target.value;
+                    setUrl(nextUrl);
+                    if (!editingService && presetId === 'custom' && !name.trim()) {
+                      try {
+                        const parsed = new URL(/^https?:\/\//i.test(nextUrl.trim()) ? nextUrl.trim() : `https://${nextUrl.trim()}`);
+                        const host = parsed.hostname.replace(/^www\./i, '');
+                        if (host.includes('.')) {
+                          const label = host.split('.')[0];
+                          if (label) setName(label.charAt(0).toUpperCase() + label.slice(1));
+                        }
+                      } catch {
+                        // wait until valid URL
+                      }
+                    }
+                  }}
                   placeholder="https://ha.yourdomain.com or https://..."
                 />
+                <p className="form-hint">
+                  Tabby automatically detects and saves the website&apos;s icon in the sidebar.
+                </p>
               </div>
               <div className="form-field">
                 <label htmlFor="svc-session">Login Session Profile</label>

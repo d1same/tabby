@@ -103,7 +103,9 @@ export const Sidebar: React.FC<Props> = ({
                 <ServiceIcon
                   iconKey={svc.iconKey}
                   accentColor={svc.accentColor}
+                  customIconUrl={svc.customIconUrl}
                   faviconUrl={rt?.faviconUrl}
+                  name={svc.name}
                   size={collapsed ? 28 : 22}
                 />
                 {!collapsed && rt?.loaded && <span className="loaded-dot" title="Running in background" />}
