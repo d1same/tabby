@@ -61,9 +61,14 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 
-// Standard Chrome Desktop User-Agent matching the exact Chromium version compiled into Electron.
-// Keeping User-Agent, Sec-CH-UA Client Hints, TLS/JA4, and V8 100% consistent is required for
-// Google Sign-In (Gmail, Calendar, Google Messages) without triggering "browser may not be secure".
+// Capture Electron's genuine unmodified User-Agent before any per-session customization.
+// Measured in 2026 Electron testing (stablyai/orca#11518): laundering the UA to byte-match stock
+// Google Chrome triggers Google's Chrome-only checks (/v3/signin/rejected). Keeping Electron's
+// untouched native UA on Google sessions (persist:group-google) passes Google Sign-In & 2FA,
+// while non-Google sessions use a clean Chrome UA (for WhatsApp/Cloudflare) paired with the
+// window.chrome.{csi,loadTimes,app} shim in servicePreload.ts.
+const NATIVE_ELECTRON_UA = app.userAgentFallback;
+
 function buildChromeUserAgent(): string {
   const chromeVersion = process.versions.chrome || '156.0.8078.109';
   if (process.platform === 'win32') {
@@ -76,7 +81,10 @@ function buildChromeUserAgent(): string {
 }
 
 const CHROME_UA = buildChromeUserAgent();
-app.userAgentFallback = CHROME_UA;
+
+function getUserAgentForPartition(partition: string): string {
+  return isGoogleSessionPartition(partition) ? NATIVE_ELECTRON_UA : CHROME_UA;
+}
 
 function extractOtpCode(title: string, body: string): string | null {
   const combined = `${title} ${body}`;
@@ -343,8 +351,8 @@ function configurePartitionSession(partition: string): Electron.Session {
   if (configuredPartitions.has(partition)) return ses;
   configuredPartitions.add(partition);
 
-  // Use one consistent Chrome Desktop User-Agent everywhere (never spoof Firefox or strip Sec-CH-UA).
-  ses.setUserAgent(CHROME_UA);
+  // Keep Electron's native untouched UA on Google sessions; use clean Chrome UA on other sessions.
+  ses.setUserAgent(getUserAgentForPartition(partition));
 
   ses.setPermissionRequestHandler((_wc, permission, callback) => {
     if (permission === 'notifications') {
@@ -791,7 +799,7 @@ function openPopupWindow(url: string, partition: string): void {
       sandbox: true,
     },
   });
-  popup.webContents.setUserAgent(CHROME_UA);
+  popup.webContents.setUserAgent(getUserAgentForPartition(partition));
   popup.webContents.on('will-navigate', (event, targetUrl) => {
     if (!isAllowedWebUrl(targetUrl)) {
       event.preventDefault();
@@ -934,7 +942,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
   view.setBackgroundColor('#0c0f14');
   const wc = view.webContents;
-  wc.setUserAgent(CHROME_UA);
+  wc.setUserAgent(getUserAgentForPartition(service.sessionPartition));
   wc.setAudioMuted(service.muted);
   wc.setZoomFactor(service.zoomFactor || 1);
   attachRemoteFilePicker(wc, service);
@@ -1001,7 +1009,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
   });
 
   wc.on('did-create-window', (childWin) => {
-    childWin.webContents.setUserAgent(CHROME_UA);
+    childWin.webContents.setUserAgent(getUserAgentForPartition(service.sessionPartition));
     childWin.webContents.on('will-navigate', (event, targetUrl) => {
       if (targetUrl !== 'about:blank' && !isAllowedWebUrl(targetUrl)) {
         event.preventDefault();
