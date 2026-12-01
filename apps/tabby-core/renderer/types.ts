@@ -1,4 +1,5 @@
 import type {
+  AppUpdateStatus,
   ServerSyncStatus,
   ServiceInstance,
   ServiceRuntimeStatus,
@@ -50,12 +51,17 @@ export interface TabbyBridgeAPI {
   refreshAllIcons: () => Promise<{ ok: boolean; count: number; state: TabbyWorkspaceState }>;
   sleepInactiveTabs: () => Promise<{ ok: boolean; slept: number }>;
   setStartOnLogin: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean }>;
+  updateGetStatus: () => Promise<AppUpdateStatus>;
+  updateCheck: () => Promise<AppUpdateStatus>;
+  updateDownloadAndInstall: () => Promise<{ ok: boolean }>;
+  updateOpenReleases: () => Promise<{ ok: boolean }>;
   onRuntimeUpdate: (cb: (status: ServiceRuntimeStatus) => void) => () => void;
   onDownloadComplete: (cb: (info: { fileName: string; path: string }) => void) => () => void;
   onShortcut: (cb: (shortcut: string) => void) => () => void;
   onOpenEditService: (cb: (serviceId: string) => void) => () => void;
   onStateUpdated: (cb: (state: TabbyWorkspaceState) => void) => () => void;
   onSyncStatus: (cb: (status: ServerSyncStatus) => void) => () => void;
+  onUpdateStatus: (cb: (status: AppUpdateStatus) => void) => () => void;
 }
 
 declare global {

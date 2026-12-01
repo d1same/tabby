@@ -82,6 +82,17 @@ export interface ServerSyncStatus {
   lastError: string | null;
 }
 
+export interface AppUpdateStatus {
+  currentVersion: string;
+  latestVersion: string | null;
+  status: 'idle' | 'checking' | 'available' | 'up-to-date' | 'downloading' | 'installing' | 'error';
+  progress: number;
+  releaseUrl: string | null;
+  error: string | null;
+  isPortable: boolean;
+  isDocker: boolean;
+}
+
 export interface ServiceRuntimeStatus {
   serviceId: string;
   loaded: boolean;

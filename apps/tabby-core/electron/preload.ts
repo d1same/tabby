@@ -27,6 +27,10 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
   refreshAllIcons: () => ipcRenderer.invoke('tabby:refresh-all-icons'),
   sleepInactiveTabs: () => ipcRenderer.invoke('tabby:sleep-inactive-tabs'),
   setStartOnLogin: (enabled: boolean) => ipcRenderer.invoke('tabby:set-start-on-login', enabled),
+  updateGetStatus: () => ipcRenderer.invoke('tabby:update-get-status'),
+  updateCheck: () => ipcRenderer.invoke('tabby:update-check'),
+  updateDownloadAndInstall: () => ipcRenderer.invoke('tabby:update-download-and-install'),
+  updateOpenReleases: () => ipcRenderer.invoke('tabby:update-open-releases'),
   onRuntimeUpdate: (cb: (status: unknown) => void) => {
     const handler = (_e: unknown, status: unknown) => cb(status);
     ipcRenderer.on('tabby:runtime-update', handler);
@@ -56,5 +60,10 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     const handler = (_e: unknown, status: unknown) => cb(status);
     ipcRenderer.on('tabby:sync-status', handler);
     return () => ipcRenderer.removeListener('tabby:sync-status', handler);
+  },
+  onUpdateStatus: (cb: (status: unknown) => void) => {
+    const handler = (_e: unknown, status: unknown) => cb(status);
+    ipcRenderer.on('tabby:update-status', handler);
+    return () => ipcRenderer.removeListener('tabby:update-status', handler);
   },
 });

@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,10 +15,17 @@ import {
   nativeImage,
   safeStorage,
   session,
+  shell,
   Menu,
   type Rectangle,
 } from 'electron';
-import type { ServerSyncStatus, ServiceInstance, ServiceRuntimeStatus, TabbyWorkspaceState } from '@tabby/shared';
+import type {
+  AppUpdateStatus,
+  ServerSyncStatus,
+  ServiceInstance,
+  ServiceRuntimeStatus,
+  TabbyWorkspaceState,
+} from '@tabby/shared';
 
 const IS_DOCKER = process.env.TABBY_DOCKER === '1';
 const DATA_DIR =
@@ -2422,6 +2431,343 @@ function isPrivateLanHost(rawUrl: string): boolean {
   }
 }
 
+// ─── Built-in SHA-512 Verified Auto-Updater (GitHub Releases) ────────────────
+const GITHUB_RELEASES_BASE = 'https://github.com/d1same/tabby/releases';
+const RELEASES_PAGE_URL = `${GITHUB_RELEASES_BASE}/latest`;
+const LATEST_YML_URL = `${GITHUB_RELEASES_BASE}/latest/download/latest.yml`;
+const IS_PORTABLE = Boolean(process.env.PORTABLE_EXECUTABLE_FILE);
+const MAX_UPDATE_BYTES = 512 * 1024 * 1024; // 512 MB safety cap
+
+interface ParsedUpdateManifest {
+  version: string;
+  fileName: string;
+  sha512: string;
+  downloadUrl: string;
+}
+
+let updateStatus: AppUpdateStatus = {
+  currentVersion: app.getVersion(),
+  latestVersion: null,
+  status: 'idle',
+  progress: 0,
+  releaseUrl: RELEASES_PAGE_URL,
+  error: null,
+  isPortable: IS_PORTABLE,
+  isDocker: IS_DOCKER,
+};
+let pendingUpdateMeta: ParsedUpdateManifest | null = null;
+let updateCheckInFlight = false;
+let updateDownloadInFlight = false;
+let updateInitialTimer: NodeJS.Timeout | null = null;
+let updatePollTimer: NodeJS.Timeout | null = null;
+
+function emitUpdateStatus(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('tabby:update-status', { ...updateStatus });
+  }
+}
+
+function setUpdateStatus(patch: Partial<AppUpdateStatus>): AppUpdateStatus {
+  updateStatus = { ...updateStatus, ...patch };
+  emitUpdateStatus();
+  return { ...updateStatus };
+}
+
+function isTrustedGitHubHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'github.com' || host.endsWith('.githubusercontent.com');
+  } catch {
+    return false;
+  }
+}
+
+function isNewerSemver(latest: string, current: string): boolean {
+  const parse = (v: string): [number, number, number, string] | null => {
+    const cleaned = v.trim().replace(/^v/i, '');
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(cleaned);
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] || ''];
+  };
+  const a = parse(latest);
+  const b = parse(current);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  // Stable release beats prerelease of the same major.minor.patch
+  if (!a[3] && b[3]) return true;
+  return false;
+}
+
+function parseLatestYml(yamlText: string): ParsedUpdateManifest | null {
+  const readScalar = (key: string): string | null => {
+    const re = new RegExp(`^${key}:\\s*['"]?([^'"\\r\\n]+)['"]?\\s*$`, 'm');
+    const match = re.exec(yamlText);
+    return match ? match[1].trim() : null;
+  };
+  const version = readScalar('version');
+  const fileName = readScalar('path');
+  const sha512 = readScalar('sha512');
+  if (!version || !fileName || !sha512) return null;
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) return null;
+  if (!/^[A-Za-z0-9._-]+\.exe$/.test(fileName)) return null;
+  if (!/^[A-Za-z0-9+/=]{86,92}$/.test(sha512)) return null;
+  if (Buffer.from(sha512, 'base64').length !== 64) return null;
+
+  return {
+    version,
+    fileName,
+    sha512,
+    downloadUrl: `${GITHUB_RELEASES_BASE}/download/v${encodeURIComponent(version)}/${encodeURIComponent(fileName)}`,
+  };
+}
+
+async function checkForAppUpdates(silent = false): Promise<AppUpdateStatus> {
+  if (IS_DOCKER) {
+    return setUpdateStatus({
+      currentVersion: app.getVersion(),
+      status: 'up-to-date',
+      error: null,
+      isDocker: true,
+    });
+  }
+  if (updateCheckInFlight || updateDownloadInFlight) {
+    return { ...updateStatus };
+  }
+
+  updateCheckInFlight = true;
+  if (!silent) {
+    setUpdateStatus({ status: 'checking', error: null, progress: 0 });
+  }
+
+  try {
+    const res = await fetch(LATEST_YML_URL, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        'User-Agent': `Tabby-Desktop/${app.getVersion()}`,
+        'Cache-Control': 'no-cache',
+      },
+    });
+
+    if (res.status === 404) {
+      pendingUpdateMeta = null;
+      if (silent) {
+        return setUpdateStatus({ status: 'idle', error: null });
+      }
+      return setUpdateStatus({
+        status: 'error',
+        error: 'No public update manifest found yet. Make sure the GitHub repo is Public and a v* release is published.',
+      });
+    }
+
+    if (!res.ok) {
+      throw new Error(`Update server responded with HTTP ${res.status}`);
+    }
+    if (!isTrustedGitHubHttpsUrl(res.url || LATEST_YML_URL)) {
+      throw new Error('Blocked update manifest from untrusted host');
+    }
+
+    const yamlText = await res.text();
+    const manifest = parseLatestYml(yamlText);
+    if (!manifest) {
+      throw new Error('Invalid update manifest (missing version, installer filename, or SHA-512)');
+    }
+
+    const current = app.getVersion();
+    const tagReleaseUrl = `${GITHUB_RELEASES_BASE}/tag/v${encodeURIComponent(manifest.version)}`;
+
+    if (isNewerSemver(manifest.version, current)) {
+      pendingUpdateMeta = manifest;
+      return setUpdateStatus({
+        currentVersion: current,
+        latestVersion: manifest.version,
+        status: 'available',
+        progress: 0,
+        releaseUrl: tagReleaseUrl,
+        error: null,
+      });
+    }
+
+    pendingUpdateMeta = null;
+    return setUpdateStatus({
+      currentVersion: current,
+      latestVersion: manifest.version,
+      status: 'up-to-date',
+      progress: 0,
+      releaseUrl: tagReleaseUrl,
+      error: null,
+    });
+  } catch (err) {
+    if (silent) {
+      return setUpdateStatus({ status: 'idle', error: null });
+    }
+    return setUpdateStatus({
+      status: 'error',
+      error: err instanceof Error ? err.message : 'Unable to check for updates',
+    });
+  } finally {
+    updateCheckInFlight = false;
+  }
+}
+
+async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
+  if (IS_DOCKER || IS_PORTABLE || process.platform !== 'win32') {
+    setUpdateStatus({
+      status: 'error',
+      error: IS_PORTABLE
+        ? 'Portable builds cannot self-replace while running. Click Open Release Page to download the latest Portable .exe.'
+        : '1-click installer updates are available on Windows installed builds.',
+    });
+    return { ok: false };
+  }
+  if (updateDownloadInFlight) return { ok: false };
+
+  if (!pendingUpdateMeta) {
+    await checkForAppUpdates(false);
+  }
+  const meta = pendingUpdateMeta;
+  if (!meta) return { ok: false };
+
+  updateDownloadInFlight = true;
+  const destPath = path.join(
+    os.tmpdir(),
+    `tabby-update-${meta.version.replace(/[^0-9A-Za-z._-]/g, '_')}-${crypto.randomBytes(6).toString('hex')}.exe`
+  );
+
+  setUpdateStatus({ status: 'downloading', progress: 0, error: null });
+
+  try {
+    const res = await fetch(meta.downloadUrl, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(10 * 60 * 1000),
+      headers: { 'User-Agent': `Tabby-Desktop/${app.getVersion()}` },
+    });
+
+    if (!res.ok || !res.body) {
+      throw new Error(`Failed to download update (HTTP ${res.status})`);
+    }
+    if (!isTrustedGitHubHttpsUrl(res.url || meta.downloadUrl)) {
+      throw new Error('Blocked update binary from untrusted host');
+    }
+
+    const totalBytes = Number(res.headers.get('content-length') || 0);
+    if (totalBytes > MAX_UPDATE_BYTES) {
+      throw new Error('Update binary exceeds maximum allowed size');
+    }
+
+    const hash = crypto.createHash('sha512');
+    const outStream = fs.createWriteStream(destPath, { mode: 0o700 });
+    let downloadedBytes = 0;
+    let lastPercent = -1;
+
+    try {
+      const reader = res.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+
+        downloadedBytes += value.byteLength;
+        if (downloadedBytes > MAX_UPDATE_BYTES) {
+          throw new Error('Update binary exceeded maximum allowed size');
+        }
+
+        hash.update(value);
+        if (!outStream.write(value)) {
+          await new Promise<void>((resolve, reject) => {
+            outStream.once('drain', resolve);
+            outStream.once('error', reject);
+          });
+        }
+
+        if (totalBytes > 0) {
+          const pct = Math.min(99, Math.floor((downloadedBytes / totalBytes) * 100));
+          if (pct !== lastPercent) {
+            lastPercent = pct;
+            setUpdateStatus({ status: 'downloading', progress: pct });
+          }
+        }
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        outStream.end(() => resolve());
+        outStream.once('error', reject);
+      });
+    } catch (streamErr) {
+      outStream.destroy();
+      throw streamErr;
+    }
+
+    const actualDigest = hash.digest();
+    const expectedDigest = Buffer.from(meta.sha512, 'base64');
+    if (
+      actualDigest.length !== expectedDigest.length ||
+      !crypto.timingSafeEqual(actualDigest, expectedDigest)
+    ) {
+      throw new Error('SHA-512 integrity check failed — download was discarded for your security.');
+    }
+
+    setUpdateStatus({ status: 'installing', progress: 100, error: null });
+
+    const installer = spawn(destPath, [], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    installer.unref();
+
+    setTimeout(() => {
+      isQuitting = true;
+      app.quit();
+    }, 450);
+
+    return { ok: true };
+  } catch (err) {
+    try {
+      fs.rmSync(destPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    setUpdateStatus({
+      status: 'error',
+      progress: 0,
+      error: err instanceof Error ? err.message : 'Update download failed',
+    });
+    return { ok: false };
+  } finally {
+    updateDownloadInFlight = false;
+  }
+}
+
+ipcMain.handle('tabby:update-get-status', (event) => {
+  assertMainWindowSender(event);
+  return { ...updateStatus, currentVersion: app.getVersion() };
+});
+
+ipcMain.handle('tabby:update-check', async (event) => {
+  assertMainWindowSender(event);
+  return checkForAppUpdates(false);
+});
+
+ipcMain.handle('tabby:update-download-and-install', async (event) => {
+  assertMainWindowSender(event);
+  return downloadAndInstallUpdate();
+});
+
+ipcMain.handle('tabby:update-open-releases', async (event) => {
+  assertMainWindowSender(event);
+  const target = updateStatus.releaseUrl || RELEASES_PAGE_URL;
+  if (target.startsWith(`${GITHUB_RELEASES_BASE}`)) {
+    await shell.openExternal(target);
+    return { ok: true };
+  }
+  await shell.openExternal(RELEASES_PAGE_URL);
+  return { ok: true };
+});
+
 // Allow self-signed TLS certificates ONLY for private LAN self-hosted services (e.g. Home Assistant, Unraid, Proxmox)
 app.on('certificate-error', (event, _wc, url, _error, _cert, callback) => {
   if (isPrivateLanHost(url)) {
@@ -2440,6 +2786,8 @@ app.on('before-quit', () => {
   isQuitting = true;
   if (syncPollTimer) clearInterval(syncPollTimer);
   if (syncPushTimer) clearTimeout(syncPushTimer);
+  if (updateInitialTimer) clearTimeout(updateInitialTimer);
+  if (updatePollTimer) clearInterval(updatePollTimer);
 });
 
 app.on('will-quit', () => {
@@ -2452,6 +2800,12 @@ app.whenReady().then(async () => {
   await createMainWindow();
   startSyncAndWatchers();
   if (!IS_DOCKER) {
+    updateInitialTimer = setTimeout(() => {
+      void checkForAppUpdates(true);
+    }, 15_000);
+    updatePollTimer = setInterval(() => {
+      void checkForAppUpdates(true);
+    }, 6 * 60 * 60 * 1000);
     try {
       globalShortcut.register('Alt+Shift+T', () => {
         if (mainWindow?.isVisible() && mainWindow.isFocused()) {

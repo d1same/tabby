@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { ServerSyncStatus, ServiceInstance, ServiceRuntimeStatus, TabbyWorkspaceState } from '@tabby/shared';
+import type {
+  AppUpdateStatus,
+  ServerSyncStatus,
+  ServiceInstance,
+  ServiceRuntimeStatus,
+  TabbyWorkspaceState,
+} from '@tabby/shared';
 import './types';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
@@ -17,10 +23,22 @@ const DEFAULT_SYNC_STATUS: ServerSyncStatus = {
   lastError: null,
 };
 
+const DEFAULT_UPDATE_STATUS: AppUpdateStatus = {
+  currentVersion: '1.1.0',
+  latestVersion: null,
+  status: 'idle',
+  progress: 0,
+  releaseUrl: null,
+  error: null,
+  isPortable: false,
+  isDocker: false,
+};
+
 export const App: React.FC = () => {
   const [state, setState] = useState<TabbyWorkspaceState | null>(null);
   const [runtimeMap, setRuntimeMap] = useState<Record<string, ServiceRuntimeStatus>>({});
   const [syncStatus, setSyncStatus] = useState<ServerSyncStatus>(DEFAULT_SYNC_STATUS);
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>(DEFAULT_UPDATE_STATUS);
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingService, setEditingService] = useState<ServiceInstance | null>(null);
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
@@ -30,6 +48,7 @@ export const App: React.FC = () => {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const stateRef = useRef<TabbyWorkspaceState | null>(null);
+  const toastedUpdateVersionRef = useRef<string | null>(null);
   stateRef.current = state;
 
   const showToast = useCallback((msg: string) => {
@@ -95,6 +114,7 @@ export const App: React.FC = () => {
     if (!window.tabbyAPI) return;
     window.tabbyAPI.getState().then((loaded) => setState(loaded));
     window.tabbyAPI.syncGetStatus().then((st) => setSyncStatus(st)).catch(() => {});
+    window.tabbyAPI.updateGetStatus().then((st) => setUpdateStatus(st)).catch(() => {});
     window.tabbyAPI.getRuntimeStatuses().then((list) => {
       const map: Record<string, ServiceRuntimeStatus> = {};
       for (const item of list) map[item.serviceId] = item;
@@ -143,6 +163,18 @@ export const App: React.FC = () => {
       setSyncStatus(nextSync);
     });
 
+    const offUpdateStatus = window.tabbyAPI.onUpdateStatus((nextUpdate) => {
+      setUpdateStatus(nextUpdate);
+      if (
+        nextUpdate.status === 'available' &&
+        nextUpdate.latestVersion &&
+        toastedUpdateVersionRef.current !== nextUpdate.latestVersion
+      ) {
+        toastedUpdateVersionRef.current = nextUpdate.latestVersion;
+        showToast(`Tabby v${nextUpdate.latestVersion} is available — open Settings to update`);
+      }
+    });
+
     return () => {
       offRuntime();
       offDownload();
@@ -150,6 +182,7 @@ export const App: React.FC = () => {
       offEdit();
       offStateUpdated();
       offSyncStatus();
+      offUpdateStatus();
     };
   }, [showToast, switchServiceByShortcut]);
 
@@ -256,6 +289,7 @@ export const App: React.FC = () => {
         collapsed={state.sidebarCollapsed}
         dndEnabled={state.dndEnabled}
         syncConnected={syncStatus.connected}
+        updateAvailable={updateStatus.status === 'available'}
         onToggleCollapse={() => persistState({ ...state, sidebarCollapsed: !state.sidebarCollapsed })}
         onSelectWorkspace={(wsId) => persistState({ ...state, activeWorkspaceId: wsId })}
         onSelectService={handleSelectService}
@@ -332,10 +366,12 @@ export const App: React.FC = () => {
           initialTab={settingsTab}
           state={state}
           syncStatus={syncStatus}
+          updateStatus={updateStatus}
           onClose={() => setSettingsTab(null)}
           onUpdateState={persistState}
           onSyncStateReplaced={(next) => setState(next)}
           onSyncStatusUpdated={(st) => setSyncStatus(st)}
+          onUpdateStatusChanged={(st) => setUpdateStatus(st)}
           onToast={showToast}
         />
       )}

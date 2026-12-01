@@ -1,6 +1,15 @@
 import React, { useState } from 'react';
-import type { ServerSyncStatus, TabbyWorkspaceState } from '@tabby/shared';
-import { CloseIcon, CloudCheckIcon, CloudIcon, MoonIcon, RefreshIcon, SettingsIcon } from './UiIcons';
+import type { AppUpdateStatus, ServerSyncStatus, TabbyWorkspaceState } from '@tabby/shared';
+import {
+  CloseIcon,
+  CloudCheckIcon,
+  CloudIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  MoonIcon,
+  RefreshIcon,
+  SettingsIcon,
+} from './UiIcons';
 
 export type SettingsTab = 'general' | 'sync' | 'shortcuts';
 
@@ -8,10 +17,12 @@ interface Props {
   initialTab?: SettingsTab;
   state: TabbyWorkspaceState;
   syncStatus: ServerSyncStatus;
+  updateStatus: AppUpdateStatus;
   onClose: () => void;
   onUpdateState: (next: TabbyWorkspaceState) => void;
   onSyncStateReplaced: (next: TabbyWorkspaceState) => void;
   onSyncStatusUpdated: (status: ServerSyncStatus) => void;
+  onUpdateStatusChanged: (status: AppUpdateStatus) => void;
   onToast: (msg: string) => void;
 }
 
@@ -30,10 +41,12 @@ export const SettingsModal: React.FC<Props> = ({
   initialTab = 'general',
   state,
   syncStatus,
+  updateStatus,
   onClose,
   onUpdateState,
   onSyncStateReplaced,
   onSyncStatusUpdated,
+  onUpdateStatusChanged,
   onToast,
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -72,6 +85,28 @@ export const SettingsModal: React.FC<Props> = ({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleCheckUpdates = async () => {
+    try {
+      const next = await window.tabbyAPI.updateCheck();
+      onUpdateStatusChanged(next);
+      if (next.status === 'available' && next.latestVersion) {
+        onToast(`Tabby v${next.latestVersion} is available!`);
+      } else if (next.status === 'up-to-date') {
+        onToast(`You're on the latest version (v${next.currentVersion})`);
+      }
+    } catch {
+      onToast('Could not check for updates');
+    }
+  };
+
+  const handleDownloadAndInstall = async () => {
+    await window.tabbyAPI.updateDownloadAndInstall();
+  };
+
+  const handleOpenReleases = async () => {
+    await window.tabbyAPI.updateOpenReleases();
   };
 
   const handleConnect = async (e: React.FormEvent) => {
@@ -135,6 +170,35 @@ export const SettingsModal: React.FC<Props> = ({
       setSyncError(err instanceof Error ? err.message : 'Disconnect failed');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const isCheckingOrBusy =
+    updateStatus.status === 'checking' ||
+    updateStatus.status === 'downloading' ||
+    updateStatus.status === 'installing';
+
+  const getUpdateSummary = (): string => {
+    if (updateStatus.isDocker) {
+      return 'Running in Docker — update by pulling the latest container image in Unraid.';
+    }
+    switch (updateStatus.status) {
+      case 'checking':
+        return 'Checking GitHub Releases for a newer version…';
+      case 'available':
+        return updateStatus.isPortable
+          ? `Tabby v${updateStatus.latestVersion} is available. Download the new Portable .exe from GitHub Releases.`
+          : `Tabby v${updateStatus.latestVersion} is ready to download & install (SHA-512 verified; keeps all logins & settings).`;
+      case 'downloading':
+        return `Downloading Tabby v${updateStatus.latestVersion || ''} & verifying SHA-512 checksum…`;
+      case 'installing':
+        return 'Verified! Launching installer and closing Tabby…';
+      case 'up-to-date':
+        return `You're up to date with the latest release.`;
+      case 'error':
+        return updateStatus.error || 'Could not reach GitHub Releases.';
+      default:
+        return 'Tabby checks automatically on startup and every 6 hours.';
     }
   };
 
@@ -262,6 +326,63 @@ export const SettingsModal: React.FC<Props> = ({
                     <span>{busy ? 'Refreshing…' : 'Refresh Site Icons'}</span>
                   </button>
                 </div>
+              </div>
+
+              <div className="settings-divider" />
+
+              <div className={`update-card ${updateStatus.status === 'available' ? 'available' : ''}`}>
+                <div className="update-card-top">
+                  <div>
+                    <div className="setting-title">
+                      App Updates
+                      <span className="update-version-pill">v{updateStatus.currentVersion}</span>
+                      {updateStatus.status === 'available' && updateStatus.latestVersion && (
+                        <span className="update-version-pill">→ v{updateStatus.latestVersion}</span>
+                      )}
+                    </div>
+                    <div className="setting-desc">{getUpdateSummary()}</div>
+                  </div>
+                  {!updateStatus.isDocker && (
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      {updateStatus.status === 'available' && !updateStatus.isPortable && (
+                        <button
+                          className="btn btn-primary"
+                          disabled={isCheckingOrBusy}
+                          onClick={handleDownloadAndInstall}
+                        >
+                          <DownloadIcon size={14} />
+                          <span>Download &amp; Install</span>
+                        </button>
+                      )}
+                      {updateStatus.status === 'available' && updateStatus.isPortable && (
+                        <button className="btn btn-primary" onClick={handleOpenReleases}>
+                          <ExternalLinkIcon size={14} />
+                          <span>Open Release Page</span>
+                        </button>
+                      )}
+                      <button
+                        className="btn btn-secondary"
+                        disabled={isCheckingOrBusy}
+                        onClick={handleCheckUpdates}
+                      >
+                        <RefreshIcon size={14} className={updateStatus.status === 'checking' ? 'spin' : undefined} />
+                        <span>{updateStatus.status === 'checking' ? 'Checking…' : 'Check for Updates'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {(updateStatus.status === 'downloading' || updateStatus.status === 'installing') && (
+                  <div className="update-progress-wrap">
+                    <div className="update-progress-bar">
+                      <div className="update-progress-fill" style={{ width: `${updateStatus.progress}%` }} />
+                    </div>
+                    <div className="update-progress-label">
+                      <span>{updateStatus.status === 'installing' ? 'SHA-512 verified — starting installer…' : 'Downloading installer…'}</span>
+                      <span>{updateStatus.progress}%</span>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}

@@ -23,6 +23,7 @@ interface Props {
   collapsed: boolean;
   dndEnabled: boolean;
   syncConnected: boolean;
+  updateAvailable?: boolean;
   onToggleCollapse: () => void;
   onSelectWorkspace: (wsId: string) => void;
   onSelectService: (serviceId: string) => void;
@@ -52,6 +53,7 @@ export const Sidebar: React.FC<Props> = ({
   collapsed,
   dndEnabled,
   syncConnected,
+  updateAvailable = false,
   onToggleCollapse,
   onSelectWorkspace,
   onSelectService,
@@ -205,9 +207,16 @@ export const Sidebar: React.FC<Props> = ({
           {dndEnabled ? <BellOffIcon size={17} /> : <BellIcon size={17} />}
           <span>{dndEnabled ? 'DND Active' : 'Notifications'}</span>
         </button>
-        <button className="sidebar-action" onClick={onOpenSettings} title="Settings (Ctrl+,)">
-          <SettingsIcon size={17} />
-          <span>Settings</span>
+        <button
+          className={`sidebar-action ${updateAvailable ? 'has-update' : ''}`}
+          onClick={onOpenSettings}
+          title={updateAvailable ? 'Settings — Update Available!' : 'Settings (Ctrl+,)'}
+        >
+          <span className="sidebar-icon-badge-wrap">
+            <SettingsIcon size={17} />
+            {updateAvailable && <span className="update-dot" />}
+          </span>
+          <span>{updateAvailable ? 'Update Ready' : 'Settings'}</span>
         </button>
       </div>
     </aside>
