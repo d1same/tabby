@@ -13,6 +13,7 @@ import {
   globalShortcut,
   ipcMain,
   nativeImage,
+  powerMonitor,
   safeStorage,
   session,
   shell,
@@ -931,6 +932,48 @@ function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstan
   });
 }
 
+const TRANSIENT_NETWORK_ERRORS = new Set([
+  -2, // ERR_FAILED
+  -7, // ERR_TIMED_OUT
+  -21, // ERR_NETWORK_CHANGED
+  -100, // ERR_CONNECTION_CLOSED
+  -101, // ERR_CONNECTION_RESET
+  -105, // ERR_NAME_NOT_RESOLVED
+  -106, // ERR_INTERNET_DISCONNECTED
+  -109, // ERR_ADDRESS_UNREACHABLE
+  -118, // ERR_CONNECTION_TIMED_OUT
+  -137, // ERR_NAME_RESOLUTION_FAILED
+]);
+const RETRY_DELAYS_SEC = [3, 6, 12, 20, 30];
+const failedServiceUrls = new Map<string, string>();
+const serviceRetryTimers = new Map<string, NodeJS.Timeout>();
+const serviceRetryAttempts = new Map<string, number>();
+
+function clearServiceRetry(serviceId: string): void {
+  const timer = serviceRetryTimers.get(serviceId);
+  if (timer) {
+    clearTimeout(timer);
+    serviceRetryTimers.delete(serviceId);
+  }
+}
+
+function reloadServiceView(service: ServiceInstance, wc: Electron.WebContents, ignoreCache = false): void {
+  if (wc.isDestroyed()) return;
+  clearServiceRetry(service.id);
+  const current = wc.getURL();
+  const failedUrl = failedServiceUrls.get(service.id);
+  if (!current || current.startsWith('data:') || current === 'about:blank') {
+    const target = failedUrl && isAllowedWebUrl(failedUrl) ? failedUrl : service.url;
+    if (isAllowedWebUrl(target)) {
+      serviceRetryAttempts.delete(service.id);
+      wc.loadURL(target, ignoreCache ? { extraHeaders: 'pragma: no-cache\n' } : undefined).catch(() => {});
+      return;
+    }
+  }
+  if (ignoreCache) wc.reloadIgnoringCache();
+  else wc.reload();
+}
+
 function ensureServiceView(service: ServiceInstance): WebContentsView {
   const existing = serviceViews.get(service.id);
   if (existing) return existing;
@@ -1059,8 +1102,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     }
     if ((mod && !input.alt && key === 'r') || key === 'f5') {
       event.preventDefault();
-      if (input.shift) wc.reloadIgnoringCache();
-      else wc.reload();
+      reloadServiceView(service, wc, input.shift);
     }
   });
 
@@ -1074,7 +1116,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     crashTimestamps.push(now);
     setTimeout(() => {
       if (!wc.isDestroyed()) {
-        wc.reload();
+        reloadServiceView(service, wc, false);
       }
     }, 1500);
   });
@@ -1112,9 +1154,37 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
   wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame || errorCode === -3) return; // -3 is ERR_ABORTED (normal redirect)
+    if (validatedURL && validatedURL.startsWith('data:')) return;
+
     const s = getOrCreateRuntimeStatus(service);
     s.loading = false;
     emitRuntimeStatus(service.id);
+
+    const targetUrl = validatedURL && isAllowedWebUrl(validatedURL) ? validatedURL : service.url;
+    failedServiceUrls.set(service.id, targetUrl);
+    clearServiceRetry(service.id);
+
+    // Automatically retry transient DNS/network blips (e.g. startup before Wi-Fi/VPN connects, wake from sleep)
+    let autoRetryNote = '';
+    if (TRANSIENT_NETWORK_ERRORS.has(errorCode)) {
+      const attempt = serviceRetryAttempts.get(service.id) ?? 0;
+      if (attempt < RETRY_DELAYS_SEC.length) {
+        const delaySec = RETRY_DELAYS_SEC[attempt];
+        serviceRetryAttempts.set(service.id, attempt + 1);
+        autoRetryNote = `Automatically retrying in ${delaySec}s… (attempt ${attempt + 1} of ${RETRY_DELAYS_SEC.length})`;
+        const timer = setTimeout(() => {
+          serviceRetryTimers.delete(service.id);
+          if (wc.isDestroyed()) return;
+          const cur = wc.getURL();
+          if (!cur || cur.startsWith('data:') || cur === 'about:blank') {
+            if (isAllowedWebUrl(targetUrl)) {
+              wc.loadURL(targetUrl).catch(() => {});
+            }
+          }
+        }, delaySec * 1000);
+        serviceRetryTimers.set(service.id, timer);
+      }
+    }
 
     const esc = (str: string) =>
       str
@@ -1123,26 +1193,35 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
 
-    const safeUrl = esc(validatedURL || service.url);
+    const safeUrl = esc(targetUrl);
     const safeErr = esc(`${errorDescription || 'LOAD_FAILED'} (${errorCode})`);
-    const isLocalMdns = /\.local\b/i.test(validatedURL || service.url);
-    const hint = isLocalMdns
-      ? 'mDNS (.local) hostnames do not resolve inside Docker bridge networking. Click "Edit App" in the top bar and enter your LAN IP (e.g. http://192.168.1.x:8123) or your Pangolin HTTPS URL.'
-      : 'Check that this URL is reachable from your Docker host, or click "Edit App" in the top bar to update the address.';
+    const isLocalMdns = /\.local\b/i.test(targetUrl);
+    const hint = IS_DOCKER
+      ? isLocalMdns
+        ? 'mDNS (.local) hostnames do not resolve inside Docker bridge networking. Right-click this app in the sidebar → Edit App and enter your LAN IP (e.g. http://192.168.1.x:8123) or HTTPS URL.'
+        : 'Check that your Docker container has working internet & DNS resolution (e.g. container DNS settings), or right-click this app in the sidebar → Edit App to verify the URL.'
+      : 'Check your internet connection, VPN, or DNS settings. You can click Retry Now below, press Ctrl+R, or right-click the app in the sidebar → Edit App.';
 
     const html = `<!doctype html><html><head><meta charset="utf-8"><style>
       body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0c0f14;color:#eef2f7;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}
-      .card{max-width:520px;background:#141922;border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:26px}
-      h1{font-size:18px;margin:0 0 8px}
+      .card{max-width:520px;width:100%;background:#141922;border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:26px}
+      h1{font-size:18px;margin:0 0 10px}
       p{font-size:13.5px;color:#9aa6b8;line-height:1.5;margin:0 0 12px}
       code{display:block;background:#0c0f14;border:1px solid rgba(255,255,255,.1);border-radius:8px;padding:9px 11px;font-size:12px;color:#f59e0b;word-break:break-all;margin-bottom:12px}
       .err{color:#f87171;font-size:12px;font-family:monospace;margin-bottom:14px}
+      .actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px}
+      .retry-btn{display:inline-flex;align-items:center;gap:6px;background:#f59e0b;color:#111317;text-decoration:none;font-weight:600;font-size:13px;padding:9px 16px;border-radius:8px}
+      .retry-btn:hover{background:#fbbf24}
+      .retry-note{font-size:12px;color:#9aa6b8}
     </style></head><body><div class="card">
       <h1>Could not load ${esc(service.name)}</h1>
       <code>${safeUrl}</code>
       <div class="err">${safeErr}</div>
       <p>${esc(hint)}</p>
-      <p>Use the <strong>↻ Reload</strong> or <strong>Edit App</strong> button in the top bar to retry.</p>
+      <div class="actions">
+        <a class="retry-btn" href="${safeUrl}">↻ Retry Now</a>
+        ${autoRetryNote ? `<span class="retry-note">${esc(autoRetryNote)}</span>` : ''}
+      </div>
     </div></body></html>`;
 
     wc.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
@@ -1165,6 +1244,11 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
   wc.on('did-finish-load', () => {
     const currentUrl = wc.getURL();
+    if (currentUrl && isAllowedWebUrl(currentUrl)) {
+      failedServiceUrls.delete(service.id);
+      serviceRetryAttempts.delete(service.id);
+      clearServiceRetry(service.id);
+    }
     if (!currentUrl || isGoogleAuthUrl(currentUrl)) return;
     const currentSvc = workspaceState.services.find((item) => item.id === service.id);
     if (!currentSvc || (currentSvc.iconKey !== 'globe' && currentSvc.presetId !== 'custom')) return;
@@ -1241,8 +1325,8 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       { type: 'separator' },
       { label: 'Back', enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() },
       { label: 'Forward', enabled: wc.navigationHistory.canGoForward(), click: () => wc.navigationHistory.goForward() },
-      { label: 'Reload', click: () => wc.reload() },
-      { label: 'Hard Reload (Clear Cache)', click: () => wc.reloadIgnoringCache() },
+      { label: 'Reload', click: () => reloadServiceView(service, wc, false) },
+      { label: 'Hard Reload (Clear Cache)', click: () => reloadServiceView(service, wc, true) },
       {
         label: 'Fix Stuck App (Reset Workers & Cache — Keeps Login)',
         click: async () => {
@@ -1252,7 +1336,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
           } catch {
             // ignore partial clear failures
           }
-          if (!wc.isDestroyed()) wc.reloadIgnoringCache();
+          if (!wc.isDestroyed()) reloadServiceView(service, wc, true);
         },
       },
       { label: 'Inspect Element', click: () => wc.inspectElement(params.x, params.y) }
@@ -1305,6 +1389,9 @@ function activateService(serviceId: string | null): void {
 }
 
 function destroyServiceView(serviceId: string): void {
+  clearServiceRetry(serviceId);
+  failedServiceUrls.delete(serviceId);
+  serviceRetryAttempts.delete(serviceId);
   const view = serviceViews.get(serviceId);
   if (!view) return;
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.contentView.children.includes(view)) {
@@ -1645,10 +1732,10 @@ ipcMain.handle(
 
     switch (action) {
       case 'reload':
-        wc.reload();
+        reloadServiceView(svc, wc, false);
         break;
       case 'hard-reload':
-        wc.reloadIgnoringCache();
+        reloadServiceView(svc, wc, true);
         break;
       case 'back':
         if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
@@ -1748,12 +1835,12 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
     {
       label: 'Reload',
       accelerator: 'CmdOrCtrl+R',
-      click: () => getOrCreateWc().reload(),
+      click: () => reloadServiceView(svc, getOrCreateWc(), false),
     },
     {
       label: 'Hard Reload (Clear Cache)',
       accelerator: 'CmdOrCtrl+Shift+R',
-      click: () => getOrCreateWc().reloadIgnoringCache(),
+      click: () => reloadServiceView(svc, getOrCreateWc(), true),
     },
     {
       label: 'Fix Stuck App (Reset Workers & Cache — Keeps Login)',
@@ -1765,7 +1852,7 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
         } catch {
           // ignore partial clear failures
         }
-        if (!wc.isDestroyed()) wc.reloadIgnoringCache();
+        if (!wc.isDestroyed()) reloadServiceView(svc, wc, true);
       },
     },
     {
@@ -2788,6 +2875,8 @@ app.on('before-quit', () => {
   if (syncPushTimer) clearTimeout(syncPushTimer);
   if (updateInitialTimer) clearTimeout(updateInitialTimer);
   if (updatePollTimer) clearInterval(updatePollTimer);
+  for (const timer of serviceRetryTimers.values()) clearTimeout(timer);
+  serviceRetryTimers.clear();
 });
 
 app.on('will-quit', () => {
@@ -2800,6 +2889,17 @@ app.whenReady().then(async () => {
   await createMainWindow();
   startSyncAndWatchers();
   if (!IS_DOCKER) {
+    powerMonitor.on('resume', () => {
+      // After PC wakes from sleep, give Wi-Fi/VPN ~2.5s to reconnect, then recover any errored tabs
+      setTimeout(() => {
+        for (const [serviceId, view] of serviceViews.entries()) {
+          if (failedServiceUrls.has(serviceId) && !view.webContents.isDestroyed()) {
+            const svc = workspaceState.services.find((s) => s.id === serviceId);
+            if (svc) reloadServiceView(svc, view.webContents, false);
+          }
+        }
+      }, 2500);
+    });
     updateInitialTimer = setTimeout(() => {
       void checkForAppUpdates(true);
     }, 15_000);
