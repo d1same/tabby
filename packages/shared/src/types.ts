@@ -67,6 +67,12 @@ export interface TabbyWorkspaceState {
   theme: 'dark' | 'light';
   /** Launch Tabby automatically on OS login (native desktop mode) */
   startOnLogin?: boolean;
+  /** Keep session-only cookies across app restarts (password vaults excluded for security) */
+  keepSessionCookies?: boolean;
+  /** Auto-sleep idle non-chat/non-mail tabs after N minutes (0 = disabled) */
+  autoSleepMinutes?: number;
+  /** Auto-clear clipboard after N seconds when copying from Bitwarden/Vaultwarden (0 = disabled) */
+  clipboardAutoClearSeconds?: number;
   /** Base URL of local tabby-gateway inside container (or remote gateway) */
   gatewayUrl?: string;
   /** ISO timestamp of last workspace modification (used for server sync) */

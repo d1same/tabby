@@ -15,6 +15,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -27,11 +31,22 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Cache npm, Electron, and electron-builder downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\AppData\Local\npm-cache
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+          key: win-electron-v2-${{ hashFiles('package.json', 'packages/shared/package.json', 'apps/tabby-core/package.json') }}
+          restore-keys: |
+            win-electron-v2-
+
       - name: Install Windows dependencies (with native win/x64 optional binaries)
         shell: pwsh
         run: |
           if (Test-Path package-lock.json) { Remove-Item -Force package-lock.json }
-          npm install --workspace=@tabby/shared --workspace=@tabby/core --include=optional --no-audit --no-fund
+          npm install --workspace=@tabby/shared --workspace=@tabby/core --include=optional --prefer-offline --no-audit --no-fund
 
       - name: Build @tabby/shared and standalone Windows Tabby.exe (Installer + Portable)
         run: |

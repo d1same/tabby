@@ -1,6 +1,6 @@
 {
   "name": "@tabby/core",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "author": "d1same",
   "description": "Tabby — Fast, native personal workspace for WhatsApp, Telegram, Android SMS, Discord, Gmail, Calendar, X & Home Assistant",
   "main": "dist-electron/main.js",

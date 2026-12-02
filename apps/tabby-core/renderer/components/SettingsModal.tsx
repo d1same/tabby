@@ -313,6 +313,74 @@ export const SettingsModal: React.FC<Props> = ({
 
               <div className="setting-row">
                 <div>
+                  <div className="setting-title">Keep Session Cookies Across Restarts</div>
+                  <div className="setting-desc">
+                    Prevents apps &amp; portals from signing out on reboot. Password vaults (Bitwarden) stay excluded for security.
+                  </div>
+                </div>
+                <label className="toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={state.keepSessionCookies !== false}
+                    onChange={() =>
+                      onUpdateState({ ...state, keepSessionCookies: state.keepSessionCookies === false })
+                    }
+                  />
+                  <span className="toggle-track" />
+                </label>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div className="setting-title">Auto-Sleep Idle Tabs</div>
+                  <div className="setting-desc">
+                    Frees RAM on idle websites while keeping logins. Never sleeps chat or email apps.
+                  </div>
+                </div>
+                <div className="segmented-control">
+                  {[
+                    { value: 0, label: 'Off' },
+                    { value: 30, label: '30m' },
+                    { value: 60, label: '1h' },
+                    { value: 120, label: '2h' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.value}
+                      className={(state.autoSleepMinutes ?? 60) === opt.value ? 'active' : ''}
+                      onClick={() => onUpdateState({ ...state, autoSleepMinutes: opt.value })}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div className="setting-title">Auto-Clear Vault Clipboard (45s)</div>
+                  <div className="setting-desc">
+                    Clears passwords copied from Bitwarden / Vaultwarden after 45 seconds if unchanged.
+                  </div>
+                </div>
+                <label className="toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={(state.clipboardAutoClearSeconds ?? 45) > 0}
+                    onChange={() =>
+                      onUpdateState({
+                        ...state,
+                        clipboardAutoClearSeconds: (state.clipboardAutoClearSeconds ?? 45) > 0 ? 0 : 45,
+                      })
+                    }
+                  />
+                  <span className="toggle-track" />
+                </label>
+              </div>
+
+              <div className="settings-divider" />
+
+              <div className="setting-row">
+                <div>
                   <div className="setting-title">Memory &amp; Website Icons</div>
                   <div className="setting-desc">Free RAM by sleeping unused tabs (keeps logins) or re-fetch site favicons.</div>
                 </div>
@@ -475,6 +543,16 @@ export const SettingsModal: React.FC<Props> = ({
 
           {tab === 'shortcuts' && (
             <div className="shortcut-list">
+              <div className="passkey-tip-card">
+                <div className="setting-title">Bitwarden &amp; 1-Tap Passkeys on Windows 11</div>
+                <div className="setting-desc">
+                  Want 1-tap Windows Hello Passkeys across every app in Tabby without browser extensions? Install{' '}
+                  <strong>Bitwarden from the Microsoft Store</strong> → open Bitwarden{' '}
+                  <strong>Settings → App settings → Passkey provider → Manage in system settings</strong> and enable
+                  Bitwarden. You can also pin <strong>Bitwarden / Vaultwarden</strong> in your sidebar via{' '}
+                  <strong>+ Add App / Site</strong>.
+                </div>
+              </div>
               {SHORTCUT_ITEMS.map((item) => (
                 <div key={item.keys} className="shortcut-row">
                   <span className="shortcut-desc">{item.desc}</span>

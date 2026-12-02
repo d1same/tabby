@@ -15,6 +15,7 @@ import {
   nativeImage,
   powerMonitor,
   safeStorage,
+  screen,
   session,
   shell,
   Menu,
@@ -37,6 +38,7 @@ const CONFIG_DIR = path.join(DATA_DIR, 'config');
 const FILES_DIR = path.join(DATA_DIR, 'shared-files');
 const DOWNLOADS_DIR = IS_DOCKER ? path.join(FILES_DIR, 'Downloads') : app.getPath('downloads');
 const WORKSPACE_FILE = path.join(CONFIG_DIR, 'workspace.json');
+const WINDOW_STATE_FILE = path.join(CONFIG_DIR, 'window-state.json');
 const SYNC_CONFIG_FILE = path.join(CONFIG_DIR, 'sync.json');
 const INTERNAL_TOKEN_FILE = path.join(CONFIG_DIR, '.internal-token');
 const GATEWAY_INTERNAL_URL = process.env.TABBY_GATEWAY_INTERNAL_URL || 'http://127.0.0.1:8080';
@@ -327,14 +329,38 @@ function loadWorkspaceState(): TabbyWorkspaceState {
 
 let scheduleSyncPushHook: (() => void) | null = null;
 let lastWrittenWorkspaceUpdatedAt = '';
+let pendingDeferredSaveTimer: NodeJS.Timeout | null = null;
 
-function saveWorkspaceState(next: TabbyWorkspaceState, options?: { skipSyncPush?: boolean }): void {
+function flushDeferredWorkspaceSave(): void {
+  if (pendingDeferredSaveTimer) {
+    clearTimeout(pendingDeferredSaveTimer);
+    pendingDeferredSaveTimer = null;
+    writeWorkspaceFile(workspaceState);
+  }
+}
+
+function saveWorkspaceState(
+  next: TabbyWorkspaceState,
+  options?: { skipSyncPush?: boolean; deferDiskWrite?: boolean }
+): void {
   const stamped: TabbyWorkspaceState = options?.skipSyncPush
     ? next
     : { ...next, updatedAt: new Date().toISOString() };
   workspaceState = stamped;
   lastWrittenWorkspaceUpdatedAt = stamped.updatedAt || '';
-  writeWorkspaceFile(stamped);
+  if (options?.deferDiskWrite) {
+    if (pendingDeferredSaveTimer) clearTimeout(pendingDeferredSaveTimer);
+    pendingDeferredSaveTimer = setTimeout(() => {
+      pendingDeferredSaveTimer = null;
+      writeWorkspaceFile(workspaceState);
+    }, 450);
+  } else {
+    if (pendingDeferredSaveTimer) {
+      clearTimeout(pendingDeferredSaveTimer);
+      pendingDeferredSaveTimer = null;
+    }
+    writeWorkspaceFile(stamped);
+  }
   if (!options?.skipSyncPush && scheduleSyncPushHook) {
     scheduleSyncPushHook();
   }
@@ -342,6 +368,114 @@ function saveWorkspaceState(next: TabbyWorkspaceState, options?: { skipSyncPush?
 
 workspaceState = loadWorkspaceState();
 lastWrittenWorkspaceUpdatedAt = workspaceState.updatedAt || '';
+
+const serviceLastActiveAt = new Map<string, number>();
+
+// Security: Never promote session-only cookies for password managers / vaults so vault lock timeouts remain enforced
+const NEVER_PERSIST_SESSION_COOKIE_DOMAINS = [
+  'bitwarden.com',
+  'bitwarden.eu',
+  'vaultwarden',
+  '1password.com',
+  'lastpass.com',
+  'dashlane.com',
+  'proton.me',
+  'proton.ch',
+  'keepass',
+];
+
+function isVaultService(service: ServiceInstance | undefined | null): boolean {
+  if (!service) return false;
+  if (service.presetId === 'bitwarden' || service.iconKey === 'bitwarden') return true;
+  try {
+    const host = new URL(service.url).hostname.toLowerCase();
+    return host.includes('bitwarden') || host.includes('vaultwarden');
+  } catch {
+    return false;
+  }
+}
+
+function isVaultPartitionOrDomain(partition: string, cookieDomain?: string): boolean {
+  if (partition.toLowerCase().includes('bitwarden') || partition.toLowerCase().includes('vault')) {
+    return true;
+  }
+  if (workspaceState.services.some((s) => s.sessionPartition === partition && isVaultService(s))) {
+    return true;
+  }
+  if (cookieDomain) {
+    const clean = cookieDomain.replace(/^\./, '').toLowerCase();
+    return NEVER_PERSIST_SESSION_COOKIE_DOMAINS.some(
+      (blocked) => clean === blocked || clean.endsWith(`.${blocked}`) || clean.includes('vaultwarden')
+    );
+  }
+  return false;
+}
+
+const persistingCookieKeys = new Set<string>();
+const SESSION_COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+
+async function flushAllSessionStores(timeoutMs = 1800): Promise<void> {
+  const partitions = Array.from(configuredPartitions);
+  if (partitions.length === 0) return;
+  const tasks = partitions.map(async (partition) => {
+    try {
+      const ses = session.fromPartition(partition);
+      ses.flushStorageData();
+      await ses.cookies.flushStore();
+    } catch {
+      // ignore individual session flush errors on shutdown
+    }
+  });
+  await Promise.race([
+    Promise.allSettled(tasks),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+// Vault clipboard auto-clear: stores ONLY SHA-256 digest of copied secret (never plaintext in RAM)
+let vaultClipboardTimer: NodeJS.Timeout | null = null;
+let vaultClipboardHash: string | null = null;
+
+async function clearVaultClipboardIfUnchanged(): Promise<void> {
+  if (vaultClipboardTimer) {
+    clearTimeout(vaultClipboardTimer);
+    vaultClipboardTimer = null;
+  }
+  if (!vaultClipboardHash) return;
+  const expected = vaultClipboardHash;
+  vaultClipboardHash = null;
+  try {
+    const current = await Promise.resolve(clipboard.readText());
+    if (current) {
+      const currentHash = crypto.createHash('sha256').update(current).digest('hex');
+      if (currentHash === expected) {
+        clipboard.clear();
+      }
+    }
+  } catch {
+    // ignore clipboard read errors
+  }
+}
+
+function scheduleVaultClipboardClear(): void {
+  const clearSec = workspaceState.clipboardAutoClearSeconds ?? 45;
+  if (clearSec <= 0) return;
+  setTimeout(() => {
+    void (async () => {
+      try {
+        const text = await Promise.resolve(clipboard.readText());
+        if (!text) return;
+        if (vaultClipboardTimer) clearTimeout(vaultClipboardTimer);
+        vaultClipboardHash = crypto.createHash('sha256').update(text).digest('hex');
+        vaultClipboardTimer = setTimeout(() => {
+          void clearVaultClipboardIfUnchanged();
+        }, clearSec * 1000);
+      } catch {
+        // ignore clipboard read errors
+      }
+    })();
+  }, 150);
+}
 
 function uniqueDownloadPath(fileName: string): string {
   const safe = path.basename(fileName || 'download.bin').replace(/[\x00-\x1f<>:"/\\|?*]/g, '_');
@@ -364,9 +498,60 @@ function configurePartitionSession(partition: string): Electron.Session {
   // Keep Electron's native untouched UA on Google sessions; use clean Chrome UA on other sessions.
   ses.setUserAgent(getUserAgentForPartition(partition));
 
-  ses.setPermissionRequestHandler((_wc, permission, callback) => {
+  // Optional "Keep Session Cookies Across Restarts": promotes session-only cookies to 30-day persistent cookies
+  // while strictly preserving Secure/HttpOnly/SameSite/HostOnly invariants and excluding password vaults.
+  ses.cookies.on('changed', (_event, cookie, cause, removed) => {
+    if (workspaceState.keepSessionCookies === false) return;
+    if (removed || cause !== 'explicit' || !cookie.session || cookie.expirationDate) return;
+    if (!cookie.domain || !cookie.name) return;
+    if (isVaultPartitionOrDomain(partition, cookie.domain)) return;
+
+    const cleanDomain = cookie.domain.replace(/^\./, '');
+    if (!cleanDomain) return;
+    const dedupeKey = `${partition}|${cleanDomain}|${cookie.path || '/'}|${cookie.name}`;
+    if (persistingCookieKeys.has(dedupeKey)) return;
+    persistingCookieKeys.add(dedupeKey);
+
+    const protocol = cookie.secure ? 'https' : 'http';
+    const cookiePath = cookie.path || '/';
+    const cookieUrl = `${protocol}://${cleanDomain}${cookiePath.startsWith('/') ? cookiePath : `/${cookiePath}`}`;
+    const details: Electron.CookiesSetDetails = {
+      url: cookieUrl,
+      name: cookie.name,
+      value: cookie.value,
+      path: cookiePath,
+      secure: Boolean(cookie.secure),
+      httpOnly: Boolean(cookie.httpOnly),
+      sameSite: cookie.sameSite,
+      expirationDate: Math.floor(Date.now() / 1000) + SESSION_COOKIE_TTL_SECONDS,
+    };
+    // Preserve strict host-only scoping (never widen a host-only or __Host- cookie to subdomains)
+    if (!cookie.hostOnly && !cookie.name.startsWith('__Host-')) {
+      details.domain = cookie.domain;
+    }
+
+    ses.cookies
+      .set(details)
+      .catch(() => {
+        // ignore cookies rejected by browser prefix/SameSite rules
+      })
+      .finally(() => {
+        setTimeout(() => persistingCookieKeys.delete(dedupeKey), 2000);
+      });
+  });
+
+  ses.setPermissionRequestHandler((wc, permission, callback) => {
     if (permission === 'notifications') {
       callback(!workspaceState.dndEnabled);
+      return;
+    }
+    if (permission === 'clipboard-sanitized-write') {
+      const svcId = webContentsToServiceId.get(wc.id);
+      const svc = svcId ? workspaceState.services.find((s) => s.id === svcId) : undefined;
+      if (isVaultService(svc)) {
+        scheduleVaultClipboardClear();
+      }
+      callback(true);
       return;
     }
     const allowed = new Set([
@@ -380,11 +565,13 @@ function configurePartitionSession(partition: string): Electron.Session {
       'idle-detection',
       'speaker-selection',
       'openExternal',
+      'publickey-credentials-get',
+      'publickey-credentials-create',
     ]);
     callback(allowed.has(permission));
   });
 
-  // Enable feature detection for Passkeys / hardware FIDO2 security keys (hid/serial/usb) during Google Sign-In
+  // Enable feature detection for Passkeys / Windows Hello / hardware FIDO2 security keys (hid/serial/usb)
   ses.setPermissionCheckHandler((_wc, permission) => {
     if (permission === 'notifications') {
       return !workspaceState.dndEnabled;
@@ -402,6 +589,8 @@ function configurePartitionSession(partition: string): Electron.Session {
       'hid',
       'serial',
       'usb',
+      'publickey-credentials-get',
+      'publickey-credentials-create',
     ]);
     return allowedChecks.has(permission);
   });
@@ -510,6 +699,14 @@ function matchKnownBrandIconKey(rawUrl: string): string | null {
     if (host === 'linkedin.com' || host.endsWith('.linkedin.com')) return 'linkedin';
     if (host === 'netflix.com' || host.endsWith('.netflix.com')) return 'netflix';
     if (host === 'twitch.tv' || host.endsWith('.twitch.tv')) return 'twitch';
+    if (
+      host === 'bitwarden.com' ||
+      host.endsWith('.bitwarden.com') ||
+      host.endsWith('.bitwarden.eu') ||
+      host.includes('vaultwarden')
+    ) {
+      return 'bitwarden';
+    }
     return null;
   } catch {
     return null;
@@ -1103,6 +1300,10 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     if ((mod && !input.alt && key === 'r') || key === 'f5') {
       event.preventDefault();
       reloadServiceView(service, wc, input.shift);
+      return;
+    }
+    if (mod && !input.alt && !input.shift && key === 'c' && isVaultService(service)) {
+      scheduleVaultClipboardClear();
     }
   });
 
@@ -1374,12 +1575,63 @@ function layoutActiveView(): void {
   }
 }
 
+const NEVER_AUTO_SLEEP_PRESETS = new Set([
+  'whatsapp',
+  'telegram',
+  'google-messages',
+  'discord',
+  'gmail',
+  'outlook',
+  'proton-mail',
+  'slack',
+  'teams',
+  'bitwarden',
+]);
+
+function isProtectedFromAutoSleep(svc: ServiceInstance): boolean {
+  return (
+    svc.category === 'messaging' ||
+    svc.category === 'mail-calendar' ||
+    NEVER_AUTO_SLEEP_PRESETS.has(svc.presetId) ||
+    isVaultService(svc)
+  );
+}
+
+function runIdleTabAutoSleep(): void {
+  const sleepMinutes = workspaceState.autoSleepMinutes ?? 60;
+  if (sleepMinutes <= 0) return;
+  const thresholdMs = sleepMinutes * 60_000;
+  const now = Date.now();
+  for (const id of Array.from(serviceViews.keys())) {
+    if (id === activeViewServiceId) continue;
+    const svc = workspaceState.services.find((s) => s.id === id);
+    if (!svc || isProtectedFromAutoSleep(svc)) continue;
+    const lastActive = serviceLastActiveAt.get(id) ?? 0;
+    if (lastActive > 0 && now - lastActive >= thresholdMs) {
+      destroyServiceView(id);
+    }
+  }
+}
+
+let layoutCoalesceTimer: NodeJS.Timeout | null = null;
+function scheduleLayoutActiveView(): void {
+  if (layoutCoalesceTimer) return;
+  layoutCoalesceTimer = setTimeout(() => {
+    layoutCoalesceTimer = null;
+    layoutActiveView();
+  }, 16);
+}
+
 function activateService(serviceId: string | null): void {
+  if (activeViewServiceId) {
+    serviceLastActiveAt.set(activeViewServiceId, Date.now());
+  }
   activeViewServiceId = serviceId;
   workspaceState.activeServiceId = serviceId;
-  saveWorkspaceState(workspaceState, { skipSyncPush: true });
+  saveWorkspaceState(workspaceState, { skipSyncPush: true, deferDiskWrite: true });
 
   if (serviceId) {
+    serviceLastActiveAt.set(serviceId, Date.now());
     const svc = workspaceState.services.find((s) => s.id === serviceId);
     if (svc) {
       ensureServiceView(svc);
@@ -1392,6 +1644,7 @@ function destroyServiceView(serviceId: string): void {
   clearServiceRetry(serviceId);
   failedServiceUrls.delete(serviceId);
   serviceRetryAttempts.delete(serviceId);
+  serviceLastActiveAt.delete(serviceId);
   const view = serviceViews.get(serviceId);
   if (!view) return;
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.contentView.children.includes(view)) {
@@ -1418,6 +1671,69 @@ function readInternalToken(): string | null {
 
 let tray: Tray | null = null;
 let isQuitting = false;
+
+interface SavedWindowState {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  maximized: boolean;
+}
+
+let windowStateSaveTimer: NodeJS.Timeout | null = null;
+
+function loadWindowState(): SavedWindowState {
+  const fallback: SavedWindowState = { width: 1520, height: 920, maximized: false };
+  if (IS_DOCKER) return fallback;
+  try {
+    if (!fs.existsSync(WINDOW_STATE_FILE)) return fallback;
+    const raw = JSON.parse(fs.readFileSync(WINDOW_STATE_FILE, 'utf8')) as Partial<SavedWindowState>;
+    const width = Math.max(720, Math.min(4096, Number(raw.width) || 1520));
+    const height = Math.max(500, Math.min(2560, Number(raw.height) || 920));
+    const maximized = Boolean(raw.maximized);
+    if (typeof raw.x === 'number' && typeof raw.y === 'number' && Number.isFinite(raw.x) && Number.isFinite(raw.y)) {
+      const candidate: Rectangle = { x: Math.round(raw.x), y: Math.round(raw.y), width, height };
+      const display = screen.getDisplayMatching(candidate);
+      const area = display.workArea;
+      // Ensure at least 120x120px of the window is visible on an active monitor (handles disconnected monitors)
+      const visibleX = Math.min(candidate.x + candidate.width, area.x + area.width) - Math.max(candidate.x, area.x);
+      const visibleY = Math.min(candidate.y + candidate.height, area.y + area.height) - Math.max(candidate.y, area.y);
+      if (visibleX >= 120 && visibleY >= 120) {
+        return { x: candidate.x, y: candidate.y, width, height, maximized };
+      }
+    }
+    return { width, height, maximized };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveWindowStateSync(): void {
+  if (IS_DOCKER || !mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    const maximized = mainWindow.isMaximized();
+    const bounds = maximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+    const data: SavedWindowState = {
+      x: bounds.x,
+      y: bounds.y,
+      width: Math.max(720, bounds.width),
+      height: Math.max(500, bounds.height),
+      maximized,
+    };
+    fs.writeFileSync(WINDOW_STATE_FILE, JSON.stringify(data), 'utf8');
+  } catch {
+    // ignore transient disk errors
+  }
+}
+
+function scheduleSaveWindowState(): void {
+  if (IS_DOCKER) return;
+  if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
+  windowStateSaveTimer = setTimeout(() => {
+    windowStateSaveTimer = null;
+    saveWindowStateSync();
+  }, 300);
+}
 
 function resolveAssetPath(fileName: string): string {
   // When packaged in app.asar with asarUnpack: ["assets/**"], Windows native LoadImageW
@@ -1498,11 +1814,15 @@ function setupDesktopTray(): void {
 }
 
 async function createMainWindow(): Promise<void> {
+  const savedBounds = loadWindowState();
   mainWindow = new BrowserWindow({
-    width: 1520,
-    height: 920,
+    x: savedBounds.x,
+    y: savedBounds.y,
+    width: savedBounds.width,
+    height: savedBounds.height,
     minWidth: 720,
     minHeight: 500,
+    show: IS_DOCKER,
     frame: !IS_DOCKER,
     autoHideMenuBar: true,
     backgroundColor: '#0c0f14',
@@ -1531,17 +1851,41 @@ async function createMainWindow(): Promise<void> {
     mainWindow.maximize();
   } else {
     setupDesktopTray();
+    let shownOnce = false;
+    const revealWindow = () => {
+      if (shownOnce || !mainWindow || mainWindow.isDestroyed()) return;
+      shownOnce = true;
+      if (savedBounds.maximized) mainWindow.maximize();
+      mainWindow.show();
+      layoutActiveView();
+    };
+    mainWindow.once('ready-to-show', revealWindow);
+    setTimeout(revealWindow, 1500);
+
     mainWindow.on('close', (event) => {
       if (!isQuitting) {
         event.preventDefault();
+        saveWindowStateSync();
         mainWindow?.hide();
       }
     });
     mainWindow.on('show', () => layoutActiveView());
     mainWindow.on('restore', () => layoutActiveView());
+    mainWindow.on('move', () => scheduleSaveWindowState());
+    mainWindow.on('maximize', () => {
+      scheduleSaveWindowState();
+      scheduleLayoutActiveView();
+    });
+    mainWindow.on('unmaximize', () => {
+      scheduleSaveWindowState();
+      scheduleLayoutActiveView();
+    });
   }
 
-  mainWindow.on('resize', () => layoutActiveView());
+  mainWindow.on('resize', () => {
+    scheduleSaveWindowState();
+    scheduleLayoutActiveView();
+  });
 
   const devUrl = process.env.TABBY_DEV_URL;
   if (devUrl) {
@@ -1555,12 +1899,15 @@ async function createMainWindow(): Promise<void> {
     activateService(workspaceState.activeServiceId);
   }
 
-  // Backfill icons for any previously added custom websites that don't have a saved icon yet
-  for (const svc of workspaceState.services) {
-    if ((svc.iconKey === 'globe' || svc.presetId === 'custom') && !svc.customIconUrl) {
-      void discoverAndPersistServiceIcon(svc.id);
+  // Defer background favicon backfill by 6s so startup focuses 100% bandwidth on your active app
+  setTimeout(() => {
+    if (isQuitting) return;
+    for (const svc of workspaceState.services) {
+      if ((svc.iconKey === 'globe' || svc.presetId === 'custom') && !svc.customIconUrl) {
+        void discoverAndPersistServiceIcon(svc.id);
+      }
     }
-  }
+  }, 6000);
 }
 
 // IPC Handlers
@@ -2869,14 +3216,33 @@ app.on('second-instance', () => {
   showAndFocusWindow();
 });
 
-app.on('before-quit', () => {
+let hasFlushedOnQuit = false;
+let sessionFlushTimer: NodeJS.Timeout | null = null;
+let autoSleepTimer: NodeJS.Timeout | null = null;
+
+app.on('before-quit', (event) => {
   isQuitting = true;
   if (syncPollTimer) clearInterval(syncPollTimer);
   if (syncPushTimer) clearTimeout(syncPushTimer);
   if (updateInitialTimer) clearTimeout(updateInitialTimer);
   if (updatePollTimer) clearInterval(updatePollTimer);
+  if (sessionFlushTimer) clearInterval(sessionFlushTimer);
+  if (autoSleepTimer) clearInterval(autoSleepTimer);
+  if (layoutCoalesceTimer) clearTimeout(layoutCoalesceTimer);
+  if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
   for (const timer of serviceRetryTimers.values()) clearTimeout(timer);
   serviceRetryTimers.clear();
+
+  flushDeferredWorkspaceSave();
+  saveWindowStateSync();
+
+  if (!hasFlushedOnQuit && (configuredPartitions.size > 0 || vaultClipboardHash)) {
+    event.preventDefault();
+    hasFlushedOnQuit = true;
+    void Promise.allSettled([clearVaultClipboardIfUnchanged(), flushAllSessionStores(1800)]).finally(() => {
+      app.quit();
+    });
+  }
 });
 
 app.on('will-quit', () => {
@@ -2888,6 +3254,17 @@ app.on('will-quit', () => {
 app.whenReady().then(async () => {
   await createMainWindow();
   startSyncAndWatchers();
+
+  // Periodically flush SQLite cookie & storage buffers so crashes or sudden reboots never lose logins
+  sessionFlushTimer = setInterval(() => {
+    void flushAllSessionStores(2000);
+  }, 5 * 60 * 1000);
+
+  // Periodically hibernate idle non-chat/non-mail tabs to keep memory footprint lean
+  autoSleepTimer = setInterval(() => {
+    runIdleTabAutoSleep();
+  }, 2 * 60 * 1000);
+
   if (!IS_DOCKER) {
     powerMonitor.on('resume', () => {
       // After PC wakes from sleep, give Wi-Fi/VPN ~2.5s to reconnect, then recover any errored tabs

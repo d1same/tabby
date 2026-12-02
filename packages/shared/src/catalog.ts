@@ -308,6 +308,17 @@ export const SERVICE_CATALOG: ServicePreset[] = [
     badgeMode: 'none',
   },
   {
+    id: 'bitwarden',
+    name: 'Bitwarden',
+    url: 'https://vault.bitwarden.com',
+    category: 'home-tools',
+    accentColor: '#175DDC',
+    iconKey: 'bitwarden',
+    description: 'Bitwarden or self-hosted Vaultwarden password & passkey vault (isolated session)',
+    urlPlaceholder: 'https://vault.bitwarden.com or your Vaultwarden URL',
+    badgeMode: 'none',
+  },
+  {
     id: 'custom',
     name: 'Custom Website',
     url: 'https://',
@@ -380,5 +391,8 @@ export function createDefaultWorkspaceState(): TabbyWorkspaceState {
     showTopBar: false,
     dndEnabled: false,
     theme: 'dark',
+    keepSessionCookies: true,
+    autoSleepMinutes: 60,
+    clipboardAutoClearSeconds: 45,
   };
 }

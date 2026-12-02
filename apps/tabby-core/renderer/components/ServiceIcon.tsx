@@ -369,6 +369,21 @@ export const ServiceIcon: React.FC<Props> = ({
         </svg>
       );
 
+    case 'bitwarden':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <rect x="4" y="4" width="40" height="40" rx="11" fill="#175DDC" />
+          <path
+            d="M24 11 13 15.2v9.1c0 7.1 4.7 13.4 11 15.7 6.3-2.3 11-8.6 11-15.7v-9.1L24 11Z"
+            fill="#FFFFFF"
+          />
+          <path
+            d="M24 14.3v22.2c4.4-2 7.7-6.9 7.7-12.2v-6.9L24 14.3Z"
+            fill="#175DDC"
+          />
+        </svg>
+      );
+
     default: {
       const initial = name?.trim()?.charAt(0)?.toUpperCase();
       if (initial && /[A-Z0-9]/.test(initial) && iconKey === 'globe') {

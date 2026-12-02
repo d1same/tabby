@@ -73,7 +73,8 @@ COPY packages/shared/package.json ./packages/shared/
 COPY apps/tabby-gateway/package.json ./apps/tabby-gateway/
 COPY apps/tabby-core/package.json ./apps/tabby-core/
 
-RUN npm install --workspace=@tabby/shared --workspace=@tabby/gateway --workspace=@tabby/core --no-audit --no-fund && \
+RUN --mount=type=cache,target=/root/.npm \
+    npm install --workspace=@tabby/shared --workspace=@tabby/gateway --workspace=@tabby/core --prefer-offline --no-audit --no-fund && \
     if [ -f /app/node_modules/electron/install.js ] && [ ! -f /app/node_modules/electron/dist/electron ]; then \
       node /app/node_modules/electron/install.js; \
     fi

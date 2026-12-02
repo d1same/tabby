@@ -421,6 +421,13 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       });
     }
 
+    const allowedSleep = new Set([0, 30, 60, 120]);
+    const autoSleepMinutes = allowedSleep.has(Number(input.autoSleepMinutes))
+      ? Number(input.autoSleepMinutes)
+      : 60;
+    const clipboardAutoClearSeconds =
+      input.clipboardAutoClearSeconds === 0 ? 0 : 45;
+
     return {
       version: 1,
       workspaces,
@@ -431,6 +438,9 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       showTopBar: Boolean(input.showTopBar),
       dndEnabled: Boolean(input.dndEnabled),
       theme: input.theme === 'light' ? 'light' : 'dark',
+      keepSessionCookies: input.keepSessionCookies !== false,
+      autoSleepMinutes,
+      clipboardAutoClearSeconds,
       updatedAt: new Date().toISOString(),
     };
   };
