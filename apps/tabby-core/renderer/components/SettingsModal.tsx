@@ -29,12 +29,14 @@ interface Props {
 const SHORTCUT_ITEMS: Array<{ keys: string; desc: string }> = [
   { keys: 'Ctrl + 1 … 9', desc: 'Jump directly to app #1 – #9 in sidebar' },
   { keys: 'Ctrl + Tab', desc: 'Cycle to next app (Shift for previous)' },
+  { keys: 'Ctrl + F', desc: 'Find text inside current chat, email, or page' },
   { keys: 'Ctrl + K', desc: 'Open Quick Switcher' },
   { keys: 'Ctrl + ,', desc: 'Open Tabby Settings' },
+  { keys: 'Ctrl + + / - / 0', desc: 'Zoom in, zoom out, or reset zoom in active app' },
   { keys: 'Ctrl + Shift + B', desc: 'Show or hide top address bar' },
   { keys: 'Ctrl + R / F5', desc: 'Reload current app (Shift = hard reload)' },
   { keys: 'Alt + Shift + T', desc: 'Show or hide Tabby window globally (Windows)' },
-  { keys: 'Right-click app icon', desc: 'Refresh, Zoom, Mute, Edit, Reset Login & more' },
+  { keys: 'Right-click app / link', desc: 'Open in Browser/Popup, Spellcheck, Zoom, Mute, Reset Login' },
 ];
 
 export const SettingsModal: React.FC<Props> = ({
@@ -310,6 +312,29 @@ export const SettingsModal: React.FC<Props> = ({
               </div>
 
               <div className="settings-divider" />
+
+              <div className="setting-row">
+                <div>
+                  <div className="setting-title">Open Chat &amp; Email Links In</div>
+                  <div className="setting-desc">
+                    External links never leave your chat. Open them in your default browser or a standalone Tabby window.
+                  </div>
+                </div>
+                <div className="segmented-control">
+                  <button
+                    className={state.externalLinkMode !== 'popup' ? 'active' : ''}
+                    onClick={() => onUpdateState({ ...state, externalLinkMode: 'browser' })}
+                  >
+                    Default Browser
+                  </button>
+                  <button
+                    className={state.externalLinkMode === 'popup' ? 'active' : ''}
+                    onClick={() => onUpdateState({ ...state, externalLinkMode: 'popup' })}
+                  >
+                    Tabby Popup
+                  </button>
+                </div>
+              </div>
 
               <div className="setting-row">
                 <div>

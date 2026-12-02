@@ -10,6 +10,7 @@ import {
   Notification,
   Tray,
   clipboard,
+  desktopCapturer,
   globalShortcut,
   ipcMain,
   nativeImage,
@@ -595,6 +596,54 @@ function configurePartitionSession(partition: string): Electron.Session {
     return allowedChecks.has(permission);
   });
 
+  // Enable screen sharing in Discord, Google Meet, WhatsApp, Slack, and Teams via explicit user picker (never silent!)
+  if (typeof ses.setDisplayMediaRequestHandler === 'function') {
+    ses.setDisplayMediaRequestHandler((_request, callback) => {
+      void (async () => {
+        try {
+          const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+          if (!sources || sources.length === 0) {
+            callback({});
+            return;
+          }
+          let resolved = false;
+          const finish = (choice: Electron.Streams) => {
+            if (resolved) return;
+            resolved = true;
+            callback(choice);
+          };
+          const screens = sources.filter((s) => s.id.startsWith('screen:'));
+          const windows = sources.filter((s) => !s.id.startsWith('screen:')).slice(0, 14);
+          const items: Electron.MenuItemConstructorOptions[] = [
+            { label: 'Share Screen — Pick Source', enabled: false },
+            { type: 'separator' },
+            ...screens.map((src) => ({
+              label: `Screen: ${src.name}`,
+              click: () => finish({ video: src }),
+            })),
+            ...(windows.length > 0 ? [{ type: 'separator' as const }] : []),
+            ...windows.map((src) => ({
+              label: `Window: ${src.name.slice(0, 64)}`,
+              click: () => finish({ video: src }),
+            })),
+            { type: 'separator' },
+            { label: 'Cancel Screen Share', click: () => finish({}) },
+          ];
+          const picker = Menu.buildFromTemplate(items);
+          picker.popup({
+            window: mainWindow ?? undefined,
+            callback: () => {
+              // If user clicked outside to dismiss without picking, deny cleanly
+              setTimeout(() => finish({}), 50);
+            },
+          });
+        } catch {
+          callback({});
+        }
+      })();
+    });
+  }
+
   ses.on('will-download', (_event, item) => {
     const dest = uniqueDownloadPath(item.getFilename());
     item.setSavePath(dest);
@@ -604,6 +653,7 @@ function configurePartitionSession(partition: string): Electron.Session {
         mainWindow?.webContents.send('tabby:download-complete', {
           fileName: path.basename(dest),
           path: rel,
+          ...(!IS_DOCKER ? { absPath: dest } : {}),
         });
         if (process.env.TABBY_DOCKER === '1') {
           const token = readInternalToken();
@@ -988,13 +1038,64 @@ async function discoverAndPersistServiceIcon(
   }
 }
 
+let fullscreenServiceId: string | null = null;
+
+function isSafeExternalProtocol(rawUrl: string): boolean {
+  return /^(mailto:[^\s<>"{}|\\^`]{3,320}|tel:[+0-9().\- ]{3,32})$/i.test(rawUrl.trim());
+}
+
+function getRegistrableDomain(hostname: string): string {
+  const parts = hostname.toLowerCase().replace(/^www\./, '').split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const lastTwo = parts.slice(-2).join('.');
+  if (['co.uk', 'com.au', 'co.jp', 'com.br', 'co.in'].includes(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function isSameAppOrOrigin(targetUrl: string, serviceUrl: string, partition: string): boolean {
+  try {
+    const t = new URL(targetUrl);
+    const s = new URL(serviceUrl);
+    if (t.origin === s.origin) return true;
+    const tDom = getRegistrableDomain(t.hostname);
+    const sDom = getRegistrableDomain(s.hostname);
+    if (tDom && tDom === sDom) return true;
+    // Keep Google Workspace / Docs / Drive / Calendar links inside shared Google sessions when navigated from Google
+    if (
+      isGoogleSessionPartition(partition) &&
+      (tDom === 'google.com' || t.hostname.endsWith('.googleusercontent.com'))
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function openExternalLink(url: string, partition: string): void {
+  if (isSafeExternalProtocol(url)) {
+    if (!IS_DOCKER) {
+      void shell.openExternal(url).catch(() => {});
+    }
+    return;
+  }
+  if (!isAllowedWebUrl(url)) return;
+  if (!IS_DOCKER && workspaceState.externalLinkMode !== 'popup') {
+    void shell.openExternal(url).catch(() => {});
+    return;
+  }
+  openPopupWindow(url, partition);
+}
+
 function openPopupWindow(url: string, partition: string): void {
   if (!isAllowedWebUrl(url)) return;
   configurePartitionSession(partition);
   const popup = new BrowserWindow({
-    width: 980,
-    height: 760,
-    parent: mainWindow ?? undefined,
+    width: 1080,
+    height: 780,
     backgroundColor: '#0c0f14',
     autoHideMenuBar: true,
     icon: getWindowIconPath(),
@@ -1004,15 +1105,70 @@ function openPopupWindow(url: string, partition: string): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      spellcheck: true,
     },
   });
-  popup.webContents.setUserAgent(getUserAgentForPartition(partition));
-  popup.webContents.on('will-navigate', (event, targetUrl) => {
+  const pwc = popup.webContents;
+  pwc.setUserAgent(getUserAgentForPartition(partition));
+  pwc.on('will-navigate', (event, targetUrl) => {
     if (!isAllowedWebUrl(targetUrl)) {
       event.preventDefault();
     }
   });
-  popup.loadURL(url);
+  pwc.setWindowOpenHandler(({ url: childUrl }) => {
+    if (isAllowedWebUrl(childUrl)) {
+      pwc.loadURL(childUrl).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+  pwc.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const mod = input.control || input.meta;
+    const key = input.key.toLowerCase();
+    if (mod && !input.alt && key === 'w') {
+      event.preventDefault();
+      popup.close();
+    } else if ((mod && !input.alt && key === 'r') || key === 'f5') {
+      event.preventDefault();
+      if (input.shift) pwc.reloadIgnoringCache();
+      else pwc.reload();
+    }
+  });
+  pwc.on('context-menu', (_e, params) => {
+    const items: Electron.MenuItemConstructorOptions[] = [];
+    if (params.linkURL && isAllowedWebUrl(params.linkURL)) {
+      if (!IS_DOCKER) {
+        items.push({
+          label: 'Open Link in Default Browser',
+          click: () => void shell.openExternal(params.linkURL).catch(() => {}),
+        });
+      }
+      items.push({ label: 'Copy Link Address', click: () => clipboard.writeText(params.linkURL) });
+      items.push({ type: 'separator' });
+    }
+    if (params.selectionText) items.push({ role: 'copy' });
+    if (params.isEditable) items.push({ role: 'cut' }, { role: 'paste' }, { role: 'selectAll' });
+    items.push(
+      { type: 'separator' },
+      { label: 'Back', enabled: pwc.navigationHistory.canGoBack(), click: () => pwc.navigationHistory.goBack() },
+      { label: 'Forward', enabled: pwc.navigationHistory.canGoForward(), click: () => pwc.navigationHistory.goForward() },
+      { label: 'Reload', click: () => pwc.reload() },
+      { label: 'Copy Page URL', click: () => clipboard.writeText(pwc.getURL()) },
+      ...(!IS_DOCKER
+        ? [
+            {
+              label: 'Open Page in Default Browser',
+              click: () => {
+                const cur = pwc.getURL();
+                if (isAllowedWebUrl(cur)) void shell.openExternal(cur).catch(() => {});
+              },
+            },
+          ]
+        : [])
+    );
+    Menu.buildFromTemplate(items).popup({ window: popup });
+  });
+  pwc.loadURL(url).catch(() => {});
 }
 
 /**
@@ -1209,10 +1365,18 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     }
   });
 
-  // Keep Gmail/Google Sign-In & regular links inside the same tab (no clunky X11 popups).
-  // Only allow native Electron popups when a third-party site explicitly needs a window.opener OAuth popup.
+  // Smart link routing:
+  // - OAuth / about:blank popups stay in an Electron child popup so window.opener sign-in works seamlessly.
+  // - Safe mailto:/tel: links hand off to the OS on desktop.
+  // - Same-origin / same-app links (e.g. Gmail print/preview, Google Docs in shared Google partition) stay in Tabby.
+  // - External links from WhatsApp, Telegram, Discord, Gmail, SMS NEVER hijack your chat tab — they open in
+  //   your Default Browser (or a standalone Tabby Popup window if configured / in Docker).
   wc.setWindowOpenHandler(({ url, disposition, features }) => {
     const isBlankPopup = url === 'about:blank' || url === '';
+    if (!isBlankPopup && isSafeExternalProtocol(url)) {
+      openExternalLink(url, service.sessionPartition);
+      return { action: 'deny' };
+    }
     if (!isBlankPopup && !isAllowedWebUrl(url)) {
       return { action: 'deny' };
     }
@@ -1252,8 +1416,19 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       };
     }
 
-    // Navigate cleanly in-place inside the active tab (use right-click Back / Home to return)
-    wc.loadURL(url).catch(() => {});
+    // Same-app / same-origin links (e.g. Gmail attachments/print, Google Drive docs, Discord sub-views)
+    if (isSameAppOrOrigin(url, service.url, service.sessionPartition)) {
+      // If a site explicitly opens a new tab inside the same app (like Gmail opening a Google Doc), open in a Tabby popup so we don't lose Gmail
+      if (disposition === 'foreground-tab' || disposition === 'background-tab') {
+        openPopupWindow(url, service.sessionPartition);
+      } else {
+        wc.loadURL(url).catch(() => {});
+      }
+      return { action: 'deny' };
+    }
+
+    // External link clicked in chat/email/SMS: open in Default Browser (or Tabby Popup) — NEVER hijack the chat tab!
+    openExternalLink(url, service.sessionPartition);
     return { action: 'deny' };
   });
 
@@ -1266,8 +1441,27 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     });
   });
 
-  // Intercept Ctrl+K (Quick Switcher), Ctrl+, (Settings), Ctrl+1..9 / Ctrl+Tab (Switch Apps),
-  // Ctrl+Shift+B (Top Bar), and Ctrl+R / F5 / Ctrl+Shift+R (Reload)
+  // True fullscreen video support (WhatsApp, Telegram, YouTube, Discord, X, Netflix, Twitch)
+  wc.on('enter-html-full-screen', () => {
+    fullscreenServiceId = service.id;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isFullScreen()) mainWindow.setFullScreen(true);
+      layoutActiveView();
+    }
+  });
+  wc.on('leave-html-full-screen', () => {
+    if (fullscreenServiceId === service.id) {
+      fullscreenServiceId = null;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
+        layoutActiveView();
+      }
+    }
+  });
+
+  // Intercept Ctrl+K (Quick Switcher), Ctrl+, (Settings), Ctrl+F (Find), Ctrl++/-/0 (Zoom),
+  // Ctrl+1..9 / Ctrl+Tab (Switch Apps), Ctrl+Shift+B (Top Bar), and Ctrl+R / F5 / Ctrl+Shift+R (Reload)
+  // Note: ArrowLeft, ArrowRight, Escape, Space are NEVER intercepted so WhatsApp/Telegram image lightboxes work natively!
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
     const mod = input.control || input.meta;
@@ -1280,6 +1474,21 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     if (mod && !input.alt && !input.shift && key === ',') {
       event.preventDefault();
       mainWindow?.webContents.send('tabby:shortcut', 'open-settings');
+      return;
+    }
+    if (mod && !input.alt && !input.shift && key === 'f') {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', 'find-in-page');
+      return;
+    }
+    if (mod && !input.alt && (key === '=' || key === '+' || key === '-' || key === '0')) {
+      event.preventDefault();
+      const currentZoom = service.zoomFactor || 1;
+      const nextZoom =
+        key === '0' ? 1 : Math.round(Math.min(2, Math.max(0.5, currentZoom + (key === '-' ? -0.1 : 0.1))) * 100) / 100;
+      service.zoomFactor = nextZoom;
+      wc.setZoomFactor(nextZoom);
+      saveWorkspaceState(workspaceState, { deferDiskWrite: true });
       return;
     }
     if (mod && !input.alt && !input.shift && /^[1-9]$/.test(key)) {
@@ -1484,6 +1693,26 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
   wc.on('context-menu', (_e, params) => {
     const menuItems: Electron.MenuItemConstructorOptions[] = [];
+    // Native spellcheck suggestions & dictionary when right-clicking a misspelled word in chats/emails
+    if (params.misspelledWord) {
+      if (params.dictionarySuggestions.length > 0) {
+        for (const suggestion of params.dictionarySuggestions.slice(0, 6)) {
+          menuItems.push({
+            label: suggestion,
+            click: () => wc.replaceMisspelling(suggestion),
+          });
+        }
+      } else {
+        menuItems.push({ label: 'No Spelling Suggestions', enabled: false });
+      }
+      menuItems.push(
+        {
+          label: `Add "${params.misspelledWord.slice(0, 32)}" to Dictionary`,
+          click: () => wc.session.addWordToSpellCheckerDictionary(params.misspelledWord),
+        },
+        { type: 'separator' }
+      );
+    }
     if (params.mediaType === 'image' && params.srcURL) {
       menuItems.push({
         label: 'Save Image to My PC',
@@ -1502,10 +1731,18 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       menuItems.push({ type: 'separator' });
     }
     if (params.linkURL) {
-      menuItems.push({
-        label: 'Open Link in Popup',
-        click: () => openPopupWindow(params.linkURL, service.sessionPartition),
-      });
+      if (!IS_DOCKER && (isAllowedWebUrl(params.linkURL) || isSafeExternalProtocol(params.linkURL))) {
+        menuItems.push({
+          label: 'Open Link in Default Browser',
+          click: () => void shell.openExternal(params.linkURL).catch(() => {}),
+        });
+      }
+      if (isAllowedWebUrl(params.linkURL)) {
+        menuItems.push({
+          label: 'Open Link in Tabby Popup',
+          click: () => openPopupWindow(params.linkURL, service.sessionPartition),
+        });
+      }
       menuItems.push({
         label: 'Save Link to My PC',
         click: () => wc.downloadURL(params.linkURL),
@@ -1517,7 +1754,14 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       menuItems.push({ type: 'separator' });
     }
     if (params.selectionText) {
-      menuItems.push({ role: 'copy' });
+      menuItems.push({
+        label: 'Copy',
+        accelerator: 'CmdOrCtrl+C',
+        click: () => {
+          wc.copy();
+          if (isVaultService(service)) scheduleVaultClipboardClear();
+        },
+      });
     }
     if (params.isEditable) {
       menuItems.push({ role: 'cut' }, { role: 'paste' }, { role: 'selectAll' });
@@ -1554,19 +1798,31 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
 function layoutActiveView(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  const [winWidth, winHeight] = mainWindow.getContentSize();
 
   for (const [id, view] of serviceViews.entries()) {
-    const shouldShow = contentVisible && id === activeViewServiceId && contentBounds.width > 0 && contentBounds.height > 0;
+    const isFullscreenTarget = fullscreenServiceId !== null && id === fullscreenServiceId;
+    const shouldShow =
+      isFullscreenTarget ||
+      (fullscreenServiceId === null &&
+        contentVisible &&
+        id === activeViewServiceId &&
+        contentBounds.width > 0 &&
+        contentBounds.height > 0);
     if (!mainWindow.contentView.children.includes(view)) {
       mainWindow.contentView.addChildView(view);
     }
     if (shouldShow) {
-      view.setBounds({
-        x: Math.round(contentBounds.x),
-        y: Math.round(contentBounds.y),
-        width: Math.round(contentBounds.width),
-        height: Math.round(contentBounds.height),
-      });
+      if (isFullscreenTarget) {
+        view.setBounds({ x: 0, y: 0, width: Math.max(1, winWidth), height: Math.max(1, winHeight) });
+      } else {
+        view.setBounds({
+          x: Math.round(contentBounds.x),
+          y: Math.round(contentBounds.y),
+          width: Math.round(contentBounds.width),
+          height: Math.round(contentBounds.height),
+        });
+      }
       view.setVisible(true);
       view.webContents.focus();
     } else {
@@ -1641,6 +1897,12 @@ function activateService(serviceId: string | null): void {
 }
 
 function destroyServiceView(serviceId: string): void {
+  if (fullscreenServiceId === serviceId) {
+    fullscreenServiceId = null;
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()) {
+      mainWindow.setFullScreen(false);
+    }
+  }
   clearServiceRetry(serviceId);
   failedServiceUrls.delete(serviceId);
   serviceRetryAttempts.delete(serviceId);
@@ -1871,6 +2133,31 @@ async function createMainWindow(): Promise<void> {
     });
     mainWindow.on('show', () => layoutActiveView());
     mainWindow.on('restore', () => layoutActiveView());
+    mainWindow.on('focus', () => {
+      // Forward focus into active chat/app so WhatsApp/Telegram lightbox Left/Right arrows & Escape work immediately after Alt-Tab
+      if (contentVisible && activeViewServiceId) {
+        const activeView = serviceViews.get(activeViewServiceId);
+        if (activeView && !activeView.webContents.isDestroyed()) {
+          activeView.webContents.focus();
+        }
+      }
+    });
+    mainWindow.on('app-command', (_e, cmd) => {
+      if (!activeViewServiceId) return;
+      const activeView = serviceViews.get(activeViewServiceId);
+      if (!activeView || activeView.webContents.isDestroyed()) return;
+      if (cmd === 'browser-backward' && activeView.webContents.navigationHistory.canGoBack()) {
+        activeView.webContents.navigationHistory.goBack();
+      } else if (cmd === 'browser-forward' && activeView.webContents.navigationHistory.canGoForward()) {
+        activeView.webContents.navigationHistory.goForward();
+      }
+    });
+    mainWindow.on('leave-full-screen', () => {
+      if (fullscreenServiceId !== null) {
+        fullscreenServiceId = null;
+        layoutActiveView();
+      }
+    });
     mainWindow.on('move', () => scheduleSaveWindowState());
     mainWindow.on('maximize', () => {
       scheduleSaveWindowState();
@@ -1911,6 +2198,42 @@ async function createMainWindow(): Promise<void> {
 }
 
 // IPC Handlers
+ipcMain.handle('tabby:find-in-page', (event, payload: { query: string; forward?: boolean }) => {
+  assertMainWindowSender(event);
+  if (!activeViewServiceId) return { ok: false };
+  const view = serviceViews.get(activeViewServiceId);
+  const query = String(payload?.query ?? '').slice(0, 200);
+  if (!view || view.webContents.isDestroyed() || !query.trim()) return { ok: false };
+  view.webContents.findInPage(query, { forward: payload?.forward !== false, findNext: true });
+  return { ok: true };
+});
+
+ipcMain.handle('tabby:stop-find-in-page', (event) => {
+  assertMainWindowSender(event);
+  if (!activeViewServiceId) return { ok: false };
+  const view = serviceViews.get(activeViewServiceId);
+  if (view && !view.webContents.isDestroyed()) {
+    view.webContents.stopFindInPage('clearSelection');
+    view.webContents.focus();
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('tabby:reveal-download', (event, rawFilePath: string) => {
+  assertMainWindowSender(event);
+  if (IS_DOCKER || typeof rawFilePath !== 'string' || !rawFilePath.trim()) return { ok: false };
+  const resolved = path.resolve(rawFilePath);
+  const downloadsRoot = path.resolve(DOWNLOADS_DIR);
+  const normResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const normRoot = process.platform === 'win32' ? downloadsRoot.toLowerCase() : downloadsRoot;
+  // Strict containment check: only allow revealing files actually inside DOWNLOADS_DIR
+  if (normResolved !== normRoot && !normResolved.startsWith(normRoot + path.sep)) {
+    throw new Error('Path outside Downloads directory');
+  }
+  if (!fs.existsSync(resolved)) return { ok: false };
+  shell.showItemInFolder(resolved);
+  return { ok: true };
+});
 ipcMain.on('tabby:service-title-update', (event, data: { title: string; unreadCount: number; hasUnreadDot: boolean }) => {
   const serviceId = webContentsToServiceId.get(event.sender.id);
   if (!serviceId) return;

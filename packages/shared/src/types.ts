@@ -73,6 +73,8 @@ export interface TabbyWorkspaceState {
   autoSleepMinutes?: number;
   /** Auto-clear clipboard after N seconds when copying from Bitwarden/Vaultwarden (0 = disabled) */
   clipboardAutoClearSeconds?: number;
+  /** How external links clicked inside chats & emails open on desktop ('browser' = OS default browser, 'popup' = Tabby window) */
+  externalLinkMode?: 'browser' | 'popup';
   /** Base URL of local tabby-gateway inside container (or remote gateway) */
   gatewayUrl?: string;
   /** ISO timestamp of last workspace modification (used for server sync) */

@@ -55,8 +55,11 @@ export interface TabbyBridgeAPI {
   updateCheck: () => Promise<AppUpdateStatus>;
   updateDownloadAndInstall: () => Promise<{ ok: boolean }>;
   updateOpenReleases: () => Promise<{ ok: boolean }>;
+  findInPage: (query: string, forward?: boolean) => Promise<{ ok: boolean }>;
+  stopFindInPage: () => Promise<{ ok: boolean }>;
+  revealDownload: (filePath: string) => Promise<{ ok: boolean }>;
   onRuntimeUpdate: (cb: (status: ServiceRuntimeStatus) => void) => () => void;
-  onDownloadComplete: (cb: (info: { fileName: string; path: string }) => void) => () => void;
+  onDownloadComplete: (cb: (info: { fileName: string; path: string; absPath?: string }) => void) => () => void;
   onShortcut: (cb: (shortcut: string) => void) => () => void;
   onOpenEditService: (cb: (serviceId: string) => void) => () => void;
   onStateUpdated: (cb: (state: TabbyWorkspaceState) => void) => () => void;

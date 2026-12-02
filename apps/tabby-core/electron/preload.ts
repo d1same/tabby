@@ -31,13 +31,17 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
   updateCheck: () => ipcRenderer.invoke('tabby:update-check'),
   updateDownloadAndInstall: () => ipcRenderer.invoke('tabby:update-download-and-install'),
   updateOpenReleases: () => ipcRenderer.invoke('tabby:update-open-releases'),
+  findInPage: (query: string, forward = true) =>
+    ipcRenderer.invoke('tabby:find-in-page', { query, forward }),
+  stopFindInPage: () => ipcRenderer.invoke('tabby:stop-find-in-page'),
+  revealDownload: (filePath: string) => ipcRenderer.invoke('tabby:reveal-download', filePath),
   onRuntimeUpdate: (cb: (status: unknown) => void) => {
     const handler = (_e: unknown, status: unknown) => cb(status);
     ipcRenderer.on('tabby:runtime-update', handler);
     return () => ipcRenderer.removeListener('tabby:runtime-update', handler);
   },
-  onDownloadComplete: (cb: (info: { fileName: string; path: string }) => void) => {
-    const handler = (_e: unknown, info: { fileName: string; path: string }) => cb(info);
+  onDownloadComplete: (cb: (info: { fileName: string; path: string; absPath?: string }) => void) => {
+    const handler = (_e: unknown, info: { fileName: string; path: string; absPath?: string }) => cb(info);
     ipcRenderer.on('tabby:download-complete', handler);
     return () => ipcRenderer.removeListener('tabby:download-complete', handler);
   },

@@ -441,6 +441,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       keepSessionCookies: input.keepSessionCookies !== false,
       autoSleepMinutes,
       clipboardAutoClearSeconds,
+      externalLinkMode: input.externalLinkMode === 'popup' ? 'popup' : 'browser',
       updatedAt: new Date().toISOString(),
     };
   };

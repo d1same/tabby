@@ -394,5 +394,6 @@ export function createDefaultWorkspaceState(): TabbyWorkspaceState {
     keepSessionCookies: true,
     autoSleepMinutes: 60,
     clipboardAutoClearSeconds: 45,
+    externalLinkMode: 'browser',
   };
 }

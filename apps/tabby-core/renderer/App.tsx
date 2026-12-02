@@ -24,7 +24,7 @@ const DEFAULT_SYNC_STATUS: ServerSyncStatus = {
 };
 
 const DEFAULT_UPDATE_STATUS: AppUpdateStatus = {
-  currentVersion: '1.2.0',
+  currentVersion: '1.3.0',
   latestVersion: null,
   status: 'idle',
   progress: 0,
@@ -44,9 +44,13 @@ export const App: React.FC = () => {
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
   const [showFileVault, setShowFileVault] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [showFindBar, setShowFindBar] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [downloadBanner, setDownloadBanner] = useState<{ fileName: string; absPath?: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
   const stateRef = useRef<TabbyWorkspaceState | null>(null);
   const toastedUpdateVersionRef = useRef<string | null>(null);
   stateRef.current = state;
@@ -77,7 +81,15 @@ export const App: React.FC = () => {
     });
   }, [hasOverlayOpen, state?.activeServiceId]);
 
+  const closeFindBar = useCallback(() => {
+    setShowFindBar(false);
+    setFindQuery('');
+    window.tabbyAPI?.stopFindInPage().catch(() => {});
+  }, []);
+
   const handleSelectService = useCallback(async (serviceId: string) => {
+    setShowFindBar(false);
+    setFindQuery('');
     setState((prev) => (prev ? { ...prev, activeServiceId: serviceId } : prev));
     await window.tabbyAPI.activateService(serviceId);
   }, []);
@@ -126,7 +138,11 @@ export const App: React.FC = () => {
     });
 
     const offDownload = window.tabbyAPI.onDownloadComplete((info) => {
-      showToast(`Saved "${info.fileName}" to Downloads`);
+      const entry = { fileName: info.fileName, absPath: info.absPath };
+      setDownloadBanner(entry);
+      setTimeout(() => {
+        setDownloadBanner((curr) => (curr === entry ? null : curr));
+      }, 7000);
     });
 
     const offShortcut = window.tabbyAPI.onShortcut((shortcut) => {
@@ -134,6 +150,12 @@ export const App: React.FC = () => {
         setShowQuickSwitcher((open) => !open);
       } else if (shortcut === 'open-settings') {
         setSettingsTab((curr) => (curr ? null : 'general'));
+      } else if (shortcut === 'find-in-page') {
+        setShowFindBar(true);
+        setTimeout(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        }, 30);
       } else if (shortcut === 'toggle-topbar') {
         setState((prev) => {
           if (!prev) return prev;
@@ -197,7 +219,7 @@ export const App: React.FC = () => {
       observer.disconnect();
       window.removeEventListener('resize', syncBounds);
     };
-  }, [syncBounds, state?.sidebarCollapsed, state?.showTopBar]);
+  }, [syncBounds, state?.sidebarCollapsed, state?.showTopBar, showFindBar, downloadBanner]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -209,6 +231,16 @@ export const App: React.FC = () => {
       } else if (mod && !e.shiftKey && key === ',') {
         e.preventDefault();
         setSettingsTab((curr) => (curr ? null : 'general'));
+      } else if (mod && !e.shiftKey && key === 'f') {
+        e.preventDefault();
+        setShowFindBar(true);
+        setTimeout(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        }, 30);
+      } else if (key === 'escape' && showFindBar) {
+        e.preventDefault();
+        closeFindBar();
       } else if (mod && e.shiftKey && key === 'b') {
         e.preventDefault();
         setState((prev) => {
@@ -227,7 +259,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [switchServiceByShortcut]);
+  }, [switchServiceByShortcut, showFindBar, closeFindBar]);
 
   if (!state) {
     return (
@@ -318,6 +350,76 @@ export const App: React.FC = () => {
             onEditService={() => activeService && setEditingService(activeService)}
             onOpenVault={() => setShowFileVault(true)}
           />
+        )}
+
+        {showFindBar && (
+          <div className="utility-strip">
+            <div className="find-bar-group">
+              <input
+                ref={findInputRef}
+                className="find-bar-input"
+                value={findQuery}
+                placeholder={`Find in ${activeService?.name || 'page'}…`}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setFindQuery(val);
+                  if (val.trim()) {
+                    void window.tabbyAPI.findInPage(val, true);
+                  } else {
+                    void window.tabbyAPI.stopFindInPage();
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && findQuery.trim()) {
+                    e.preventDefault();
+                    void window.tabbyAPI.findInPage(findQuery, !e.shiftKey);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    closeFindBar();
+                  }
+                }}
+              />
+              <button
+                className="utility-mini-btn"
+                onClick={() => findQuery.trim() && void window.tabbyAPI.findInPage(findQuery, false)}
+                title="Previous match (Shift+Enter)"
+              >
+                ↑ Prev
+              </button>
+              <button
+                className="utility-mini-btn"
+                onClick={() => findQuery.trim() && void window.tabbyAPI.findInPage(findQuery, true)}
+                title="Next match (Enter)"
+              >
+                ↓ Next
+              </button>
+            </div>
+            <button className="utility-mini-btn" onClick={closeFindBar} title="Close Find (Esc)">
+              Done
+            </button>
+          </div>
+        )}
+
+        {downloadBanner && (
+          <div className="utility-strip">
+            <span className="download-strip-text">Saved “{downloadBanner.fileName}” to Downloads</span>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              {downloadBanner.absPath && (
+                <button
+                  className="utility-mini-btn accent"
+                  onClick={() => {
+                    if (downloadBanner.absPath) void window.tabbyAPI.revealDownload(downloadBanner.absPath);
+                    setDownloadBanner(null);
+                  }}
+                >
+                  Show in Folder
+                </button>
+              )}
+              <button className="utility-mini-btn" onClick={() => setDownloadBanner(null)}>
+                Dismiss
+              </button>
+            </div>
+          </div>
         )}
 
         <div ref={stageRef} className="content-stage">
