@@ -70,4 +70,9 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     ipcRenderer.on('tabby:update-status', handler);
     return () => ipcRenderer.removeListener('tabby:update-status', handler);
   },
+  onFocusService: (cb: (serviceId: string) => void) => {
+    const handler = (_e: unknown, serviceId: string) => cb(serviceId);
+    ipcRenderer.on('tabby:focus-service', handler);
+    return () => ipcRenderer.removeListener('tabby:focus-service', handler);
+  },
 });

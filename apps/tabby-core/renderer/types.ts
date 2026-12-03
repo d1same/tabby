@@ -65,6 +65,7 @@ export interface TabbyBridgeAPI {
   onStateUpdated: (cb: (state: TabbyWorkspaceState) => void) => () => void;
   onSyncStatus: (cb: (status: ServerSyncStatus) => void) => () => void;
   onUpdateStatus: (cb: (status: AppUpdateStatus) => void) => () => void;
+  onFocusService: (cb: (serviceId: string) => void) => () => void;
 }
 
 declare global {

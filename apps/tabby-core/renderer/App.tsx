@@ -24,7 +24,7 @@ const DEFAULT_SYNC_STATUS: ServerSyncStatus = {
 };
 
 const DEFAULT_UPDATE_STATUS: AppUpdateStatus = {
-  currentVersion: '1.3.0',
+  currentVersion: '1.3.1',
   latestVersion: null,
   status: 'idle',
   progress: 0,
@@ -197,6 +197,28 @@ export const App: React.FC = () => {
       }
     });
 
+    const offFocusService = window.tabbyAPI.onFocusService((serviceId) => {
+      setShowAddModal(false);
+      setEditingService(null);
+      setShowQuickSwitcher(false);
+      setShowFileVault(false);
+      setSettingsTab(null);
+      setShowFindBar(false);
+      setFindQuery('');
+      setState((prev) => {
+        if (!prev) return prev;
+        const svc = prev.services.find((s) => s.id === serviceId);
+        if (!svc) return prev;
+        const isVisibleInWorkspace =
+          prev.activeWorkspaceId === 'all' || svc.workspaceIds.includes(prev.activeWorkspaceId);
+        return {
+          ...prev,
+          activeServiceId: serviceId,
+          activeWorkspaceId: isVisibleInWorkspace ? prev.activeWorkspaceId : 'all',
+        };
+      });
+    });
+
     return () => {
       offRuntime();
       offDownload();
@@ -205,6 +227,7 @@ export const App: React.FC = () => {
       offStateUpdated();
       offSyncStatus();
       offUpdateStatus();
+      offFocusService();
     };
   }, [showToast, switchServiceByShortcut]);
 

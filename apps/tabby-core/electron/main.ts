@@ -2035,7 +2035,14 @@ function showAndFocusWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
-  mainWindow.focus();
+  if (process.platform === 'win32') {
+    // Bypass Windows Foreground Lock Timeout when restoring from system tray / Windows toast click
+    mainWindow.setAlwaysOnTop(true);
+    mainWindow.focus();
+    mainWindow.setAlwaysOnTop(false);
+  } else {
+    mainWindow.focus();
+  }
   layoutActiveView();
 }
 
@@ -2246,55 +2253,177 @@ ipcMain.on('tabby:service-title-update', (event, data: { title: string; unreadCo
   emitRuntimeStatus(serviceId);
 });
 
-ipcMain.on('tabby:service-notification', (event, data: { title?: string; body?: string; tag?: string }) => {
-  if (workspaceState.dndEnabled) return;
+// Hold strong references to live OS notifications so V8 GC never drops click events
+const activeOsNotifications = new Map<string, { notif: Notification; serviceId: string; tagKey?: string }>();
+const activeOsNotificationByTag = new Map<string, string>();
+
+function cleanupOsNotification(key: string): void {
+  const entry = activeOsNotifications.get(key);
+  if (!entry) return;
+  activeOsNotifications.delete(key);
+  if (entry.tagKey && activeOsNotificationByTag.get(entry.tagKey) === key) {
+    activeOsNotificationByTag.delete(entry.tagKey);
+  }
+}
+
+ipcMain.on('tabby:service-notification-close', (event, rawNotifId: unknown) => {
   const serviceId = webContentsToServiceId.get(event.sender.id);
   if (!serviceId) return;
-  const svc = workspaceState.services.find((s) => s.id === serviceId);
-  if (!svc || !svc.notificationsEnabled) return;
-
-  const title = String(data?.title || svc.name).slice(0, 180);
-  const body = String(data?.body || '').slice(0, 500);
-
-  if (!IS_DOCKER) {
-    // Native Windows/macOS desktop mode: auto-copy MFA/2FA codes to clipboard + pop OS notification
-    const otpCode = extractOtpCode(title, body);
-    if (otpCode) {
-      clipboard.writeText(otpCode);
-      if (Notification.isSupported()) {
-        const osNotif = new Notification({
-          title: `[${svc.name}] Code Copied: ${otpCode}`,
-          body: body || title,
-          icon: createTabbyIcon(),
-        });
-        osNotif.on('click', () => {
-          clipboard.writeText(otpCode);
-          showAndFocusWindow();
-          activateService(svc.id);
-        });
-        osNotif.show();
-      }
+  const notifId = String(rawNotifId || '').slice(0, 64);
+  if (!notifId) return;
+  const key = `${serviceId}:${notifId}`;
+  const entry = activeOsNotifications.get(key);
+  if (entry) {
+    cleanupOsNotification(key);
+    try {
+      entry.notif.close();
+    } catch {
+      // ignore already-closed notification
     }
-    return;
   }
-
-  const token = readInternalToken();
-  fetch(`${GATEWAY_INTERNAL_URL}/api/notifications/emit`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { 'x-tabby-internal-token': token } : {}),
-    },
-    body: JSON.stringify({
-      serviceId: svc.id,
-      serviceName: svc.name,
-      title,
-      body,
-    }),
-  }).catch(() => {
-    // ignore transient gateway disconnect
-  });
 });
+
+ipcMain.on(
+  'tabby:service-notification',
+  (
+    event,
+    data: {
+      notifId?: string;
+      title?: string;
+      body?: string;
+      tag?: string;
+      silent?: boolean;
+      targetUrl?: string;
+    }
+  ) => {
+    if (workspaceState.dndEnabled) return;
+    const serviceId = webContentsToServiceId.get(event.sender.id);
+    if (!serviceId) return;
+    const svc = workspaceState.services.find((s) => s.id === serviceId);
+    if (!svc || !svc.notificationsEnabled) return;
+
+    const notifId = String(data?.notifId || `srv_${Date.now().toString(36)}`).slice(0, 64);
+    const title = String(data?.title || svc.name).slice(0, 180);
+    const body = String(data?.body || '').slice(0, 500);
+    const tag = String(data?.tag || '').slice(0, 120);
+    const silent = Boolean(data?.silent);
+    const targetUrl =
+      typeof data?.targetUrl === 'string' && isAllowedWebUrl(data.targetUrl) ? data.targetUrl : undefined;
+
+    if (!IS_DOCKER) {
+      // Native Windows/macOS desktop mode:
+      // 1. Auto-copy MFA/2FA codes to clipboard automatically
+      // 2. Show ONE crisp native OS notification for both OTP codes AND regular chat/email/SMS messages
+      // 3. Clicking the notification brings Tabby to front, switches to that exact app, AND triggers the
+      //    web app's own notification onclick handler to open that specific chat/thread!
+      const otpCode = extractOtpCode(title, body);
+      if (otpCode) {
+        clipboard.writeText(otpCode);
+      }
+      if (!Notification.isSupported()) return;
+
+      const key = `${svc.id}:${notifId}`;
+      const tagKey = tag ? `${svc.id}:tag:${tag}` : undefined;
+      if (tagKey) {
+        const prevKey = activeOsNotificationByTag.get(tagKey);
+        if (prevKey && prevKey !== key) {
+          const prev = activeOsNotifications.get(prevKey);
+          cleanupOsNotification(prevKey);
+          try {
+            prev?.notif.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const displayTitle = otpCode
+        ? `[${svc.name}] Code Copied: ${otpCode}`
+        : title.toLowerCase().includes(svc.name.toLowerCase())
+          ? title
+          : `${svc.name} · ${title}`;
+
+      const osNotif = new Notification({
+        title: displayTitle,
+        body: body || title,
+        icon: createTabbyIcon(),
+        silent,
+      });
+
+      activeOsNotifications.set(key, { notif: osNotif, serviceId: svc.id, tagKey });
+      if (tagKey) activeOsNotificationByTag.set(tagKey, key);
+
+      // Keep map bounded in case OS suppresses close events
+      if (activeOsNotifications.size > 60) {
+        const oldest = activeOsNotifications.keys().next().value;
+        if (oldest && oldest !== key) cleanupOsNotification(oldest);
+      }
+
+      osNotif.on('click', () => {
+        cleanupOsNotification(key);
+        if (otpCode) {
+          clipboard.writeText(otpCode);
+        }
+        // Switch sidebar & close any open overlays FIRST so the WebContentsView is immediately visible
+        contentVisible = true;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tabby:focus-service', svc.id);
+        }
+        activateService(svc.id);
+        showAndFocusWindow();
+
+        // Dispatch click back to the web app's exact Notification instance so WhatsApp/Telegram/Discord/SMS/Gmail
+        // opens that specific conversation/thread!
+        const view = serviceViews.get(svc.id);
+        if (view && !view.webContents.isDestroyed()) {
+          const targetWc = view.webContents;
+          setTimeout(() => {
+            if (targetWc.isDestroyed()) return;
+            targetWc.focus();
+            targetWc.send('tabby:notification-clicked', notifId);
+            if (targetUrl && isSameAppOrOrigin(targetUrl, svc.url, svc.sessionPartition)) {
+              try {
+                if (targetWc.getURL() !== targetUrl) {
+                  targetWc.loadURL(targetUrl).catch(() => {});
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }, 80);
+        }
+      });
+
+      osNotif.on('close', () => {
+        cleanupOsNotification(key);
+        const view = serviceViews.get(svc.id);
+        if (view && !view.webContents.isDestroyed()) {
+          view.webContents.send('tabby:notification-closed', notifId);
+        }
+      });
+
+      osNotif.show();
+      return;
+    }
+
+    const token = readInternalToken();
+    fetch(`${GATEWAY_INTERNAL_URL}/api/notifications/emit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'x-tabby-internal-token': token } : {}),
+      },
+      body: JSON.stringify({
+        serviceId: svc.id,
+        serviceName: svc.name,
+        title,
+        body,
+      }),
+    }).catch(() => {
+      // ignore transient gateway disconnect
+    });
+  }
+);
 
 ipcMain.handle('tabby:get-state', (event) => {
   assertMainWindowSender(event);
@@ -3555,6 +3684,8 @@ app.on('before-quit', (event) => {
   if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
   for (const timer of serviceRetryTimers.values()) clearTimeout(timer);
   serviceRetryTimers.clear();
+  activeOsNotifications.clear();
+  activeOsNotificationByTag.clear();
 
   flushDeferredWorkspaceSave();
   saveWindowStateSync();
