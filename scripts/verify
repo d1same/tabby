@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+echo "=== [1/4] Building all Tabby workspaces ==="
+npm run build
+
+echo ""
+echo "=== [2/4] Running automated security & behavioral test suites ==="
+npm test
+
+echo ""
+echo "=== [3/4] Checking production dependency audit ==="
+npm audit --omit=dev
+
+echo ""
+echo "=== [4/4] Checking git tracked-file hygiene ==="
+SENSITIVE="$(git ls-files | grep -iE '(^|/)(\.env($|\..+)|workspace\.json|sync\.json|users\.json|.*\.(pem|key|pfx|p12))$' | grep -ivE '(^|/)\.env\.example$' || true)"
+if [[ -n "$SENSITIVE" ]]; then
+  echo "ERROR: Sensitive files tracked in git:"
+  echo "$SENSITIVE"
+  exit 1
+fi
+echo "Tracked-file hygiene clean."
+
+echo ""
+echo "ALL VERIFICATION CHECKS PASSED."

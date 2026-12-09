@@ -29,6 +29,39 @@ import type {
   ServiceRuntimeStatus,
   TabbyWorkspaceState,
 } from '@tabby/shared';
+import {
+  MAX_ICON_BYTES,
+  buildPersistedCookieDetails,
+  detectSafeImageMime,
+  extractOtpCode,
+  isAllowedWebUrl,
+  isGoogleAuthUrl,
+  isGoogleSessionPartition,
+  isPathContainedIn,
+  isPrivateLanHost,
+  isProtectedFromAutoSleep,
+  isSafeExternalProtocol,
+  isSameAppOrOrigin,
+  isVaultService,
+  matchKnownBrandIconKey,
+  scoreFaviconCandidate,
+} from './securityPolicy';
+import {
+  GITHUB_RELEASES_BASE,
+  LATEST_YML_URL,
+  MAX_UPDATE_BYTES,
+  RELEASES_PAGE_URL,
+  isNewerSemver,
+  isTrustedGitHubHttpsUrl,
+  parseLatestYml,
+  verifySha512Digest,
+  type ParsedUpdateManifest,
+} from './updater';
+import {
+  RETRY_DELAYS_SEC,
+  TRANSIENT_NETWORK_ERRORS,
+  buildLoadErrorHtml,
+} from './errorPage';
 
 const IS_DOCKER = process.env.TABBY_DOCKER === '1';
 const DATA_DIR =
@@ -97,42 +130,6 @@ const CHROME_UA = buildChromeUserAgent();
 
 function getUserAgentForPartition(partition: string): string {
   return isGoogleSessionPartition(partition) ? NATIVE_ELECTRON_UA : CHROME_UA;
-}
-
-function extractOtpCode(title: string, body: string): string | null {
-  const combined = `${title} ${body}`;
-  const hasContext =
-    /\b(code|otp|pin|passcode|verification|verify|2fa|mfa|security|login|sign[\s-]?in|confirm|token|one[\s-]?time|auth)\b/i.test(
-      combined
-    );
-  const prefixed = combined.match(/\bG-(\d{6})\b/);
-  if (prefixed) return prefixed[1];
-  if (!hasContext) return null;
-  const hyphenated = combined.match(/(?<!\d)(\d{3})[-\s](\d{3})(?!\d|\.\d)/);
-  if (hyphenated) return `${hyphenated[1]}${hyphenated[2]}`;
-  const digits = combined.match(/(?<!\d)(\d{4,8})(?!\d|\.\d)/);
-  if (digits) return digits[1];
-  return null;
-}
-
-function isGoogleAuthUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase();
-    if (host === 'accounts.google.com' || host === 'accounts.youtube.com' || host === 'oauth2.googleapis.com') {
-      return true;
-    }
-    if ((host === 'google.com' || host.endsWith('.google.com')) && /^\/(gsi|o\/oauth2|signin|ServiceLogin)/i.test(parsed.pathname)) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function isGoogleSessionPartition(partition: string): boolean {
-  return partition === 'persist:group-google';
 }
 
 function createStarterState(): TabbyWorkspaceState {
@@ -371,49 +368,7 @@ workspaceState = loadWorkspaceState();
 lastWrittenWorkspaceUpdatedAt = workspaceState.updatedAt || '';
 
 const serviceLastActiveAt = new Map<string, number>();
-
-// Security: Never promote session-only cookies for password managers / vaults so vault lock timeouts remain enforced
-const NEVER_PERSIST_SESSION_COOKIE_DOMAINS = [
-  'bitwarden.com',
-  'bitwarden.eu',
-  'vaultwarden',
-  '1password.com',
-  'lastpass.com',
-  'dashlane.com',
-  'proton.me',
-  'proton.ch',
-  'keepass',
-];
-
-function isVaultService(service: ServiceInstance | undefined | null): boolean {
-  if (!service) return false;
-  if (service.presetId === 'bitwarden' || service.iconKey === 'bitwarden') return true;
-  try {
-    const host = new URL(service.url).hostname.toLowerCase();
-    return host.includes('bitwarden') || host.includes('vaultwarden');
-  } catch {
-    return false;
-  }
-}
-
-function isVaultPartitionOrDomain(partition: string, cookieDomain?: string): boolean {
-  if (partition.toLowerCase().includes('bitwarden') || partition.toLowerCase().includes('vault')) {
-    return true;
-  }
-  if (workspaceState.services.some((s) => s.sessionPartition === partition && isVaultService(s))) {
-    return true;
-  }
-  if (cookieDomain) {
-    const clean = cookieDomain.replace(/^\./, '').toLowerCase();
-    return NEVER_PERSIST_SESSION_COOKIE_DOMAINS.some(
-      (blocked) => clean === blocked || clean.endsWith(`.${blocked}`) || clean.includes('vaultwarden')
-    );
-  }
-  return false;
-}
-
 const persistingCookieKeys = new Set<string>();
-const SESSION_COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 
 async function flushAllSessionStores(timeoutMs = 1800): Promise<void> {
   const partitions = Array.from(configuredPartitions);
@@ -503,41 +458,20 @@ function configurePartitionSession(partition: string): Electron.Session {
   // while strictly preserving Secure/HttpOnly/SameSite/HostOnly invariants and excluding password vaults.
   ses.cookies.on('changed', (_event, cookie, cause, removed) => {
     if (workspaceState.keepSessionCookies === false) return;
-    if (removed || cause !== 'explicit' || !cookie.session || cookie.expirationDate) return;
-    if (!cookie.domain || !cookie.name) return;
-    if (isVaultPartitionOrDomain(partition, cookie.domain)) return;
+    if (removed || cause !== 'explicit') return;
 
-    const cleanDomain = cookie.domain.replace(/^\./, '');
-    if (!cleanDomain) return;
-    const dedupeKey = `${partition}|${cleanDomain}|${cookie.path || '/'}|${cookie.name}`;
-    if (persistingCookieKeys.has(dedupeKey)) return;
-    persistingCookieKeys.add(dedupeKey);
-
-    const protocol = cookie.secure ? 'https' : 'http';
-    const cookiePath = cookie.path || '/';
-    const cookieUrl = `${protocol}://${cleanDomain}${cookiePath.startsWith('/') ? cookiePath : `/${cookiePath}`}`;
-    const details: Electron.CookiesSetDetails = {
-      url: cookieUrl,
-      name: cookie.name,
-      value: cookie.value,
-      path: cookiePath,
-      secure: Boolean(cookie.secure),
-      httpOnly: Boolean(cookie.httpOnly),
-      sameSite: cookie.sameSite,
-      expirationDate: Math.floor(Date.now() / 1000) + SESSION_COOKIE_TTL_SECONDS,
-    };
-    // Preserve strict host-only scoping (never widen a host-only or __Host- cookie to subdomains)
-    if (!cookie.hostOnly && !cookie.name.startsWith('__Host-')) {
-      details.domain = cookie.domain;
-    }
+    const plan = buildPersistedCookieDetails(cookie, partition, workspaceState.services);
+    if (!plan) return;
+    if (persistingCookieKeys.has(plan.dedupeKey)) return;
+    persistingCookieKeys.add(plan.dedupeKey);
 
     ses.cookies
-      .set(details)
+      .set(plan.details)
       .catch(() => {
         // ignore cookies rejected by browser prefix/SameSite rules
       })
       .finally(() => {
-        setTimeout(() => persistingCookieKeys.delete(dedupeKey), 2000);
+        setTimeout(() => persistingCookieKeys.delete(plan.dedupeKey), 2000);
       });
   });
 
@@ -699,15 +633,6 @@ function getOrCreateRuntimeStatus(service: ServiceInstance): ServiceRuntimeStatu
   return existing;
 }
 
-function isAllowedWebUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
 function assertMainWindowSender(event: Electron.IpcMainInvokeEvent): void {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
     throw new Error('Unauthorized IPC caller');
@@ -722,96 +647,7 @@ function assertMainWindowSender(event: Electron.IpcMainInvokeEvent): void {
   }
 }
 
-const MAX_ICON_BYTES = 256 * 1024;
 const iconFetchInFlight = new Set<string>();
-
-function matchKnownBrandIconKey(rawUrl: string): string | null {
-  try {
-    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
-    if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be') return 'youtube';
-    if (host === 'chatgpt.com' || host === 'chat.openai.com') return 'chatgpt';
-    if (host === 'claude.ai') return 'claude';
-    if (host === 'gemini.google.com') return 'gemini';
-    if (host === 'github.com' || host.endsWith('.github.com')) return 'github';
-    if (host === 'reddit.com' || host.endsWith('.reddit.com')) return 'reddit';
-    if (host === 'slack.com' || host.endsWith('.slack.com')) return 'slack';
-    if (host === 'open.spotify.com' || host === 'spotify.com') return 'music';
-    if (host === 'discord.com' || host.endsWith('.discord.com')) return 'discord';
-    if (host === 'web.whatsapp.com' || host === 'whatsapp.com') return 'whatsapp';
-    if (host === 'web.telegram.org' || host === 'telegram.org') return 'telegram';
-    if (host === 'x.com' || host === 'twitter.com') return 'x';
-    if (host === 'mail.google.com') return 'gmail';
-    if (host === 'calendar.google.com') return 'calendar';
-    if (host === 'messages.google.com') return 'sms';
-    if (host === 'drive.google.com' || host === 'docs.google.com') return 'drive';
-    if (host === 'notion.so' || host.endsWith('.notion.so')) return 'notion';
-    if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'instagram';
-    if (host === 'linkedin.com' || host.endsWith('.linkedin.com')) return 'linkedin';
-    if (host === 'netflix.com' || host.endsWith('.netflix.com')) return 'netflix';
-    if (host === 'twitch.tv' || host.endsWith('.twitch.tv')) return 'twitch';
-    if (
-      host === 'bitwarden.com' ||
-      host.endsWith('.bitwarden.com') ||
-      host.endsWith('.bitwarden.eu') ||
-      host.includes('vaultwarden')
-    ) {
-      return 'bitwarden';
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function detectSafeImageMime(buf: Buffer, contentTypeHeader: string): string | null {
-  if (buf.length < 32 || buf.length > MAX_ICON_BYTES) return null;
-  // PNG
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
-  // JPEG
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
-  // GIF
-  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
-  // WebP
-  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
-    return 'image/webp';
-  }
-  // ICO / CUR
-  if (buf[0] === 0x00 && buf[1] === 0x00 && (buf[2] === 0x01 || buf[2] === 0x02) && buf[3] === 0x00) {
-    return 'image/x-icon';
-  }
-  // SVG (only allow clean static SVG without scripts or event handlers)
-  const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart();
-  if (
-    (contentTypeHeader.toLowerCase().includes('svg') || head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) &&
-    !/<script\b|javascript:|on[a-z]+\s*=/i.test(buf.toString('utf8'))
-  ) {
-    return 'image/svg+xml';
-  }
-  return null;
-}
-
-function scoreFaviconCandidate(url: string, rel = '', sizes = ''): number {
-  let score = 0;
-  const lowerUrl = url.toLowerCase();
-  const lowerRel = rel.toLowerCase();
-  if (lowerRel.includes('apple-touch-icon')) score += 110;
-  else if (lowerRel.includes('manifest')) score += 95;
-  else if (lowerRel.includes('icon')) score += 45;
-  if (lowerUrl.endsWith('.svg') || lowerUrl.includes('.svg?')) score += 95;
-  else if (lowerUrl.endsWith('.png') || lowerUrl.includes('.png?')) score += 55;
-  else if (lowerUrl.endsWith('.webp') || lowerUrl.includes('.webp?')) score += 50;
-  else if (lowerUrl.endsWith('.ico') || lowerUrl.includes('.ico?')) score += 15;
-
-  const sizeMatch = sizes.match(/(\d+)\s*x\s*(\d+)/i);
-  if (sizeMatch) {
-    const dim = Number(sizeMatch[1]) || 0;
-    if (dim >= 128) score += 90;
-    else if (dim >= 64) score += 70;
-    else if (dim >= 32) score += 35;
-    else if (dim > 0 && dim <= 16) score -= 20;
-  }
-  return score;
-}
 
 async function fetchIconAsDataUrl(ses: Electron.Session, iconUrl: string): Promise<string | null> {
   if (!isAllowedWebUrl(iconUrl)) return null;
@@ -1040,41 +876,6 @@ async function discoverAndPersistServiceIcon(
 
 let fullscreenServiceId: string | null = null;
 
-function isSafeExternalProtocol(rawUrl: string): boolean {
-  return /^(mailto:[^\s<>"{}|\\^`]{3,320}|tel:[+0-9().\- ]{3,32})$/i.test(rawUrl.trim());
-}
-
-function getRegistrableDomain(hostname: string): string {
-  const parts = hostname.toLowerCase().replace(/^www\./, '').split('.').filter(Boolean);
-  if (parts.length <= 2) return parts.join('.');
-  const lastTwo = parts.slice(-2).join('.');
-  if (['co.uk', 'com.au', 'co.jp', 'com.br', 'co.in'].includes(lastTwo) && parts.length >= 3) {
-    return parts.slice(-3).join('.');
-  }
-  return lastTwo;
-}
-
-function isSameAppOrOrigin(targetUrl: string, serviceUrl: string, partition: string): boolean {
-  try {
-    const t = new URL(targetUrl);
-    const s = new URL(serviceUrl);
-    if (t.origin === s.origin) return true;
-    const tDom = getRegistrableDomain(t.hostname);
-    const sDom = getRegistrableDomain(s.hostname);
-    if (tDom && tDom === sDom) return true;
-    // Keep Google Workspace / Docs / Drive / Calendar links inside shared Google sessions when navigated from Google
-    if (
-      isGoogleSessionPartition(partition) &&
-      (tDom === 'google.com' || t.hostname.endsWith('.googleusercontent.com'))
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 function openExternalLink(url: string, partition: string): void {
   if (isSafeExternalProtocol(url)) {
     if (!IS_DOCKER) {
@@ -1285,19 +1086,6 @@ function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstan
   });
 }
 
-const TRANSIENT_NETWORK_ERRORS = new Set([
-  -2, // ERR_FAILED
-  -7, // ERR_TIMED_OUT
-  -21, // ERR_NETWORK_CHANGED
-  -100, // ERR_CONNECTION_CLOSED
-  -101, // ERR_CONNECTION_RESET
-  -105, // ERR_NAME_NOT_RESOLVED
-  -106, // ERR_INTERNET_DISCONNECTED
-  -109, // ERR_ADDRESS_UNREACHABLE
-  -118, // ERR_CONNECTION_TIMED_OUT
-  -137, // ERR_NAME_RESOLUTION_FAILED
-]);
-const RETRY_DELAYS_SEC = [3, 6, 12, 20, 30];
 const failedServiceUrls = new Map<string, string>();
 const serviceRetryTimers = new Map<string, NodeJS.Timeout>();
 const serviceRetryAttempts = new Map<string, number>();
@@ -1596,43 +1384,14 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       }
     }
 
-    const esc = (str: string) =>
-      str
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-
-    const safeUrl = esc(targetUrl);
-    const safeErr = esc(`${errorDescription || 'LOAD_FAILED'} (${errorCode})`);
-    const isLocalMdns = /\.local\b/i.test(targetUrl);
-    const hint = IS_DOCKER
-      ? isLocalMdns
-        ? 'mDNS (.local) hostnames do not resolve inside Docker bridge networking. Right-click this app in the sidebar → Edit App and enter your LAN IP (e.g. http://192.168.1.x:8123) or HTTPS URL.'
-        : 'Check that your Docker container has working internet & DNS resolution (e.g. container DNS settings), or right-click this app in the sidebar → Edit App to verify the URL.'
-      : 'Check your internet connection, VPN, or DNS settings. You can click Retry Now below, press Ctrl+R, or right-click the app in the sidebar → Edit App.';
-
-    const html = `<!doctype html><html><head><meta charset="utf-8"><style>
-      body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0c0f14;color:#eef2f7;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}
-      .card{max-width:520px;width:100%;background:#141922;border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:26px}
-      h1{font-size:18px;margin:0 0 10px}
-      p{font-size:13.5px;color:#9aa6b8;line-height:1.5;margin:0 0 12px}
-      code{display:block;background:#0c0f14;border:1px solid rgba(255,255,255,.1);border-radius:8px;padding:9px 11px;font-size:12px;color:#f59e0b;word-break:break-all;margin-bottom:12px}
-      .err{color:#f87171;font-size:12px;font-family:monospace;margin-bottom:14px}
-      .actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px}
-      .retry-btn{display:inline-flex;align-items:center;gap:6px;background:#f59e0b;color:#111317;text-decoration:none;font-weight:600;font-size:13px;padding:9px 16px;border-radius:8px}
-      .retry-btn:hover{background:#fbbf24}
-      .retry-note{font-size:12px;color:#9aa6b8}
-    </style></head><body><div class="card">
-      <h1>Could not load ${esc(service.name)}</h1>
-      <code>${safeUrl}</code>
-      <div class="err">${safeErr}</div>
-      <p>${esc(hint)}</p>
-      <div class="actions">
-        <a class="retry-btn" href="${safeUrl}">↻ Retry Now</a>
-        ${autoRetryNote ? `<span class="retry-note">${esc(autoRetryNote)}</span>` : ''}
-      </div>
-    </div></body></html>`;
+    const html = buildLoadErrorHtml({
+      serviceName: service.name,
+      targetUrl,
+      errorCode,
+      errorDescription,
+      isDocker: IS_DOCKER,
+      autoRetryNote,
+    });
 
     wc.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
   });
@@ -1829,28 +1588,6 @@ function layoutActiveView(): void {
       view.setVisible(false);
     }
   }
-}
-
-const NEVER_AUTO_SLEEP_PRESETS = new Set([
-  'whatsapp',
-  'telegram',
-  'google-messages',
-  'discord',
-  'gmail',
-  'outlook',
-  'proton-mail',
-  'slack',
-  'teams',
-  'bitwarden',
-]);
-
-function isProtectedFromAutoSleep(svc: ServiceInstance): boolean {
-  return (
-    svc.category === 'messaging' ||
-    svc.category === 'mail-calendar' ||
-    NEVER_AUTO_SLEEP_PRESETS.has(svc.presetId) ||
-    isVaultService(svc)
-  );
 }
 
 function runIdleTabAutoSleep(): void {
@@ -2230,11 +1967,7 @@ ipcMain.handle('tabby:reveal-download', (event, rawFilePath: string) => {
   assertMainWindowSender(event);
   if (IS_DOCKER || typeof rawFilePath !== 'string' || !rawFilePath.trim()) return { ok: false };
   const resolved = path.resolve(rawFilePath);
-  const downloadsRoot = path.resolve(DOWNLOADS_DIR);
-  const normResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-  const normRoot = process.platform === 'win32' ? downloadsRoot.toLowerCase() : downloadsRoot;
-  // Strict containment check: only allow revealing files actually inside DOWNLOADS_DIR
-  if (normResolved !== normRoot && !normResolved.startsWith(normRoot + path.sep)) {
+  if (!isPathContainedIn(resolved, DOWNLOADS_DIR)) {
     throw new Error('Path outside Downloads directory');
   }
   if (!fs.existsSync(resolved)) return { ok: false };
@@ -3300,36 +3033,8 @@ function startSyncAndWatchers(): void {
   });
 }
 
-function isPrivateLanHost(rawUrl: string): boolean {
-  try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    return (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host.endsWith('.local') ||
-      host.endsWith('.lan') ||
-      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
-      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)
-    );
-  } catch {
-    return false;
-  }
-}
-
 // ─── Built-in SHA-512 Verified Auto-Updater (GitHub Releases) ────────────────
-const GITHUB_RELEASES_BASE = 'https://github.com/d1same/tabby/releases';
-const RELEASES_PAGE_URL = `${GITHUB_RELEASES_BASE}/latest`;
-const LATEST_YML_URL = `${GITHUB_RELEASES_BASE}/latest/download/latest.yml`;
 const IS_PORTABLE = Boolean(process.env.PORTABLE_EXECUTABLE_FILE);
-const MAX_UPDATE_BYTES = 512 * 1024 * 1024; // 512 MB safety cap
-
-interface ParsedUpdateManifest {
-  version: string;
-  fileName: string;
-  sha512: string;
-  downloadUrl: string;
-}
 
 let updateStatus: AppUpdateStatus = {
   currentVersion: app.getVersion(),
@@ -3357,58 +3062,6 @@ function setUpdateStatus(patch: Partial<AppUpdateStatus>): AppUpdateStatus {
   updateStatus = { ...updateStatus, ...patch };
   emitUpdateStatus();
   return { ...updateStatus };
-}
-
-function isTrustedGitHubHttpsUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    return host === 'github.com' || host.endsWith('.githubusercontent.com');
-  } catch {
-    return false;
-  }
-}
-
-function isNewerSemver(latest: string, current: string): boolean {
-  const parse = (v: string): [number, number, number, string] | null => {
-    const cleaned = v.trim().replace(/^v/i, '');
-    const m = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(cleaned);
-    if (!m) return null;
-    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] || ''];
-  };
-  const a = parse(latest);
-  const b = parse(current);
-  if (!a || !b) return false;
-  for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] > b[i];
-  }
-  // Stable release beats prerelease of the same major.minor.patch
-  if (!a[3] && b[3]) return true;
-  return false;
-}
-
-function parseLatestYml(yamlText: string): ParsedUpdateManifest | null {
-  const readScalar = (key: string): string | null => {
-    const re = new RegExp(`^${key}:\\s*['"]?([^'"\\r\\n]+)['"]?\\s*$`, 'm');
-    const match = re.exec(yamlText);
-    return match ? match[1].trim() : null;
-  };
-  const version = readScalar('version');
-  const fileName = readScalar('path');
-  const sha512 = readScalar('sha512');
-  if (!version || !fileName || !sha512) return null;
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) return null;
-  if (!/^[A-Za-z0-9._-]+\.exe$/.test(fileName)) return null;
-  if (!/^[A-Za-z0-9+/=]{86,92}$/.test(sha512)) return null;
-  if (Buffer.from(sha512, 'base64').length !== 64) return null;
-
-  return {
-    version,
-    fileName,
-    sha512,
-    downloadUrl: `${GITHUB_RELEASES_BASE}/download/v${encodeURIComponent(version)}/${encodeURIComponent(fileName)}`,
-  };
 }
 
 async function checkForAppUpdates(silent = false): Promise<AppUpdateStatus> {
@@ -3589,11 +3242,7 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
     }
 
     const actualDigest = hash.digest();
-    const expectedDigest = Buffer.from(meta.sha512, 'base64');
-    if (
-      actualDigest.length !== expectedDigest.length ||
-      !crypto.timingSafeEqual(actualDigest, expectedDigest)
-    ) {
+    if (!verifySha512Digest(actualDigest, meta.sha512)) {
       throw new Error('SHA-512 integrity check failed — download was discarded for your security.');
     }
 

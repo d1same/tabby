@@ -1,6 +1,6 @@
 # Tabby — Feature Map & Regression Checklist
 
-> Living map of every user-facing feature in Tabby. After any edit, check the feature's **Adjacent Features** and run `npm run build && npm test` (plus live UI/runtime verification where applicable) before calling a change done.
+> Living map of every user-facing feature in Tabby. After any edit, check the feature's **Adjacent Features** and run `./scripts/verify` (full workspace build, real behavioral & security tests, `npm audit --omit=dev`, and tracked-file hygiene) before calling a change done.
 
 ---
 
@@ -13,10 +13,10 @@
   - Unread badge counts, unread dots, background-running indicator dots, and Settings gear icon + amber update dot (must remain visible in BOTH collapsed and expanded sidebar modes).
   - Keyboard shortcuts: `Ctrl+1..9`, `Ctrl+Tab`, `Ctrl+K` (Quick Switcher), `Ctrl+,` (Settings), `Ctrl+F` (Find in Page), `Ctrl++/-/0` (Zoom), `Ctrl+Shift+B` (Top Bar), `Alt+Shift+T` (global toggle).
 - **Adjacent Features to Check:** Overlays hiding `WebContentsView` (`syncBounds`), Find Bar & Download Strip sitting above `stageRef` so they are never occluded by `WebContentsView`, window geometry save/restore.
-- **Verification:** `npm run build && npm test`; verify both collapsed & expanded sidebar and Dark/Light themes render all icons cleanly.
+- **Verification:** `./scripts/verify`; verify both collapsed & expanded sidebar and Dark/Light themes render all icons cleanly.
 
 ## 2. Apps, Presets & Automatic Website Icon Discovery
-- **Files:** `packages/shared/src/catalog.ts`, `apps/tabby-core/renderer/components/AddServiceModal.tsx`, `apps/tabby-core/renderer/components/ServiceIcon.tsx`, `apps/tabby-core/electron/main.ts` (`discoverAndPersistServiceIcon`, `matchKnownBrandIconKey`)
+- **Files:** `packages/shared/src/catalog.ts`, `apps/tabby-core/renderer/components/AddServiceModal.tsx`, `apps/tabby-core/renderer/components/ServiceIcon.tsx`, `apps/tabby-core/electron/securityPolicy.ts` (`matchKnownBrandIconKey`, `detectSafeImageMime`, `scoreFaviconCandidate`), `apps/tabby-core/electron/main.ts` (`discoverAndPersistServiceIcon`)
 - **Features:**
   - Built-in presets (WhatsApp, Telegram, Android SMS, Discord, Gmail, Calendar, X, Home Assistant, Slack, Outlook, Proton Mail, Bitwarden/Vaultwarden, YouTube, ChatGPT, Claude, Gemini, GitHub, Reddit, Notion, Instagram, LinkedIn, Netflix, Twitch, Proxmox, Unraid, etc.).
   - Quick Add Custom Website bar with live 52×52 real-time favicon preview (`tabby:preview-site-icon`), HTML/manifest/DOM icon scraping + DuckDuckGo/Google fallbacks, SVG script rejection, magic-byte validation, and `data:` URI persistence in `service.customIconUrl`.
@@ -24,7 +24,7 @@
 - **Adjacent Features to Check:** Server Sync icon preservation (`isSafeCustomIconUrl` in gateway), startup latency (6s deferred backfill).
 
 ## 3. Google Sign-In, Passkeys & Bitwarden / Vaultwarden
-- **Files:** `apps/tabby-core/electron/main.ts` (`NATIVE_ELECTRON_UA`, `CHROME_UA`, `configurePartitionSession`), `apps/tabby-core/electron/servicePreload.ts`, `packages/shared/src/catalog.ts`
+- **Files:** `apps/tabby-core/electron/securityPolicy.ts` (`isGoogleSessionPartition`, `isGoogleAuthUrl`, `isVaultService`, `isVaultPartitionOrDomain`, `buildPersistedCookieDetails`), `apps/tabby-core/electron/main.ts`, `apps/tabby-core/electron/servicePreload.ts`, `packages/shared/src/catalog.ts`
 - **Features:**
   - Shared `persist:group-google` partition keeps Electron's untouched native UA (`NATIVE_ELECTRON_UA`) so Google Sign-In & 2FA pass without `/v3/signin/rejected`; skips notification global patching on `accounts.google.com`.
   - Non-Google partitions use clean `CHROME_UA` + synchronous `window.chrome.{csi,loadTimes,app}` shim for WhatsApp, Cloudflare, and third-party "Sign in with Google".
@@ -33,7 +33,7 @@
 - **Adjacent Features to Check:** Session cookie persistence MUST exclude password vaults (`isVaultPartitionOrDomain`); OAuth popups (`window.opener`) in `setWindowOpenHandler`.
 
 ## 4. Windows Notifications, Click-to-Open-Chat & OTP Auto-Copy
-- **Files:** `apps/tabby-core/electron/servicePreload.ts`, `apps/tabby-core/electron/main.ts` (`tabby:service-notification`, `showAndFocusWindow`), `apps/tabby-core/renderer/App.tsx` (`onFocusService`)
+- **Files:** `apps/tabby-core/electron/servicePreload.ts`, `apps/tabby-core/electron/securityPolicy.ts` (`extractOtpCode`), `apps/tabby-core/electron/main.ts` (`tabby:service-notification`, `showAndFocusWindow`), `apps/tabby-core/renderer/App.tsx` (`onFocusService`)
 - **Features:**
   - Auto-detects 2FA/OTP codes from SMS/email/chat notifications and copies them to clipboard automatically.
   - Routes all desktop chat/email/SMS notifications through strong-referenced `Electron.Notification` instances with `tag` deduplication and programmatic `.close()` sync.
@@ -42,7 +42,7 @@
 - **Adjacent Features to Check:** Do Not Disturb toggle (`workspaceState.dndEnabled`), per-app `notificationsEnabled`, tray menu DND sync.
 
 ## 5. Smart External Links, Lightboxes, Fullscreen Video, Screen Share & Chat UX
-- **Files:** `apps/tabby-core/electron/main.ts` (`setWindowOpenHandler`, `openPopupWindow`, `setDisplayMediaRequestHandler`, `layoutActiveView`, `context-menu`), `apps/tabby-core/renderer/App.tsx`, `apps/tabby-core/renderer/components/SettingsModal.tsx`
+- **Files:** `apps/tabby-core/electron/securityPolicy.ts` (`isAllowedWebUrl`, `isSafeExternalProtocol`, `isSameAppOrOrigin`, `isPathContainedIn`), `apps/tabby-core/electron/main.ts` (`setWindowOpenHandler`, `openPopupWindow`, `setDisplayMediaRequestHandler`, `layoutActiveView`, `context-menu`), `apps/tabby-core/renderer/App.tsx`, `apps/tabby-core/renderer/components/SettingsModal.tsx`
 - **Features:**
   - External links clicked in chats/emails NEVER hijack the chat tab — open in **Default Browser** (desktop default) or a free-floating **Tabby Popup** (configurable in Settings; Docker default).
   - Safe `mailto:` / `tel:` handoff on desktop while strictly blocking `file:`, `javascript:`, etc.
@@ -53,7 +53,7 @@
 - **Adjacent Features to Check:** OAuth popups (must still open with `window.opener`), `ResizeObserver` bounds when Find Bar or Download Strip toggles.
 
 ## 6. Session Persistence, Error Recovery & Performance
-- **Files:** `apps/tabby-core/electron/main.ts` (`flushAllSessionStores`, `reloadServiceView`, `runIdleTabAutoSleep`, `loadWindowState`), `apps/tabby-core/renderer/components/SettingsModal.tsx`
+- **Files:** `apps/tabby-core/electron/errorPage.ts` (`TRANSIENT_NETWORK_ERRORS`, `RETRY_DELAYS_SEC`, `buildLoadErrorHtml`), `apps/tabby-core/electron/securityPolicy.ts` (`buildPersistedCookieDetails`, `isProtectedFromAutoSleep`), `apps/tabby-core/electron/main.ts` (`flushAllSessionStores`, `reloadServiceView`, `runIdleTabAutoSleep`, `loadWindowState`), `apps/tabby-core/renderer/components/SettingsModal.tsx`
 - **Features:**
   - Graceful SQLite cookie & localStorage flushing every 5 minutes and on `before-quit` (bounded 1.8s timeout).
   - Optional **Keep Session Cookies Across Restarts** (ON by default; preserves `Secure`/`HttpOnly`/`SameSite`/`__Host-`/host-only invariants; excludes password vaults).
@@ -63,16 +63,16 @@
 - **Adjacent Features to Check:** Auto-updater quit flow (flushes cookies before launching installer), hibernate/sleep actions keeping login sessions intact.
 
 ## 7. Server Workspace Sync & Tabby Gateway Security (Docker / Unraid)
-- **Files:** `apps/tabby-gateway/src/server.ts`, `apps/tabby-gateway/src/auth.ts`, `apps/tabby-gateway/test/gateway.test.ts`, `apps/tabby-core/electron/main.ts`
+- **Files:** `apps/tabby-gateway/src/server.ts`, `apps/tabby-gateway/src/auth.ts`, `apps/tabby-gateway/test/gateway.test.ts`, `apps/tabby-core/electron/securityPolicy.ts` (`isPrivateLanHost`), `apps/tabby-core/electron/main.ts`
 - **Features:**
   - Authenticated workspace sync (`POST /api/workspace/pair`, `POST /api/workspace/unpair`, `GET/PUT /api/workspace`) using SHA-256-hashed, 90-day expiring, revocable `tabby_sync_` tokens encrypted with Windows DPAPI (`safeStorage`).
   - Syncs apps, websites, icons, workspaces, and preferences — NEVER cookies or website passwords.
   - Live `fs.watchFile` reload inside Docker; HTTPS enforced for non-LAN servers.
   - Mandatory per-user login, PIN lock, CSRF/CSWSH protection, File Vault path/symlink containment, strict CSP, and Selkies WebRTC streaming proxy.
-- **Verification:** `npm test --workspace=@tabby/gateway` (9/9 automated security tests).
+- **Verification:** `./scripts/verify` (includes `npm test --workspace=@tabby/gateway` — 9/9 automated security tests).
 
 ## 8. Built-in SHA-512 Auto-Updater & CI Release Pipeline
-- **Files:** `apps/tabby-core/electron/main.ts` (`parseLatestYml`, `checkForAppUpdates`, `downloadAndInstallUpdate`), `apps/tabby-core/renderer/components/SettingsModal.tsx`, `.github/workflows/build-windows.yml`, `.github/workflows/publish-docker.yml`, `Dockerfile`, `apps/tabby-core/electron-builder.yml`, `apps/tabby-core/assets/icon.ico`
+- **Files:** `apps/tabby-core/electron/updater.ts` (`parseLatestYml`, `isNewerSemver`, `isTrustedGitHubHttpsUrl`, `verifySha512Digest`), `apps/tabby-core/electron/main.ts` (`checkForAppUpdates`, `downloadAndInstallUpdate`), `apps/tabby-core/renderer/components/SettingsModal.tsx`, `.github/workflows/build-windows.yml`, `.github/workflows/publish-docker.yml`, `Dockerfile`, `apps/tabby-core/electron-builder.yml`, `apps/tabby-core/assets/icon.ico`, `scripts/verify`
 - **Features:**
   - Automatic update checks (15s after launch + every 6h) and manual **Check for Updates** + 1-click **Download & Install** with live progress bar in Settings.
   - Enforces HTTPS GitHub Releases allowlist, strict `.exe` filename allowlist, 512 MB cap, constant-time `crypto.timingSafeEqual` SHA-512 verification, cleanup on mismatch, and `shell: false`.
