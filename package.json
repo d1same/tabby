@@ -13,7 +13,7 @@
     "dev:gateway": "npm run dev --workspace=@tabby/gateway",
     "dev:core": "npm run dev --workspace=@tabby/core",
     "dev:desktop": "npm run dev --workspace=@tabby/desktop",
-    "test": "npm run test --workspace=@tabby/gateway",
+    "test": "npm run test --workspace=@tabby/gateway && npm run test --workspace=@tabby/core",
     "dist:win": "npm run build --workspace=@tabby/shared && npm run dist:win --workspace=@tabby/desktop"
   },
   "engines": {
