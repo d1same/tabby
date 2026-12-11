@@ -97,15 +97,17 @@ export const Sidebar: React.FC<Props> = ({
       </div>
 
       <div className="workspace-strip">
-        {workspaces.map((ws) => (
-          <button
-            key={ws.id}
-            className={`ws-pill ${activeWorkspaceId === ws.id ? 'active' : ''}`}
-            onClick={() => onSelectWorkspace(ws.id)}
-          >
-            {ws.name}
-          </button>
-        ))}
+        {[...workspaces]
+          .sort((a, b) => a.order - b.order)
+          .map((ws) => (
+            <button
+              key={ws.id}
+              className={`ws-pill ${activeWorkspaceId === ws.id ? 'active' : ''}`}
+              onClick={() => onSelectWorkspace(ws.id)}
+            >
+              {ws.name}
+            </button>
+          ))}
       </div>
 
       <div className="service-list">

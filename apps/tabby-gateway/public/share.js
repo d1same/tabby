@@ -17,7 +17,7 @@
   (async () => {
     try {
       const res = await fetch('/api/public/share/' + encodeURIComponent(token));
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Share not found');
       shareMeta = data;
       document.getElementById('share-loading').classList.add('hidden');
@@ -58,11 +58,15 @@
         throw new Error(err.error || 'Download failed');
       }
       const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = shareMeta.fileName;
+      a.style.display = 'none';
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(a.href);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove('hidden');

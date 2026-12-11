@@ -4,6 +4,7 @@ set -euo pipefail
 export DISPLAY="${DISPLAY:-:1}"
 export TABBY_DATA_DIR="${TABBY_DATA_DIR:-/data}"
 export TABBY_DOCKER=1
+export TABBY_GATEWAY_INTERNAL_URL="${TABBY_GATEWAY_INTERNAL_URL:-http://127.0.0.1:${TABBY_GATEWAY_PORT:-8080}}"
 export HOME="${HOME:-/home/tabby}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-tabby}"
 export PULSE_SERVER="${PULSE_SERVER:-unix:/tmp/pulse/native}"

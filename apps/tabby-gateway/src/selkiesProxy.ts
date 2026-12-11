@@ -54,8 +54,9 @@ export function createSelkiesProxy(
         }
       }
 
-      if (req.originalUrl === '/stream') {
-        res.redirect(302, '/stream/');
+      const [rawPath, rawQuery] = (req.originalUrl || '/stream/').split('?');
+      if (rawPath === '/stream') {
+        res.redirect(302, rawQuery ? `/stream/?${rawQuery}` : '/stream/');
         return;
       }
 
@@ -90,6 +91,9 @@ export function createSelkiesProxy(
           }
           res.setHeader('X-Frame-Options', 'SAMEORIGIN');
           res.setHeader('Content-Security-Policy', STREAM_CSP);
+          proxyRes.on('error', () => {
+            if (!res.destroyed) res.destroy();
+          });
           proxyRes.pipe(res);
         }
       );
@@ -108,7 +112,9 @@ export function createSelkiesProxy(
         }
       });
 
-      req.on('aborted', () => proxyReq.destroy());
+      res.on('close', () => {
+        if (!res.writableEnded) proxyReq.destroy();
+      });
       req.pipe(proxyReq);
     });
   };
@@ -116,11 +122,12 @@ export function createSelkiesProxy(
   const attachUpgrade = (server: http.Server) => {
     server.on('upgrade', (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
       const urlPath = (req.url || '').split('?')[0];
-      if (!urlPath.startsWith('/stream')) {
+      if (urlPath !== '/stream' && !urlPath.startsWith('/stream/')) {
         return;
       }
 
-      if (!isAllowedOrigin(req, config)) {
+      const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+      if (fetchSite === 'cross-site' || !isAllowedOrigin(req, config)) {
         clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         clientSocket.destroy();
         return;
@@ -164,7 +171,23 @@ export function createSelkiesProxy(
         headers,
       });
 
+      let upgraded = false;
+      const onPreUpgradeClose = () => {
+        if (!upgraded) proxyReq.destroy();
+      };
+      clientSocket.once('close', onPreUpgradeClose);
+      clientSocket.once('error', onPreUpgradeClose);
+
       proxyReq.on('upgrade', (proxyRes, upstreamSocket, upstreamHead) => {
+        upgraded = true;
+        clientSocket.off('close', onPreUpgradeClose);
+        clientSocket.off('error', onPreUpgradeClose);
+
+        if (clientSocket.destroyed) {
+          upstreamSocket.destroy();
+          return;
+        }
+
         if ('setNoDelay' in clientSocket && typeof clientSocket.setNoDelay === 'function') {
           clientSocket.setNoDelay(true);
         }
@@ -210,15 +233,24 @@ export function createSelkiesProxy(
       });
 
       proxyReq.on('response', (proxyRes) => {
-        clientSocket.write(
-          `HTTP/1.1 ${proxyRes.statusCode || 502} ${proxyRes.statusMessage || 'Bad Gateway'}\r\nConnection: close\r\n\r\n`
-        );
-        clientSocket.destroy();
+        proxyRes.resume();
+        clientSocket.off('close', onPreUpgradeClose);
+        clientSocket.off('error', onPreUpgradeClose);
+        if (!clientSocket.destroyed) {
+          clientSocket.write(
+            `HTTP/1.1 ${proxyRes.statusCode || 502} ${proxyRes.statusMessage || 'Bad Gateway'}\r\nConnection: close\r\n\r\n`
+          );
+          clientSocket.destroy();
+        }
       });
 
       proxyReq.on('error', () => {
-        clientSocket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
-        clientSocket.destroy();
+        clientSocket.off('close', onPreUpgradeClose);
+        clientSocket.off('error', onPreUpgradeClose);
+        if (!clientSocket.destroyed) {
+          clientSocket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+          clientSocket.destroy();
+        }
       });
 
       proxyReq.end();

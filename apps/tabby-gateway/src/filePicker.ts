@@ -64,9 +64,13 @@ export class FilePickerHub {
     multiple?: boolean;
     accept?: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
   }): Promise<FilePickerResult> {
     if (!this.hasSubscribers()) {
       return Promise.resolve({ cancelled: true, paths: [], reason: 'no-browser-client' });
+    }
+    if (input.signal?.aborted) {
+      return Promise.resolve({ cancelled: true, paths: [], reason: 'caller-disconnected' });
     }
 
     // Cancel any stale prior picker so only one dialog is active at a time
@@ -84,12 +88,23 @@ export class FilePickerHub {
     };
 
     return new Promise<FilePickerResult>((resolve) => {
+      const onAbort = () => {
+        this.cancelRequest(requestId, 'caller-disconnected');
+      };
       const timer = setTimeout(() => {
         this.cancelRequest(requestId, 'timeout');
       }, input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
       timer.unref();
 
-      this.pending.set(requestId, { event, resolve, timer });
+      input.signal?.addEventListener('abort', onAbort, { once: true });
+      this.pending.set(requestId, {
+        event,
+        resolve: (result) => {
+          input.signal?.removeEventListener('abort', onAbort);
+          resolve(result);
+        },
+        timer,
+      });
       this.broadcast({ type: 'file-picker', data: event });
     });
   }

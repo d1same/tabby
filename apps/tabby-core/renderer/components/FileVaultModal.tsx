@@ -42,7 +42,11 @@ export const FileVaultModal: React.FC<Props> = ({ onClose, onToast }) => {
   }, []);
 
   const handleCopyPath = async (item: VaultFileItem) => {
-    const full = `${rootDir.replace(/\/+$/, '')}/${item.path}`;
+    const isWindowsPath = /^[a-zA-Z]:\\/.test(rootDir) || rootDir.includes('\\');
+    const sep = isWindowsPath ? '\\' : '/';
+    const cleanRoot = rootDir.replace(/[\\/]+$/, '');
+    const cleanRel = isWindowsPath ? item.path.replace(/\//g, '\\') : item.path;
+    const full = `${cleanRoot}${sep}${cleanRel}`;
     await window.tabbyAPI.copyText(full);
     onToast(`Copied file path: ${full}`);
   };

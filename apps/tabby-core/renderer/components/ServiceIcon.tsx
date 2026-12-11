@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 
 interface Props {
   iconKey: string;
@@ -9,6 +9,11 @@ interface Props {
   size?: number;
 }
 
+function isSafeImageSrc(src: string | undefined): boolean {
+  if (!src) return false;
+  return /^https?:\/\//i.test(src) || /^data:image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,/i.test(src);
+}
+
 export const ServiceIcon: React.FC<Props> = ({
   iconKey,
   accentColor = '#38BDF8',
@@ -17,7 +22,9 @@ export const ServiceIcon: React.FC<Props> = ({
   name,
   size = 28,
 }) => {
-  const imageSrc = customIconUrl || (iconKey === 'globe' ? faviconUrl : undefined);
+  const uid = useId();
+  const rawImageSrc = customIconUrl || (iconKey === 'globe' ? faviconUrl : undefined);
+  const imageSrc = isSafeImageSrc(rawImageSrc) ? rawImageSrc : undefined;
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
@@ -66,12 +73,12 @@ export const ServiceIcon: React.FC<Props> = ({
       return (
         <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
           <defs>
-            <linearGradient id="tg-grad" x1="24" y1="4" x2="24" y2="44" gradientUnits="userSpaceOnUse">
+            <linearGradient id={`${uid}-tg`} x1="24" y1="4" x2="24" y2="44" gradientUnits="userSpaceOnUse">
               <stop stopColor="#37AEE2" />
               <stop offset="1" stopColor="#1E96C8" />
             </linearGradient>
           </defs>
-          <circle cx="24" cy="24" r="20" fill="url(#tg-grad)" />
+          <circle cx="24" cy="24" r="20" fill={`url(#${uid}-tg)`} />
           <path
             d="M34.2 15.2c.4-1.5-.5-2.1-1.8-1.6L11.7 21.5c-1.4.5-1.4 1.3-.3 1.7l5.3 1.6 12.2-7.7c.6-.4 1.1-.2.7.2l-9.9 8.9-.4 5.5c.6 0 .8-.3 1.1-.6l2.7-2.6 5.5 4.1c1 .6 1.7.3 2-.9l3.6-16.5Z"
             fill="#FFFFFF"
@@ -179,7 +186,7 @@ export const ServiceIcon: React.FC<Props> = ({
       return (
         <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
           <defs>
-            <linearGradient id="gem-grad" x1="8" y1="40" x2="40" y2="8" gradientUnits="userSpaceOnUse">
+            <linearGradient id={`${uid}-gem`} x1="8" y1="40" x2="40" y2="8" gradientUnits="userSpaceOnUse">
               <stop offset="0%" stopColor="#FBBC04" />
               <stop offset="35%" stopColor="#EA4335" />
               <stop offset="70%" stopColor="#4285F4" />
@@ -188,7 +195,7 @@ export const ServiceIcon: React.FC<Props> = ({
           </defs>
           <path
             d="M24 5c2.2 10.6 8.4 16.8 19 19-10.6 2.2-16.8 8.4-19 19-2.2-10.6-8.4-16.8-19-19 10.6-2.2 16.8-8.4 19-19Z"
-            fill="url(#gem-grad)"
+            fill={`url(#${uid}-gem)`}
           />
         </svg>
       );
@@ -325,13 +332,13 @@ export const ServiceIcon: React.FC<Props> = ({
       return (
         <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
           <defs>
-            <linearGradient id="ig-grad" x1="6" y1="42" x2="42" y2="6" gradientUnits="userSpaceOnUse">
+            <linearGradient id={`${uid}-ig`} x1="6" y1="42" x2="42" y2="6" gradientUnits="userSpaceOnUse">
               <stop offset="0%" stopColor="#FCAF45" />
               <stop offset="45%" stopColor="#E1306C" />
               <stop offset="100%" stopColor="#5851DB" />
             </linearGradient>
           </defs>
-          <rect x="5" y="5" width="38" height="38" rx="11" fill="url(#ig-grad)" />
+          <rect x="5" y="5" width="38" height="38" rx="11" fill={`url(#${uid}-ig)`} />
           <rect x="13" y="13" width="22" height="22" rx="6.5" stroke="#FFFFFF" strokeWidth="2.8" />
           <circle cx="24" cy="24" r="5.2" stroke="#FFFFFF" strokeWidth="2.8" />
           <circle cx="30.5" cy="17.5" r="1.6" fill="#FFFFFF" />

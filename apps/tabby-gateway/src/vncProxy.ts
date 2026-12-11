@@ -24,7 +24,9 @@ export function isAllowedOrigin(req: IncomingMessage, config: GatewayConfig): bo
   }
 
   const allowedHosts = new Set<string>();
-  const reqHost = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+  const rawHost =
+    (config.trustProxy ? req.headers['x-forwarded-host'] : undefined) || req.headers.host || '';
+  const reqHost = rawHost.toString().split(',')[0].trim();
   if (reqHost) allowedHosts.add(reqHost.toLowerCase());
 
   if (config.publicUrl) {
@@ -95,7 +97,8 @@ export function attachVncWebSocketProxy(
       return;
     }
 
-    if (!isAllowedOrigin(req, config)) {
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (fetchSite === 'cross-site' || !isAllowedOrigin(req, config)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -182,14 +185,11 @@ export function attachVncWebSocketProxy(
 
     const cleanup = () => {
       tracked.delete(entry);
-      if (!target.destroyed) target.end();
+      if (!target.destroyed) target.destroy();
     };
 
     ws.on('close', cleanup);
-    ws.on('error', () => {
-      tracked.delete(entry);
-      if (!target.destroyed) target.destroy();
-    });
+    ws.on('error', cleanup);
   });
 
   const closeAll = () => {

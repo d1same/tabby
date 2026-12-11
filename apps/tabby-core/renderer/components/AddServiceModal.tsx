@@ -7,9 +7,11 @@ interface Props {
   workspaces: Workspace[];
   editingService: ServiceInstance | null;
   onClose: () => void;
-  onSave: (service: ServiceInstance) => void;
+  onSave: (service: ServiceInstance) => Promise<void> | void;
   onDelete?: (serviceId: string) => void;
 }
+
+const KNOWN_SESSION_GROUPS = new Set(['google', 'microsoft', 'proton', 'personal', 'work', 'isolated']);
 
 const CATEGORY_TABS: Array<{ id: 'all' | ServiceCategory; label: string }> = [
   { id: 'all', label: 'All' },
@@ -36,6 +38,15 @@ function guessNameFromUrl(rawUrl: string): string {
   }
 }
 
+function isValidHttpUrlInput(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export const AddServiceModal: React.FC<Props> = ({
   workspaces,
   editingService,
@@ -56,6 +67,8 @@ export const AddServiceModal: React.FC<Props> = ({
   const [customIconUrl, setCustomIconUrl] = useState<string | undefined>(editingService?.customIconUrl);
   const [fetchingIcon, setFetchingIcon] = useState(false);
   const [iconHint, setIconHint] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [category, setCategory] = useState<ServiceInstance['category']>(editingService?.category ?? 'custom');
   const [selectedWorkspaces, setSelectedWorkspaces] = useState<string[]>(
     editingService?.workspaceIds ?? ['all', 'home']
@@ -69,10 +82,21 @@ export const AddServiceModal: React.FC<Props> = ({
   const [sessionMode, setSessionMode] = useState(initialSessionMode);
 
   const previewSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const lastFetchedUrlRef = useRef<string>('');
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewSeqRef.current += 1;
+    };
+  }, []);
 
   const fetchPreviewIcon = async (targetUrl: string, allowBrandUpgrade = true) => {
     const trimmed = targetUrl.trim();
     if (!trimmed || trimmed === 'https://' || trimmed === 'http://') return;
+    lastFetchedUrlRef.current = trimmed;
     const seq = ++previewSeqRef.current;
     setFetchingIcon(true);
     setIconHint('Fetching website icon…');
@@ -81,7 +105,7 @@ export const AddServiceModal: React.FC<Props> = ({
         url: trimmed,
         partition: editingService?.sessionPartition,
       });
-      if (seq !== previewSeqRef.current) return;
+      if (!mountedRef.current || seq !== previewSeqRef.current) return;
       if (allowBrandUpgrade && res.brandIconKey) {
         setIconKey(res.brandIconKey);
         setCustomIconUrl(undefined);
@@ -94,11 +118,11 @@ export const AddServiceModal: React.FC<Props> = ({
         setIconHint('No favicon found yet — will also check when the page opens');
       }
     } catch {
-      if (seq === previewSeqRef.current) {
+      if (mountedRef.current && seq === previewSeqRef.current) {
         setIconHint('Could not reach site yet — will retry when opened');
       }
     } finally {
-      if (seq === previewSeqRef.current) {
+      if (mountedRef.current && seq === previewSeqRef.current) {
         setFetchingIcon(false);
       }
     }
@@ -111,6 +135,7 @@ export const AddServiceModal: React.FC<Props> = ({
     const trimmed = url.trim();
     if (!trimmed || trimmed === 'https://' || trimmed === 'http://') return;
     const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    if (normalized === lastFetchedUrlRef.current) return;
     try {
       const u = new URL(normalized);
       if (!u.hostname || (!u.hostname.includes('.') && u.hostname !== 'localhost')) return;
@@ -139,6 +164,8 @@ export const AddServiceModal: React.FC<Props> = ({
   }, [query, activeCat]);
 
   const choosePreset = (preset: ServicePreset) => {
+    setFormError(null);
+    lastFetchedUrlRef.current = '';
     setPresetId(preset.id);
     setName(preset.id === 'custom' ? '' : preset.name);
     setUrl(preset.url);
@@ -162,6 +189,7 @@ export const AddServiceModal: React.FC<Props> = ({
 
   const handleQuickAddWebsite = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const raw = quickUrl.trim();
     const normalized = raw ? (/^https?:\/\//i.test(raw) ? raw : `https://${raw}`) : 'https://';
     setPresetId('custom');
@@ -187,10 +215,19 @@ export const AddServiceModal: React.FC<Props> = ({
     );
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const trimmedUrl = url.trim();
+    if (!trimmedUrl || trimmedUrl === 'https://' || trimmedUrl === 'http://') {
+      setFormError('Please enter a valid website URL (e.g. https://example.com).');
+      return;
+    }
     const normalizedUrl = /^https?:\/\//i.test(trimmedUrl) ? trimmedUrl : `https://${trimmedUrl}`;
+    if (!isValidHttpUrlInput(normalizedUrl)) {
+      setFormError('URL must be a valid http:// or https:// web address.');
+      return;
+    }
     const id = editingService?.id ?? `svc-${presetId}-${Date.now().toString(36)}`;
     const sessionPartition =
       sessionMode === 'isolated' ? `persist:service-${id}` : `persist:group-${sessionMode}`;
@@ -214,7 +251,18 @@ export const AddServiceModal: React.FC<Props> = ({
       order: editingService?.order ?? Date.now(),
       createdAt: editingService?.createdAt ?? new Date().toISOString(),
     };
-    onSave(instance);
+    setSaving(true);
+    try {
+      await onSave(instance);
+    } catch (err) {
+      if (mountedRef.current) {
+        setFormError(err instanceof Error ? err.message : 'Failed to save app');
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSaving(false);
+      }
+    }
   };
 
   return (
@@ -292,6 +340,8 @@ export const AddServiceModal: React.FC<Props> = ({
             </>
           ) : (
             <form id="service-config-form" onSubmit={handleSubmit}>
+              {formError && <div className="inline-error">{formError}</div>}
+
               <div className="icon-preview-card">
                 <div className="icon-preview-box">
                   <ServiceIcon
@@ -368,6 +418,7 @@ export const AddServiceModal: React.FC<Props> = ({
                     onChange={(e) => {
                       const nextUrl = e.target.value;
                       setUrl(nextUrl);
+                      if (formError) setFormError(null);
                       if (!editingService && presetId === 'custom' && !name.trim()) {
                         const guessed = guessNameFromUrl(nextUrl);
                         if (guessed) setName(guessed);
@@ -382,8 +433,13 @@ export const AddServiceModal: React.FC<Props> = ({
                 <label htmlFor="svc-session">Login Session Profile</label>
                 <select id="svc-session" value={sessionMode} onChange={(e) => setSessionMode(e.target.value)}>
                   <option value="google">Shared: Google (Gmail, Calendar, Android SMS, YouTube, Gemini, Drive)</option>
+                  <option value="microsoft">Shared: Microsoft (Outlook, Teams, OneDrive)</option>
+                  <option value="proton">Shared: Proton (Proton Mail, Drive, Calendar)</option>
                   <option value="personal">Shared: Personal (share cookies across personal sites)</option>
                   <option value="work">Shared: Work (keep work accounts grouped together)</option>
+                  {!KNOWN_SESSION_GROUPS.has(sessionMode) && (
+                    <option value={sessionMode}>Shared: {sessionMode}</option>
+                  )}
                   <option value="isolated">Isolated Account (separate cookies — ideal for 2nd account)</option>
                 </select>
                 <p className="form-hint">
@@ -429,8 +485,8 @@ export const AddServiceModal: React.FC<Props> = ({
               Cancel
             </button>
             {step === 'form' && (
-              <button type="submit" form="service-config-form" className="btn btn-primary">
-                {editingService ? 'Save Changes' : 'Add to Tabby'}
+              <button type="submit" form="service-config-form" className="btn btn-primary" disabled={saving}>
+                {saving ? 'Saving…' : editingService ? 'Save Changes' : 'Add to Tabby'}
               </button>
             )}
           </div>

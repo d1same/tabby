@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -39,8 +40,20 @@ function getClientKey(req: Request): string {
 
 function resolveRequestBaseUrl(req: Request, config: GatewayConfig): string {
   if (config.publicUrl) return config.publicUrl;
-  const proto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
-  const host = (req.get('x-forwarded-host') || req.get('host') || `localhost:${config.port}`).split(',')[0].trim();
+  const proto = (
+    (config.trustProxy ? req.get('x-forwarded-proto') : undefined) ||
+    req.protocol ||
+    'http'
+  )
+    .split(',')[0]
+    .trim();
+  const host = (
+    (config.trustProxy ? req.get('x-forwarded-host') : undefined) ||
+    req.get('host') ||
+    `localhost:${config.port}`
+  )
+    .split(',')[0]
+    .trim();
   return `${proto}://${host}`;
 }
 
@@ -89,14 +102,20 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       'Content-Security-Policy',
       "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; frame-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
     );
-    if (req.secure || req.get('x-forwarded-proto') === 'https') {
+    const isHttps =
+      req.secure ||
+      (config.trustProxy && (req.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase() === 'https');
+    if (isHttps) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
     next();
   });
 
   app.use(cookieParser());
-  app.use('/api', express.json({ limit: '5mb' }));
+  // Keep large JSON limits restricted to workspace sync & clipboard text; cap general API routes at 256 KB
+  app.use('/api/workspace', express.json({ limit: '5mb' }));
+  app.use('/api/clipboard/text', express.json({ limit: '3mb' }));
+  app.use('/api', express.json({ limit: '256kb' }));
 
   // CSRF & Cross-Site Origin guard for all state-changing API requests
   app.use('/api', (req, res, next) => {
@@ -233,7 +252,11 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     }
 
     auth.clearRateLimit(clientKey);
-    auth.unlockAndRotateSession(req, res, session.sid);
+    const rotated = auth.unlockAndRotateSession(req, res, session.sid);
+    if (!rotated) {
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
     res.json({ ok: true, locked: false });
   });
 
@@ -242,7 +265,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     if (session) {
       auth.revokeSession(session.sid);
     }
-    auth.clearSessionCookie(res);
+    auth.clearSessionCookie(res, req);
     res.json({ ok: true });
   });
 
@@ -312,6 +335,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
 
   // --- Workspace Layout Sync Routes (apps, websites, icons, workspaces — NEVER cookies or passwords) ---
   const workspaceFilePath = path.join(config.configDir, 'workspace.json');
+  const VALID_PARTITION_RE = /^persist:[A-Za-z0-9._-]{1,100}$/;
 
   const isSafeHttpUrl = (raw: unknown): boolean => {
     if (typeof raw !== 'string' || raw.length > 2048) return false;
@@ -333,7 +357,14 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     if (match[1] === 'svg+xml') {
       try {
         const decoded = Buffer.from(match[2], 'base64').toString('utf8');
-        if (/<script\b|javascript:|on[a-z]+\s*=/i.test(decoded)) return false;
+        if (!/<svg[\s>]/i.test(decoded)) return false;
+        if (
+          /<script\b|<foreignObject\b|<iframe\b|<object\b|<embed\b|javascript:|vbscript:|data:text\/html|\bon[a-z]+\s*=|&#/i.test(
+            decoded
+          )
+        ) {
+          return false;
+        }
       } catch {
         return false;
       }
@@ -389,7 +420,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       const name = String(s.name ?? '').trim().slice(0, 100);
       if (!id || !name || typeof s.url !== 'string' || !isSafeHttpUrl(s.url)) return null;
       const partition = String(s.sessionPartition ?? `persist:service-${id}`).trim().slice(0, 120);
-      if (!partition.startsWith('persist:')) return null;
+      if (!VALID_PARTITION_RE.test(partition) || partition.includes('..')) return null;
       const category = validCategories.has(String(s.category)) ? (s.category as ServiceInstance['category']) : 'custom';
       const customIconUrl =
         s.customIconUrl === undefined || s.customIconUrl === ''
@@ -511,11 +542,34 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       res.status(400).json({ error: 'Invalid workspace payload' });
       return;
     }
-    const tmp = `${workspaceFilePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(sanitized, null, 2));
+    const tmp = `${workspaceFilePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(sanitized, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, workspaceFilePath);
     res.json({ ok: true, updatedAt: sanitized.updatedAt });
   });
+
+  const streamFileDownload = (res: Response, absPath: string, fileName: string, size: number) => {
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', String(size));
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`
+    );
+    const stream = fs.createReadStream(absPath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(404).json({ error: 'File is no longer available' });
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) stream.destroy();
+    });
+    stream.pipe(res);
+  };
+
+  const activeSseResponses = new Set<Response>();
 
   // --- File Vault Routes ---
   app.get('/api/files', requireAuth, (req, res) => {
@@ -533,11 +587,13 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   });
 
   app.get('/api/files/events', requireAuth, (req, res) => {
+    const session = auth.getRequestSession(req);
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+    activeSseResponses.add(res);
 
     const sendUpdate = () => {
       res.write(`event: files\ndata: ${JSON.stringify({ updatedAt: Date.now() })}\n\n`);
@@ -547,13 +603,21 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt.data)}\n\n`);
     });
 
+    const unsubRevoke = auth.onSessionRevoked(({ sid, userId }) => {
+      if (session && ((sid && sid === session.sid) || (userId && userId === session.userId))) {
+        res.end();
+      }
+    });
+
     const heartbeat = setInterval(() => {
       res.write(': heartbeat\n\n');
     }, 25_000);
 
     files.on('changed', sendUpdate);
     req.on('close', () => {
+      activeSseResponses.delete(res);
       clearInterval(heartbeat);
+      unsubRevoke();
       files.off('changed', sendUpdate);
       unsubscribePicker();
     });
@@ -570,18 +634,25 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       return;
     }
 
-    const busboy = Busboy({
-      headers: req.headers,
-      limits: {
-        fileSize: config.maxUploadBytes,
-        files: 25,
-      },
-    });
+    let busboy: ReturnType<typeof Busboy>;
+    try {
+      busboy = Busboy({
+        headers: req.headers,
+        limits: {
+          fileSize: config.maxUploadBytes,
+          files: 25,
+        },
+      });
+    } catch {
+      res.status(400).json({ error: 'Expected multipart/form-data upload' });
+      return;
+    }
 
     const uploaded: VaultFileItem[] = [];
     const activeWrites = new Map<string, fs.WriteStream>();
     const writePromises: Promise<void>[] = [];
     let uploadError: string | null = null;
+    let uploadStatusCode = 400;
     let finished = false;
 
     const cleanupIncomplete = () => {
@@ -596,13 +667,25 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       activeWrites.clear();
     };
 
-    req.on('aborted', () => {
-      if (!finished) cleanupIncomplete();
+    res.on('close', () => {
+      if (!finished) {
+        req.unpipe(busboy);
+        cleanupIncomplete();
+      }
     });
 
     busboy.on('file', (_fieldName, stream, info) => {
       const { filename } = info;
-      const allocated = files.allocateUniqueFilePath(targetFolder, filename || 'upload.bin');
+      let allocated: { absPath: string; relPath: string; fileName: string };
+      try {
+        allocated = files.allocateUniqueFilePath(targetFolder, filename || 'upload.bin');
+      } catch (err) {
+        uploadError = err instanceof Error ? err.message : 'Could not allocate destination file';
+        uploadStatusCode = 500;
+        stream.resume();
+        return;
+      }
+
       const out = fs.createWriteStream(allocated.absPath);
       activeWrites.set(allocated.absPath, out);
       let truncated = false;
@@ -610,6 +693,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       stream.on('limit', () => {
         truncated = true;
         uploadError = `File exceeds maximum size limit of ${Math.round(config.maxUploadBytes / (1024 * 1024))} MB`;
+        uploadStatusCode = 413;
       });
 
       const done = new Promise<void>((resolve) => {
@@ -629,7 +713,13 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
         });
         out.on('error', (err) => {
           activeWrites.delete(allocated.absPath);
+          try {
+            fs.unlinkSync(allocated.absPath);
+          } catch {
+            // ignore cleanup failure
+          }
           uploadError = err.message;
+          uploadStatusCode = 500;
           resolve();
         });
       });
@@ -640,14 +730,22 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
 
     busboy.on('error', (err) => {
       uploadError = err instanceof Error ? err.message : 'Upload stream error';
+      uploadStatusCode = 400;
+      finished = true;
+      req.unpipe(busboy);
       cleanupIncomplete();
+      if (!res.headersSent) {
+        res.status(uploadStatusCode).json({ error: uploadError, uploaded });
+      }
     });
 
     busboy.on('finish', async () => {
+      if (finished) return;
       finished = true;
       await Promise.all(writePromises);
+      if (res.headersSent) return;
       if (uploadError) {
-        res.status(413).json({ error: uploadError, uploaded });
+        res.status(uploadStatusCode).json({ error: uploadError, uploaded });
         return;
       }
       files.notifyChanged();
@@ -669,12 +767,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
         res.status(404).json({ error: 'File not found' });
         return;
       }
-      res.setHeader('Content-Type', 'application/octet-stream');
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename*=UTF-8''${encodeURIComponent(found.item.name)}`
-      );
-      fs.createReadStream(found.absPath).pipe(res);
+      streamFileDownload(res, found.absPath, found.item.name, found.item.size);
     } catch {
       res.status(400).json({ error: 'Invalid file path' });
     }
@@ -687,12 +780,13 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       return;
     }
     try {
+      const found = files.getFileInfo(relPath);
       const deleted = files.deleteFile(relPath);
       if (!deleted) {
         res.status(404).json({ error: 'File not found' });
         return;
       }
-      shares.revokeForFile(relPath);
+      shares.revokeForFile(found ? found.item.path : relPath);
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Delete failed' });
@@ -706,7 +800,11 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       return;
     }
     try {
+      const before = files.getFileInfo(relPath);
       const item = files.renameFile(relPath, newName);
+      if (before) {
+        shares.updateFilePath(before.item.path, item.path, item.name);
+      }
       res.json({ ok: true, file: item });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Rename failed' });
@@ -727,11 +825,16 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       multiple?: boolean;
       accept?: string;
     };
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
     const result = await filePicker.requestFiles({
       serviceId: body.serviceId,
       serviceName: body.serviceName,
       multiple: Boolean(body.multiple),
       accept: body.accept,
+      signal: ac.signal,
     });
     if (!res.headersSent) {
       res.json(result);
@@ -833,8 +936,8 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
         baseUrl
       );
       res.status(201).json({ ok: true, share: record });
-    } catch {
-      res.status(400).json({ error: 'Invalid filePath' });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid filePath' });
     }
   });
 
@@ -954,6 +1057,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+    activeSseResponses.add(res);
 
     const onNotif = (event: IncomingNotificationEvent) => {
       res.write(`event: notification\ndata: ${JSON.stringify(event)}\n\n`);
@@ -971,6 +1075,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
 
     notifications.on('notification', onNotif);
     req.on('close', () => {
+      activeSseResponses.delete(res);
       clearInterval(heartbeat);
       unsubRevoke();
       notifications.off('notification', onNotif);
@@ -1043,16 +1148,30 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
 
     shares.recordDownload(share.token);
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename*=UTF-8''${encodeURIComponent(found.item.name)}`
-    );
-    fs.createReadStream(found.absPath).pipe(res);
+    streamFileDownload(res, found.absPath, found.item.name, found.item.size);
   };
 
   app.get('/api/public/share/:token/download', handlePublicShareDownload);
   app.post('/api/public/share/:token/download', handlePublicShareDownload);
+
+  // Return clean JSON errors on /api instead of Express default HTML pages (e.g. malformed JSON or >256KB body)
+  app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const errorObj = err as { status?: number; statusCode?: number; type?: string; message?: string };
+    const status = errorObj.status || errorObj.statusCode || 500;
+    if (errorObj.type === 'entity.too.large' || status === 413) {
+      res.status(413).json({ error: 'Request payload is too large' });
+      return;
+    }
+    if (errorObj.type === 'entity.parse.failed' || status === 400) {
+      res.status(400).json({ error: 'Malformed JSON request body' });
+      return;
+    }
+    res.status(status >= 400 && status < 600 ? status : 500).json({ error: 'Internal server error' });
+  });
 
   // Authenticated Selkies 60fps WebCodecs/WebSockets streaming proxy (/stream/*)
   const selkiesProxy = createSelkiesProxy(config, auth);
@@ -1067,11 +1186,21 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
 
   const close = async () => {
     filePicker.closeAll();
+    for (const sseRes of activeSseResponses) {
+      try {
+        sseRes.end();
+      } catch {
+        // ignore already-closed response
+      }
+    }
+    activeSseResponses.clear();
     selkiesProxy.closeAll();
     closeAll();
     files.close();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const serverClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeAllConnections?.();
+    await serverClosed;
   };
 
   return { app, server, config, auth, files, shares, notifications, filePicker, close };

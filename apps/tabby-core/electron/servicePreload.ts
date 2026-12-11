@@ -90,14 +90,37 @@ try {
 
 function extractBadgeFromTitle(title: string): { count: number; hasDot: boolean } {
   if (!title) return { count: 0, hasDot: false };
-  const numMatch = title.match(/^[\(\[](\d+)\+?[\)\]]/) || title.match(/\((\d+)\+?\)/);
-  if (numMatch) {
-    return { count: Number(numMatch[1]) || 0, hasDot: true };
+  const leadingMatch = title.match(/^\s*[\(\[](\d+)\+?[\)\]]/);
+  if (leadingMatch) {
+    const n = Number(leadingMatch[1]) || 0;
+    return n > 0 ? { count: n, hasDot: true } : { count: 0, hasDot: false };
+  }
+  const inlineMatches = [...title.matchAll(/\((\d+)\+?\)/g)];
+  for (const m of inlineMatches) {
+    const raw = m[1];
+    const n = Number(raw) || 0;
+    if (n <= 0) continue;
+    // Skip plausible years such as "(2026)" inside document/video titles
+    if (raw.length === 4 && n >= 1900 && n <= 2099) continue;
+    return { count: n, hasDot: true };
   }
   if (/^[•●\*]/.test(title.trim())) {
     return { count: 0, hasDot: true };
   }
   return { count: 0, hasDot: false };
+}
+
+function generateBridgeNonce(): string {
+  try {
+    if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {
+    // fallback below
+  }
+  return `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
 }
 
 let lastTitle = '';
@@ -145,7 +168,7 @@ function forwardNotification(payload: ForwardedNotificationPayload) {
 if (!isGoogleAuthHost()) {
   try {
     const IS_DOCKER_RUNTIME = typeof process !== 'undefined' && process.env?.TABBY_DOCKER === '1';
-    const bridgeNonce = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+    const bridgeNonce = generateBridgeNonce();
 
     window.addEventListener('message', (event) => {
       if (event.source !== window) return;
@@ -202,13 +225,7 @@ if (!isGoogleAuthHost()) {
         if (w.__tabbyNotifHooked) return;
         w.__tabbyNotifHooked = true;
 
-        const activeNotifs = new Map<
-          string,
-          EventTarget & {
-            onclick: ((e: Event) => void) | null;
-            onclose: ((e: Event) => void) | null;
-          }
-        >();
+        const activeNotifs = new Map<string, EventTarget & { tag: string }>();
         let seq = 0;
         const nextId = () => `n_${++seq}_${Date.now().toString(36)}`;
         const targetOrigin = () =>
@@ -247,11 +264,7 @@ if (!isGoogleAuthHost()) {
             if (target) {
               activeNotifs.delete(msg.notifId);
               try {
-                const clickEvt = new Event('click');
-                if (typeof target.onclick === 'function') {
-                  target.onclick(clickEvt);
-                }
-                target.dispatchEvent(clickEvt);
+                target.dispatchEvent(new Event('click'));
               } catch {
                 // ignore page handler errors
               }
@@ -261,11 +274,7 @@ if (!isGoogleAuthHost()) {
             if (target) {
               activeNotifs.delete(msg.notifId);
               try {
-                const closeEvt = new Event('close');
-                if (typeof target.onclose === 'function') {
-                  target.onclose(closeEvt);
-                }
-                target.dispatchEvent(closeEvt);
+                target.dispatchEvent(new Event('close'));
               } catch {
                 // ignore
               }
@@ -304,6 +313,10 @@ if (!isGoogleAuthHost()) {
             } else {
               class TabbyDesktopNotification extends EventTarget {
                 private _notifId: string;
+                private _onclick: ((e: Event) => void) | null = null;
+                private _onclose: ((e: Event) => void) | null = null;
+                private _onshow: ((e: Event) => void) | null = null;
+                private _onerror: ((e: Event) => void) | null = null;
                 title: string;
                 body: string;
                 tag: string;
@@ -313,10 +326,6 @@ if (!isGoogleAuthHost()) {
                 silent: boolean;
                 data: unknown;
                 timestamp: number;
-                onclick: ((e: Event) => void) | null = null;
-                onclose: ((e: Event) => void) | null = null;
-                onshow: ((e: Event) => void) | null = null;
-                onerror: ((e: Event) => void) | null = null;
 
                 constructor(title: string, options?: NotificationOptions) {
                   super();
@@ -331,6 +340,15 @@ if (!isGoogleAuthHost()) {
                   this.silent = Boolean(opts.silent);
                   this.data = opts.data ?? null;
                   this.timestamp = Date.now();
+
+                  // Spec-compliant tag deduplication: replace any live notification with the same tag
+                  if (this.tag) {
+                    for (const [oldId, oldNotif] of activeNotifs.entries()) {
+                      if (oldNotif.tag === this.tag) {
+                        activeNotifs.delete(oldId);
+                      }
+                    }
+                  }
 
                   if (activeNotifs.size >= 80) {
                     const oldestKey = activeNotifs.keys().next().value;
@@ -350,13 +368,47 @@ if (!isGoogleAuthHost()) {
 
                   setTimeout(() => {
                     try {
-                      const showEvt = new Event('show');
-                      if (typeof this.onshow === 'function') this.onshow(showEvt);
-                      this.dispatchEvent(showEvt);
+                      this.dispatchEvent(new Event('show'));
                     } catch {
                       // ignore
                     }
                   }, 0);
+                }
+
+                get onclick(): ((e: Event) => void) | null {
+                  return this._onclick;
+                }
+                set onclick(fn: ((e: Event) => void) | null) {
+                  if (this._onclick) this.removeEventListener('click', this._onclick);
+                  this._onclick = typeof fn === 'function' ? fn : null;
+                  if (this._onclick) this.addEventListener('click', this._onclick);
+                }
+
+                get onclose(): ((e: Event) => void) | null {
+                  return this._onclose;
+                }
+                set onclose(fn: ((e: Event) => void) | null) {
+                  if (this._onclose) this.removeEventListener('close', this._onclose);
+                  this._onclose = typeof fn === 'function' ? fn : null;
+                  if (this._onclose) this.addEventListener('close', this._onclose);
+                }
+
+                get onshow(): ((e: Event) => void) | null {
+                  return this._onshow;
+                }
+                set onshow(fn: ((e: Event) => void) | null) {
+                  if (this._onshow) this.removeEventListener('show', this._onshow);
+                  this._onshow = typeof fn === 'function' ? fn : null;
+                  if (this._onshow) this.addEventListener('show', this._onshow);
+                }
+
+                get onerror(): ((e: Event) => void) | null {
+                  return this._onerror;
+                }
+                set onerror(fn: ((e: Event) => void) | null) {
+                  if (this._onerror) this.removeEventListener('error', this._onerror);
+                  this._onerror = typeof fn === 'function' ? fn : null;
+                  if (this._onerror) this.addEventListener('error', this._onerror);
                 }
 
                 close() {
@@ -428,12 +480,30 @@ if (!isGoogleAuthHost()) {
   }
 }
 
-window.addEventListener('DOMContentLoaded', () => {
+function startTitleReporting() {
   reportTitle();
-  const titleEl = document.querySelector('title');
-  if (titleEl) {
-    const observer = new MutationObserver(() => reportTitle());
-    observer.observe(titleEl, { subtree: true, characterData: true, childList: true });
+  let titleObserver: MutationObserver | null = null;
+  const attachTitleObserver = () => {
+    titleObserver?.disconnect();
+    const titleEl = document.querySelector('title');
+    if (titleEl) {
+      titleObserver = new MutationObserver(() => reportTitle());
+      titleObserver.observe(titleEl, { subtree: true, characterData: true, childList: true });
+    }
+  };
+  attachTitleObserver();
+  if (document.head) {
+    const headObserver = new MutationObserver(() => {
+      attachTitleObserver();
+      reportTitle();
+    });
+    headObserver.observe(document.head, { childList: true });
   }
   setInterval(reportTitle, 3000);
-});
+}
+
+if (document.readyState === 'loading') {
+  window.addEventListener('DOMContentLoaded', startTitleReporting, { once: true });
+} else {
+  startTitleReporting();
+}

@@ -824,4 +824,277 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     });
     assert.equal(revokedGet.status, 401);
   });
+
+  it('survives malformed percent-encoded Cookie headers, enforces trustProxy=false boundaries, and rejects oversized passwords', async () => {
+    const started = await startTestGateway({ authMode: 'pangolin', trustProxy: false });
+    gw = started.gw;
+    dir = started.dir;
+
+    // trustProxy=false MUST ignore spoofed Remote-User header even in pangolin mode
+    const spoofedPangolin = await fetch(`${started.baseUrl}/api/files`, {
+      headers: { 'Remote-User': 'spoofed-admin' },
+    });
+    assert.equal(spoofedPangolin.status, 401);
+
+    // Malformed percent-encoded Cookie on HTTP & WebSocket upgrade MUST NOT crash server
+    const malformedHttp = await fetch(`${started.baseUrl}/api/files`, {
+      headers: { Cookie: 'tabby_session=%E0%A4%A' },
+    });
+    assert.equal(malformedHttp.status, 401);
+
+    await assert.rejects(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`${started.baseUrl.replace('http', 'ws')}/vnc/ws`, ['binary'], {
+            headers: { Cookie: 'tabby_session=%E0%A4%A', Origin: started.baseUrl },
+          });
+          ws.on('open', () => resolve());
+          ws.on('error', (err) => reject(err));
+        })
+    );
+
+    // Server is still alive and responsive after malformed cookie upgrade attempt
+    assert.equal((await fetch(`${started.baseUrl}/api/health`)).status, 200);
+
+    // Restart in hybrid mode with trustProxy=false to verify X-Forwarded-Host spoofing & password length caps
+    await gw.close();
+    gw = null;
+    fs.rmSync(dir, { recursive: true, force: true });
+
+    const hybrid = await startTestGateway({ authMode: 'hybrid', trustProxy: false });
+    gw = hybrid.gw;
+    dir = hybrid.dir;
+
+    // Oversized password (> 256 chars) MUST be rejected before scrypt DoS
+    const hugePwSetup = await fetch(`${hybrid.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: hybrid.baseUrl },
+      body: JSON.stringify({ username: 'admin', password: 'A'.repeat(300) }),
+    });
+    assert.equal(hugePwSetup.status, 400);
+
+    const setupRes = await fetch(`${hybrid.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: hybrid.baseUrl },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+    });
+    assert.equal(setupRes.status, 200);
+    const cookie = extractCookie(setupRes);
+
+    // Spoofed X-Forwarded-Host MUST NOT bypass CSRF origin check when trustProxy=false
+    const spoofedOriginRes = await fetch(`${hybrid.baseUrl}/api/auth/lock`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookie,
+        Origin: 'https://evil.attacker.example',
+        'X-Forwarded-Host': 'evil.attacker.example',
+      },
+    });
+    assert.equal(spoofedOriginRes.status, 403);
+  });
+
+  it('closes /api/files/events SSE stream on lock, handles invalid & concurrent uploads safely, syncs shares across rename/delete, and blocks bad workspace partitions', async () => {
+    const started = await startTestGateway({ authMode: 'hybrid' });
+    gw = started.gw;
+    dir = started.dir;
+
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+    });
+    assert.equal(setupRes.status, 200);
+    const cookie = extractCookie(setupRes);
+
+    // Invalid Content-Type on upload returns 400 JSON instead of crashing
+    const badUpload = await fetch(`${started.baseUrl}/api/files/upload`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ not: 'multipart' }),
+    });
+    assert.equal(badUpload.status, 400);
+
+    // Concurrent uploads with the same filename MUST allocate unique non-colliding paths
+    const makeForm = (content: string) => {
+      const f = new FormData();
+      f.append('files', new Blob([content], { type: 'text/plain' }), 'duplicate.txt');
+      return f;
+    };
+    const [up1, up2] = await Promise.all([
+      fetch(`${started.baseUrl}/api/files/upload?folder=Uploads`, {
+        method: 'POST',
+        headers: { Cookie: cookie, Origin: started.baseUrl },
+        body: makeForm('payload-one'),
+      }),
+      fetch(`${started.baseUrl}/api/files/upload?folder=Uploads`, {
+        method: 'POST',
+        headers: { Cookie: cookie, Origin: started.baseUrl },
+        body: makeForm('payload-two'),
+      }),
+    ]);
+    assert.equal(up1.status, 201);
+    assert.equal(up2.status, 201);
+    const j1 = (await up1.json()) as { files: Array<{ path: string; name: string }> };
+    const j2 = (await up2.json()) as { files: Array<{ path: string; name: string }> };
+    assert.notEqual(j1.files[0].path, j2.files[0].path, 'Concurrent same-name uploads must receive distinct file paths');
+    const texts = new Set([
+      await (await fetch(`${started.baseUrl}/api/files/download?path=${encodeURIComponent(j1.files[0].path)}`, { headers: { Cookie: cookie } })).text(),
+      await (await fetch(`${started.baseUrl}/api/files/download?path=${encodeURIComponent(j2.files[0].path)}`, { headers: { Cookie: cookie } })).text(),
+    ]);
+    assert.deepEqual(texts, new Set(['payload-one', 'payload-two']));
+
+    // Create a share link, rename the file, verify share seamlessly serves renamed file, then delete via non-canonical path
+    const shareRes = await fetch(`${started.baseUrl}/api/shares`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({ filePath: j1.files[0].path }),
+    });
+    assert.equal(shareRes.status, 201);
+    const { share } = (await shareRes.json()) as { share: { token: string } };
+
+    const renameRes = await fetch(`${started.baseUrl}/api/files/rename`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({ path: j1.files[0].path, newName: 'renamed-note.txt' }),
+    });
+    assert.equal(renameRes.status, 200);
+
+    const shareMetaRes = await fetch(`${started.baseUrl}/api/public/share/${share.token}`);
+    assert.equal(shareMetaRes.status, 200);
+    const shareMeta = (await shareMetaRes.json()) as { fileName: string };
+    assert.equal(shareMeta.fileName, 'renamed-note.txt');
+
+    // Deleting with leading slash (non-canonical path) MUST still revoke the share link
+    const delRes = await fetch(`${started.baseUrl}/api/files?path=${encodeURIComponent('/Uploads/renamed-note.txt')}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie, Origin: started.baseUrl },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal((await fetch(`${started.baseUrl}/api/public/share/${share.token}`)).status, 404);
+
+    // PUT /api/workspace rejects path-traversal sessionPartition and foreignObject SVG icons
+    const foreignObjSvg = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div/></foreignObject></svg>').toString('base64')}`;
+    const baseService = {
+      id: 'svc-1',
+      presetId: 'custom',
+      name: 'App',
+      url: 'https://example.com',
+      category: 'custom',
+      workspaceIds: ['all'],
+      accentColor: '#38BDF8',
+      iconKey: 'globe',
+      sessionPartition: 'persist:service-1',
+      muted: false,
+      notificationsEnabled: true,
+      pinned: true,
+      zoomFactor: 1,
+      order: 0,
+      createdAt: new Date().toISOString(),
+    };
+    const badPartitionPut = await fetch(`${started.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({
+        workspace: {
+          version: 1,
+          workspaces: [{ id: 'all', name: 'All', icon: 'grid', order: 0 }],
+          services: [{ ...baseService, sessionPartition: 'persist:../evil' }],
+          activeWorkspaceId: 'all',
+          activeServiceId: 'svc-1',
+          sidebarCollapsed: true,
+          dndEnabled: false,
+          theme: 'dark',
+        },
+      }),
+    });
+    assert.equal(badPartitionPut.status, 400);
+
+    const badSvgPut = await fetch(`${started.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({
+        workspace: {
+          version: 1,
+          workspaces: [{ id: 'all', name: 'All', icon: 'grid', order: 0 }],
+          services: [{ ...baseService, customIconUrl: foreignObjSvg }],
+          activeWorkspaceId: 'all',
+          activeServiceId: 'svc-1',
+          sidebarCollapsed: true,
+          dndEnabled: false,
+          theme: 'dark',
+        },
+      }),
+    });
+    assert.equal(badSvgPut.status, 400);
+
+    // /api/files/events SSE stream MUST close immediately when the session is locked
+    const sseRes = await fetch(`${started.baseUrl}/api/files/events`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const readDone = (async () => {
+      while (true) {
+        const { done } = await reader.read();
+        if (done) return true;
+      }
+    })();
+
+    const lockRes = await fetch(`${started.baseUrl}/api/auth/lock`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: started.baseUrl },
+    });
+    assert.equal(lockRes.status, 200);
+
+    const closedQuickly = await Promise.race([
+      readDone,
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2000)),
+    ]);
+    assert.equal(closedQuickly, true, '/api/files/events SSE stream must terminate immediately on session lock');
+  });
+
+  it('returns clean JSON errors for malformed or oversized /api payloads and closes cleanly with active SSE streams', async () => {
+    const started = await startTestGateway({ authMode: 'hybrid' });
+    gw = started.gw;
+    dir = started.dir;
+
+    // Malformed JSON returns 400 JSON (never an HTML stack trace)
+    const badJsonRes = await fetch(`${started.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: '{invalid-json',
+    });
+    assert.equal(badJsonRes.status, 400);
+    assert.ok((badJsonRes.headers.get('content-type') || '').includes('application/json'));
+    const badJsonBody = (await badJsonRes.json()) as { error?: string };
+    assert.ok(badJsonBody.error);
+
+    // Oversized JSON (>256 KB) to general /api routes returns 413 JSON
+    const hugeBodyRes = await fetch(`${started.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'admin', password: 'x'.repeat(300 * 1024) }),
+    });
+    assert.equal(hugeBodyRes.status, 413);
+    assert.ok((hugeBodyRes.headers.get('content-type') || '').includes('application/json'));
+
+    // Open an active SSE stream and verify gw.close() completes quickly without hanging
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+    });
+    const cookie = extractCookie(setupRes);
+    const sseRes = await fetch(`${started.baseUrl}/api/notifications/events`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(sseRes.status, 200);
+
+    const closedOnTime = await Promise.race([
+      gw.close().then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2000)),
+    ]);
+    gw = null;
+    assert.equal(closedOnTime, true, 'gateway.close() must not hang when SSE clients are connected');
+  });
 });

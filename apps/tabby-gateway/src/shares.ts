@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ShareLinkRecord } from '@tabby/shared';
-import { hashSecret, verifySecret } from './auth.js';
+import { hashSecret, verifySecret, MAX_PASSWORD_LENGTH } from './auth.js';
 
 interface StoredShare {
   token: string;
@@ -39,7 +39,9 @@ export class ShareManager {
 
   private save(): void {
     const list = Array.from(this.shares.values());
-    fs.writeFileSync(this.storeFile, JSON.stringify(list, null, 2), { mode: 0o600 });
+    const tmp = `${this.storeFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(list, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, this.storeFile);
   }
 
   private pruneExpired(): void {
@@ -81,6 +83,11 @@ export class ShareManager {
     baseUrl: string
   ): ShareLinkRecord {
     this.pruneExpired();
+    const trimmedPassword = typeof options.password === 'string' ? options.password.trim() : '';
+    if (trimmedPassword.length > MAX_PASSWORD_LENGTH) {
+      throw new Error(`Share password must be at most ${MAX_PASSWORD_LENGTH} characters`);
+    }
+
     const token = crypto.randomBytes(24).toString('base64url');
     const now = new Date();
     const expiresAt =
@@ -98,7 +105,7 @@ export class ShareManager {
       expiresAt,
       maxDownloads,
       downloadCount: 0,
-      passwordHash: options.password && options.password.trim() ? hashSecret(options.password.trim()) : null,
+      passwordHash: trimmedPassword ? hashSecret(trimmedPassword) : null,
     };
 
     this.shares.set(token, record);
@@ -120,7 +127,9 @@ export class ShareManager {
 
   public verifyPassword(share: StoredShare, password?: string): boolean {
     if (!share.passwordHash) return true;
-    if (!password) return false;
+    if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
+      return false;
+    }
     return verifySecret(password, share.passwordHash);
   }
 
@@ -145,6 +154,18 @@ export class ShareManager {
     for (const [token, share] of this.shares.entries()) {
       if (share.filePath === filePath) {
         this.shares.delete(token);
+        changed = true;
+      }
+    }
+    if (changed) this.save();
+  }
+
+  public updateFilePath(oldFilePath: string, newFilePath: string, newFileName: string): void {
+    let changed = false;
+    for (const share of this.shares.values()) {
+      if (share.filePath === oldFilePath) {
+        share.filePath = newFilePath;
+        share.fileName = newFileName;
         changed = true;
       }
     }

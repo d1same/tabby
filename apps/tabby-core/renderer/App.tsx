@@ -46,18 +46,34 @@ export const App: React.FC = () => {
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [showFindBar, setShowFindBar] = useState(false);
   const [findQuery, setFindQuery] = useState('');
+  const [findMatch, setFindMatch] = useState<{ activeMatchOrdinal: number; matches: number } | null>(null);
   const [downloadBanner, setDownloadBanner] = useState<{ fileName: string; absPath?: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const stateRef = useRef<TabbyWorkspaceState | null>(null);
+  const showFindBarRef = useRef(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const downloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastedUpdateVersionRef = useRef<string | null>(null);
   stateRef.current = state;
+  showFindBarRef.current = showFindBar;
 
   const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast(msg);
-    setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3600);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 3600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (downloadTimerRef.current) clearTimeout(downloadTimerRef.current);
+    };
   }, []);
 
   const hasOverlayOpen =
@@ -84,12 +100,25 @@ export const App: React.FC = () => {
   const closeFindBar = useCallback(() => {
     setShowFindBar(false);
     setFindQuery('');
+    setFindMatch(null);
     window.tabbyAPI?.stopFindInPage().catch(() => {});
   }, []);
 
+  const toggleTopBar = useCallback(() => {
+    const current = stateRef.current;
+    if (!current) return;
+    const next: TabbyWorkspaceState = { ...current, showTopBar: !current.showTopBar };
+    setState(next);
+    window.tabbyAPI.saveState(next).catch(() => {});
+  }, []);
+
   const handleSelectService = useCallback(async (serviceId: string) => {
+    if (showFindBarRef.current) {
+      window.tabbyAPI?.stopFindInPage().catch(() => {});
+    }
     setShowFindBar(false);
     setFindQuery('');
+    setFindMatch(null);
     setState((prev) => (prev ? { ...prev, activeServiceId: serviceId } : prev));
     await window.tabbyAPI.activateService(serviceId);
   }, []);
@@ -137,11 +166,17 @@ export const App: React.FC = () => {
       setRuntimeMap((prev) => ({ ...prev, [status.serviceId]: status }));
     });
 
+    const offFindResult = window.tabbyAPI.onFindResult((result) => {
+      setFindMatch(result);
+    });
+
     const offDownload = window.tabbyAPI.onDownloadComplete((info) => {
+      if (downloadTimerRef.current) clearTimeout(downloadTimerRef.current);
       const entry = { fileName: info.fileName, absPath: info.absPath };
       setDownloadBanner(entry);
-      setTimeout(() => {
-        setDownloadBanner((curr) => (curr === entry ? null : curr));
+      downloadTimerRef.current = setTimeout(() => {
+        downloadTimerRef.current = null;
+        setDownloadBanner(null);
       }, 7000);
     });
 
@@ -157,24 +192,17 @@ export const App: React.FC = () => {
           findInputRef.current?.select();
         }, 30);
       } else if (shortcut === 'toggle-topbar') {
-        setState((prev) => {
-          if (!prev) return prev;
-          const next = { ...prev, showTopBar: !prev.showTopBar };
-          window.tabbyAPI.saveState(next);
-          return next;
-        });
+        toggleTopBar();
       } else if (shortcut.startsWith('switch-')) {
         switchServiceByShortcut(shortcut);
       }
     });
 
     const offEdit = window.tabbyAPI.onOpenEditService((serviceId) => {
-      setState((prev) => {
-        if (!prev) return prev;
-        const found = prev.services.find((s) => s.id === serviceId) ?? null;
-        if (found) setEditingService(found);
-        return prev;
-      });
+      const current = stateRef.current;
+      if (!current) return;
+      const found = current.services.find((s) => s.id === serviceId) ?? null;
+      if (found) setEditingService(found);
     });
 
     const offStateUpdated = window.tabbyAPI.onStateUpdated((nextState) => {
@@ -198,6 +226,9 @@ export const App: React.FC = () => {
     });
 
     const offFocusService = window.tabbyAPI.onFocusService((serviceId) => {
+      if (showFindBarRef.current) {
+        window.tabbyAPI?.stopFindInPage().catch(() => {});
+      }
       setShowAddModal(false);
       setEditingService(null);
       setShowQuickSwitcher(false);
@@ -205,6 +236,7 @@ export const App: React.FC = () => {
       setSettingsTab(null);
       setShowFindBar(false);
       setFindQuery('');
+      setFindMatch(null);
       setState((prev) => {
         if (!prev) return prev;
         const svc = prev.services.find((s) => s.id === serviceId);
@@ -221,6 +253,7 @@ export const App: React.FC = () => {
 
     return () => {
       offRuntime();
+      offFindResult();
       offDownload();
       offShortcut();
       offEdit();
@@ -229,7 +262,7 @@ export const App: React.FC = () => {
       offUpdateStatus();
       offFocusService();
     };
-  }, [showToast, switchServiceByShortcut]);
+  }, [showToast, switchServiceByShortcut, toggleTopBar]);
 
   useEffect(() => {
     syncBounds();
@@ -242,12 +275,32 @@ export const App: React.FC = () => {
       observer.disconnect();
       window.removeEventListener('resize', syncBounds);
     };
-  }, [syncBounds, state?.sidebarCollapsed, state?.showTopBar, showFindBar, downloadBanner]);
+  }, [syncBounds, state?.sidebarCollapsed, state?.showTopBar, showFindBar, downloadBanner, toast]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
+      if (key === 'escape') {
+        if (showQuickSwitcher) {
+          e.preventDefault();
+          setShowQuickSwitcher(false);
+        } else if (showAddModal || editingService) {
+          e.preventDefault();
+          setShowAddModal(false);
+          setEditingService(null);
+        } else if (showFileVault) {
+          e.preventDefault();
+          setShowFileVault(false);
+        } else if (settingsTab !== null) {
+          e.preventDefault();
+          setSettingsTab(null);
+        } else if (showFindBar) {
+          e.preventDefault();
+          closeFindBar();
+        }
+        return;
+      }
       if (mod && !e.shiftKey && key === 'k') {
         e.preventDefault();
         setShowQuickSwitcher((open) => !open);
@@ -261,17 +314,9 @@ export const App: React.FC = () => {
           findInputRef.current?.focus();
           findInputRef.current?.select();
         }, 30);
-      } else if (key === 'escape' && showFindBar) {
-        e.preventDefault();
-        closeFindBar();
       } else if (mod && e.shiftKey && key === 'b') {
         e.preventDefault();
-        setState((prev) => {
-          if (!prev) return prev;
-          const next = { ...prev, showTopBar: !prev.showTopBar };
-          window.tabbyAPI.saveState(next);
-          return next;
-        });
+        toggleTopBar();
       } else if (mod && !e.shiftKey && !e.altKey && /^[1-9]$/.test(key)) {
         e.preventDefault();
         switchServiceByShortcut(`switch-index:${Number(key) - 1}`);
@@ -282,7 +327,17 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [switchServiceByShortcut, showFindBar, closeFindBar]);
+  }, [
+    switchServiceByShortcut,
+    showFindBar,
+    closeFindBar,
+    toggleTopBar,
+    showQuickSwitcher,
+    showAddModal,
+    editingService,
+    showFileVault,
+    settingsTab,
+  ]);
 
   if (!state) {
     return (
@@ -295,8 +350,14 @@ export const App: React.FC = () => {
   const activeService = state.services.find((s) => s.id === state.activeServiceId) ?? null;
 
   const persistState = async (next: TabbyWorkspaceState) => {
+    const prev = stateRef.current;
     setState(next);
-    await window.tabbyAPI.saveState(next);
+    try {
+      await window.tabbyAPI.saveState(next);
+    } catch (err) {
+      if (prev) setState(prev);
+      showToast(err instanceof Error ? err.message : 'Could not save settings');
+    }
   };
 
   const handleReorderServices = async (fromId: string, toId: string) => {
@@ -320,17 +381,25 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteService = async (serviceId: string) => {
-    const updatedState = await window.tabbyAPI.removeService(serviceId);
-    setState(updatedState);
-    setEditingService(null);
-    showToast('App removed');
+    try {
+      const updatedState = await window.tabbyAPI.removeService(serviceId);
+      setState(updatedState);
+      setEditingService(null);
+      showToast('App removed');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to remove app');
+    }
   };
 
   const handleServiceAction = async (action: string, payload?: unknown) => {
     if (!activeService) return;
-    const res = await window.tabbyAPI.serviceAction(activeService.id, action, payload);
-    if (res.state) setState(res.state);
-    if (action === 'hibernate') showToast(`${activeService.name} put to sleep — click to wake`);
+    try {
+      const res = await window.tabbyAPI.serviceAction(activeService.id, action, payload);
+      if (res.state) setState(res.state);
+      if (action === 'hibernate') showToast(`${activeService.name} put to sleep — click to wake`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Action failed');
+    }
   };
 
   return (
@@ -387,31 +456,37 @@ export const App: React.FC = () => {
                   const val = e.target.value;
                   setFindQuery(val);
                   if (val.trim()) {
-                    void window.tabbyAPI.findInPage(val, true);
+                    void window.tabbyAPI.findInPage(val, true, false);
                   } else {
+                    setFindMatch(null);
                     void window.tabbyAPI.stopFindInPage();
                   }
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && findQuery.trim()) {
                     e.preventDefault();
-                    void window.tabbyAPI.findInPage(findQuery, !e.shiftKey);
+                    void window.tabbyAPI.findInPage(findQuery, !e.shiftKey, true);
                   } else if (e.key === 'Escape') {
                     e.preventDefault();
                     closeFindBar();
                   }
                 }}
               />
+              {findQuery.trim() && findMatch && (
+                <span className="find-match-count">
+                  {findMatch.matches > 0 ? `${findMatch.activeMatchOrdinal} / ${findMatch.matches}` : '0 / 0'}
+                </span>
+              )}
               <button
                 className="utility-mini-btn"
-                onClick={() => findQuery.trim() && void window.tabbyAPI.findInPage(findQuery, false)}
+                onClick={() => findQuery.trim() && void window.tabbyAPI.findInPage(findQuery, false, true)}
                 title="Previous match (Shift+Enter)"
               >
                 ↑ Prev
               </button>
               <button
                 className="utility-mini-btn"
-                onClick={() => findQuery.trim() && void window.tabbyAPI.findInPage(findQuery, true)}
+                onClick={() => findQuery.trim() && void window.tabbyAPI.findInPage(findQuery, true, true)}
                 title="Next match (Enter)"
               >
                 ↓ Next
@@ -442,6 +517,15 @@ export const App: React.FC = () => {
                 Dismiss
               </button>
             </div>
+          </div>
+        )}
+
+        {toast && !hasOverlayOpen && (
+          <div className="utility-strip toast-strip" role="status" aria-live="polite">
+            <span className="download-strip-text">{toast}</span>
+            <button className="utility-mini-btn" onClick={() => setToast(null)}>
+              Dismiss
+            </button>
           </div>
         )}
 
@@ -501,7 +585,11 @@ export const App: React.FC = () => {
         />
       )}
 
-      {toast && <div className="toast-banner">{toast}</div>}
+      {toast && hasOverlayOpen && (
+        <div className="toast-banner" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
     </div>
   );
 };

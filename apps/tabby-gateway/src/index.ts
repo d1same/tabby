@@ -8,9 +8,18 @@ gateway.server.listen(gateway.config.port, gateway.config.host, () => {
   );
 });
 
+let shuttingDown = false;
 const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log('[tabby-gateway] Shutting down...');
-  await gateway.close();
+  const forceTimer = setTimeout(() => process.exit(0), 5_000);
+  forceTimer.unref();
+  try {
+    await gateway.close();
+  } catch (err) {
+    console.error('[tabby-gateway] Shutdown error:', err);
+  }
   process.exit(0);
 };
 

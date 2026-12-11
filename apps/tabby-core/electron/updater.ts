@@ -24,11 +24,12 @@ export function isTrustedGitHubHttpsUrl(rawUrl: string): boolean {
 }
 
 export function isNewerSemver(latest: string, current: string): boolean {
-  const parse = (v: string): [number, number, number, string] | null => {
+  const parse = (v: string): [number, number, number, string[]] | null => {
     const cleaned = v.trim().replace(/^v/i, '');
-    const m = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(cleaned);
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(cleaned);
     if (!m) return null;
-    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] || ''];
+    const prerelease = m[4] ? m[4].split('.').filter(Boolean) : [];
+    return [Number(m[1]), Number(m[2]), Number(m[3]), prerelease];
   };
   const a = parse(latest);
   const b = parse(current);
@@ -36,8 +37,26 @@ export function isNewerSemver(latest: string, current: string): boolean {
   for (let i = 0; i < 3; i++) {
     if (a[i] !== b[i]) return a[i] > b[i];
   }
+  const preA = a[3];
+  const preB = b[3];
+  if (preA.length === 0 && preB.length === 0) return false;
   // Stable release beats prerelease of the same major.minor.patch
-  if (!a[3] && b[3]) return true;
+  if (preA.length === 0 && preB.length > 0) return true;
+  if (preA.length > 0 && preB.length === 0) return false;
+
+  const len = Math.max(preA.length, preB.length);
+  for (let i = 0; i < len; i++) {
+    const idA = preA[i];
+    const idB = preB[i];
+    if (idA === undefined) return false;
+    if (idB === undefined) return true;
+    if (idA === idB) continue;
+    const numA = /^\d+$/.test(idA);
+    const numB = /^\d+$/.test(idB);
+    if (numA && numB) return Number(idA) > Number(idB);
+    if (numA !== numB) return !numA; // Per SemVer 2.0.0, non-numeric identifiers have higher precedence than numeric
+    return idA > idB;
+  }
   return false;
 }
 
@@ -69,4 +88,37 @@ export function verifySha512Digest(actualDigest: Buffer, expectedBase64: string)
   const expectedDigest = Buffer.from(expectedBase64, 'base64');
   if (expectedDigest.length !== 64 || actualDigest.length !== 64) return false;
   return crypto.timingSafeEqual(actualDigest, expectedDigest);
+}
+
+/**
+ * Fetches a GitHub Releases HTTPS URL while validating EVERY redirect hop against
+ * isTrustedGitHubHttpsUrl so credentials/requests never leak to an untrusted host.
+ */
+export async function fetchTrustedGitHubUrl(
+  initialUrl: string,
+  init: Omit<RequestInit, 'redirect'> = {},
+  fetchImpl: typeof fetch = fetch,
+  maxRedirects = 5
+): Promise<{ res: Response; finalUrl: string }> {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    if (!isTrustedGitHubHttpsUrl(currentUrl)) {
+      throw new Error('Blocked update request to untrusted host');
+    }
+    const res = await fetchImpl(currentUrl, { ...init, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error(`Redirect response (${res.status}) missing Location header`);
+      }
+      const nextUrl = new URL(location, currentUrl).toString();
+      if (!isTrustedGitHubHttpsUrl(nextUrl)) {
+        throw new Error('Blocked update redirect to untrusted host');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return { res, finalUrl: res.url || currentUrl };
+  }
+  throw new Error('Too many redirects while fetching update');
 }

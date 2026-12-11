@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const XCLIP_TIMEOUT_MS = 3000;
@@ -106,7 +107,7 @@ export class X11ClipboardBridge {
    * so Ctrl+V inside WhatsApp, Telegram, Discord, Gmail, or Android SMS attaches them directly.
    */
   public async setFileUris(absPaths: string[]): Promise<void> {
-    const uris = absPaths.map((p) => `file://${encodeURI(p)}`);
+    const uris = absPaths.map((p) => pathToFileURL(p).href);
     const uriList = `${uris.join('\r\n')}\r\n`;
     await runXclipWrite(
       ['-selection', 'clipboard', '-t', 'text/uri-list', '-i'],

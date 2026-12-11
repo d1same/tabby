@@ -31,6 +31,7 @@ import type {
 } from '@tabby/shared';
 import {
   MAX_ICON_BYTES,
+  NO_BADGE_PRESETS,
   buildPersistedCookieDetails,
   detectSafeImageMime,
   extractOtpCode,
@@ -40,8 +41,10 @@ import {
   isPathContainedIn,
   isPrivateLanHost,
   isProtectedFromAutoSleep,
+  isSafeCustomIconUrl,
   isSafeExternalProtocol,
   isSameAppOrOrigin,
+  isValidSessionPartition,
   isVaultService,
   matchKnownBrandIconKey,
   scoreFaviconCandidate,
@@ -51,6 +54,7 @@ import {
   LATEST_YML_URL,
   MAX_UPDATE_BYTES,
   RELEASES_PAGE_URL,
+  fetchTrustedGitHubUrl,
   isNewerSemver,
   isTrustedGitHubHttpsUrl,
   parseLatestYml,
@@ -289,6 +293,10 @@ function createStarterState(): TabbyWorkspaceState {
     showTopBar: false,
     dndEnabled: false,
     theme: 'dark',
+    keepSessionCookies: true,
+    autoSleepMinutes: 60,
+    clipboardAutoClearSeconds: 45,
+    externalLinkMode: 'browser',
   };
 }
 
@@ -303,10 +311,41 @@ const runtimeStatuses = new Map<string, ServiceRuntimeStatus>();
 const configuredPartitions = new Set<string>();
 const webContentsToServiceId = new Map<number, string>();
 
+function writeFileAtomic(filePath: string, data: string, mode?: number): void {
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8');
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 function writeWorkspaceFile(next: TabbyWorkspaceState): void {
-  const tmp = `${WORKSPACE_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
-  fs.renameSync(tmp, WORKSPACE_FILE);
+  try {
+    writeFileAtomic(WORKSPACE_FILE, JSON.stringify(next, null, 2));
+  } catch {
+    // ignore transient disk/AV lock error
+  }
+}
+
+function sanitizeIncomingService(svc: ServiceInstance): ServiceInstance | null {
+  if (!svc || typeof svc !== 'object') return null;
+  if (!svc.id || typeof svc.id !== 'string') return null;
+  if (!isAllowedWebUrl(svc.url)) return null;
+  if (!isValidSessionPartition(svc.sessionPartition)) return null;
+  const customIconUrl =
+    svc.customIconUrl && isSafeCustomIconUrl(svc.customIconUrl) ? svc.customIconUrl : undefined;
+  return {
+    ...svc,
+    customIconUrl,
+    zoomFactor: Number.isFinite(Number(svc.zoomFactor)) ? Math.min(2, Math.max(0.5, Number(svc.zoomFactor))) : 1,
+  };
 }
 
 function loadWorkspaceState(): TabbyWorkspaceState {
@@ -314,7 +353,17 @@ function loadWorkspaceState(): TabbyWorkspaceState {
     try {
       const parsed = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf8')) as TabbyWorkspaceState;
       if (Array.isArray(parsed.services) && Array.isArray(parsed.workspaces)) {
-        return parsed;
+        const safeServices = parsed.services
+          .map((s) => sanitizeIncomingService(s))
+          .filter((s): s is ServiceInstance => s !== null);
+        return {
+          ...parsed,
+          services: safeServices,
+          activeServiceId:
+            parsed.activeServiceId && safeServices.some((s) => s.id === parsed.activeServiceId)
+              ? parsed.activeServiceId
+              : safeServices[0]?.id ?? null,
+        };
       }
     } catch {
       // fall through to starter state
@@ -326,6 +375,7 @@ function loadWorkspaceState(): TabbyWorkspaceState {
 }
 
 let scheduleSyncPushHook: (() => void) | null = null;
+let refreshTrayMenuHook: (() => void) | null = null;
 let lastWrittenWorkspaceUpdatedAt = '';
 let pendingDeferredSaveTimer: NodeJS.Timeout | null = null;
 
@@ -346,6 +396,9 @@ function saveWorkspaceState(
     : { ...next, updatedAt: new Date().toISOString() };
   workspaceState = stamped;
   lastWrittenWorkspaceUpdatedAt = stamped.updatedAt || '';
+  if (refreshTrayMenuHook) {
+    refreshTrayMenuHook();
+  }
   if (options?.deferDiskWrite) {
     if (pendingDeferredSaveTimer) clearTimeout(pendingDeferredSaveTimer);
     pendingDeferredSaveTimer = setTimeout(() => {
@@ -584,11 +637,13 @@ function configurePartitionSession(partition: string): Electron.Session {
     item.once('done', (_doneEvt, state) => {
       if (state === 'completed') {
         const rel = path.relative(FILES_DIR, dest).replace(/\\/g, '/');
-        mainWindow?.webContents.send('tabby:download-complete', {
-          fileName: path.basename(dest),
-          path: rel,
-          ...(!IS_DOCKER ? { absPath: dest } : {}),
-        });
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tabby:download-complete', {
+            fileName: path.basename(dest),
+            path: rel,
+            ...(!IS_DOCKER ? { absPath: dest } : {}),
+          });
+        }
         if (process.env.TABBY_DOCKER === '1') {
           const token = readInternalToken();
           fetch(`${GATEWAY_INTERNAL_URL}/api/file-picker/download-ready`, {
@@ -598,6 +653,7 @@ function configurePartitionSession(partition: string): Electron.Session {
               ...(token ? { 'x-tabby-internal-token': token } : {}),
             },
             body: JSON.stringify({ path: rel }),
+            signal: AbortSignal.timeout(5_000),
           }).catch(() => {});
         }
       }
@@ -633,18 +689,85 @@ function getOrCreateRuntimeStatus(service: ServiceInstance): ServiceRuntimeStatu
   return existing;
 }
 
+function isAllowedShellUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  if (rawUrl.startsWith('file://')) return true;
+  const devUrl = process.env.TABBY_DEV_URL;
+  if (!devUrl) return false;
+  try {
+    return new URL(rawUrl).origin === new URL(devUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
 function assertMainWindowSender(event: Electron.IpcMainInvokeEvent): void {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
     throw new Error('Unauthorized IPC caller');
   }
   const frameUrl = event.senderFrame?.url || '';
-  const devUrl = process.env.TABBY_DEV_URL;
   const isAllowedShellFrame =
-    event.senderFrame === mainWindow.webContents.mainFrame &&
-    (frameUrl.startsWith('file://') || (devUrl ? frameUrl.startsWith(devUrl) : false));
+    event.senderFrame === mainWindow.webContents.mainFrame && isAllowedShellUrl(frameUrl);
   if (!isAllowedShellFrame) {
     throw new Error('Unauthorized IPC frame origin');
   }
+}
+
+async function readResponseBufferLimited(res: Response, maxBytes: number): Promise<Buffer | null> {
+  const contentLength = Number(res.headers.get('content-length') || 0);
+  if (contentLength > maxBytes) return null;
+  if (!res.body) {
+    const ab = await res.arrayBuffer();
+    return ab.byteLength <= maxBytes ? Buffer.from(ab) : null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks);
+  } catch {
+    await reader.cancel().catch(() => {});
+    return null;
+  }
+}
+
+async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) {
+    return (await res.text()).slice(0, maxBytes);
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 const iconFetchInFlight = new Set<string>();
@@ -659,11 +782,8 @@ async function fetchIconAsDataUrl(ses: Electron.Session, iconUrl: string): Promi
       headers: { Accept: 'image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5' },
     });
     if (!res.ok) return null;
-    const contentLength = Number(res.headers.get('content-length') || 0);
-    if (contentLength > MAX_ICON_BYTES) return null;
-    const arrayBuf = await res.arrayBuffer();
-    if (arrayBuf.byteLength > MAX_ICON_BYTES || arrayBuf.byteLength < 32) return null;
-    const buf = Buffer.from(arrayBuf);
+    const buf = await readResponseBufferLimited(res, MAX_ICON_BYTES);
+    if (!buf || buf.length < 32) return null;
     const mime = detectSafeImageMime(buf, res.headers.get('content-type') || '');
     if (!mime) return null;
     return `data:${mime};base64,${buf.toString('base64')}`;
@@ -684,7 +804,7 @@ async function extractManifestIcons(ses: Electron.Session, manifestUrl: string):
       headers: { Accept: 'application/manifest+json,application/json;q=0.9,*/*;q=0.5' },
     });
     if (!res.ok) return [];
-    const text = (await res.text()).slice(0, 32 * 1024);
+    const text = await readResponseTextPrefix(res, 32 * 1024);
     const json = JSON.parse(text) as { icons?: Array<{ src?: string; sizes?: string }> };
     if (!Array.isArray(json.icons)) return [];
     const out: Array<{ url: string; score: number }> = [];
@@ -719,7 +839,7 @@ async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string)
     if (!res.ok) return [];
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     if (ct && !ct.includes('html') && !ct.includes('xml')) return [];
-    const html = (await res.text()).slice(0, 96 * 1024);
+    const html = await readResponseTextPrefix(res, 96 * 1024);
     const baseUrl = res.url || pageUrl;
     const results: Array<{ url: string; score: number }> = [];
     let manifestHref: string | null = null;
@@ -727,17 +847,18 @@ async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string)
     let m: RegExpExecArray | null;
     while ((m = linkRe.exec(html)) !== null) {
       const tag = m[0];
-      const rel = tag.match(/\brel\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[1] ||
-        tag.match(/\brel\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[2] || '';
-      const href = tag.match(/\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[1] ||
-        tag.match(/\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[2];
+      const relMatch = tag.match(/\brel\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i);
+      const rel = relMatch?.[1] || relMatch?.[2] || '';
+      const hrefMatch = tag.match(/\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i);
+      const href = hrefMatch?.[1] || hrefMatch?.[2];
       if (!href || href.startsWith('data:')) continue;
       if (/^manifest$/i.test(rel.trim()) && !manifestHref) {
         manifestHref = href;
         continue;
       }
       if (!/icon/i.test(rel)) continue;
-      const sizes = tag.match(/\bsizes\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i)?.[1] || '';
+      const sizesMatch = tag.match(/\bsizes\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i);
+      const sizes = sizesMatch?.[1] || sizesMatch?.[2] || '';
       try {
         const resolved = new URL(href, baseUrl).toString();
         if (isAllowedWebUrl(resolved)) {
@@ -978,8 +1099,10 @@ function openPopupWindow(url: string, partition: string): void {
  * user's OWN computer's File Explorer instead of a Linux VM dialog.
  * Never attaches CDP while on Google Sign-In pages so accounts.google.com never sees a debugger.
  */
-function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstance): void {
+function attachRemoteFilePicker(wc: Electron.WebContents, initialService: ServiceInstance): void {
   if (process.env.TABBY_DOCKER !== '1') return;
+  const serviceId = initialService.id;
+  const getLiveService = () => workspaceState.services.find((s) => s.id === serviceId) ?? initialService;
 
   const detachIfAttached = () => {
     if (wc.isDestroyed()) return;
@@ -994,7 +1117,8 @@ function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstan
 
   const enableInterception = async () => {
     if (wc.isDestroyed()) return;
-    const currentUrl = wc.getURL() || service.url;
+    const liveSvc = getLiveService();
+    const currentUrl = wc.getURL() || liveSvc.url;
     if (isGoogleAuthUrl(currentUrl)) {
       detachIfAttached();
       return;
@@ -1015,6 +1139,7 @@ function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstan
     const backendNodeId = typeof params?.backendNodeId === 'number' ? params.backendNodeId : undefined;
     if (backendNodeId === undefined) return;
     const multiple = params?.mode === 'selectMultiple';
+    const liveSvc = getLiveService();
 
     // Best-effort read of the <input accept="..."> attribute for native OS file filters
     let accept = '';
@@ -1035,6 +1160,10 @@ function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstan
       // accept filter is optional
     }
 
+    const pickerAbort = new AbortController();
+    const pickerTimeout = setTimeout(() => pickerAbort.abort(), 305_000);
+    const onWcDestroyed = () => pickerAbort.abort();
+    wc.once('destroyed', onWcDestroyed);
     try {
       const token = readInternalToken();
       const res = await fetch(`${GATEWAY_INTERNAL_URL}/api/file-picker/request`, {
@@ -1044,24 +1173,33 @@ function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstan
           ...(token ? { 'x-tabby-internal-token': token } : {}),
         },
         body: JSON.stringify({
-          serviceId: service.id,
-          serviceName: service.name,
+          serviceId: liveSvc.id,
+          serviceName: liveSvc.name,
           multiple,
           accept,
         }),
+        signal: pickerAbort.signal,
       });
       if (!res.ok) return;
       const data = (await res.json()) as { cancelled?: boolean; paths?: string[] };
       if (data.cancelled || !Array.isArray(data.paths) || data.paths.length === 0) return;
 
-      // Containment check: only ever inject verified files inside FILES_DIR
-      const rootPrefix = FILES_DIR.endsWith(path.sep) ? FILES_DIR : `${FILES_DIR}${path.sep}`;
+      // Strict containment + symlink check: only inject verified real files inside FILES_DIR
+      const realRoot = fs.realpathSync(FILES_DIR);
       const absPaths: string[] = [];
       for (const rel of data.paths) {
-        if (typeof rel !== 'string') continue;
+        if (typeof rel !== 'string' || rel.includes('\0')) continue;
         const resolved = path.resolve(FILES_DIR, rel);
-        if (resolved.startsWith(rootPrefix) && fs.existsSync(resolved)) {
-          absPaths.push(resolved);
+        if (!isPathContainedIn(resolved, FILES_DIR) || !fs.existsSync(resolved)) continue;
+        try {
+          const lstat = fs.lstatSync(resolved);
+          if (!lstat.isFile() || lstat.isSymbolicLink()) continue;
+          const realTarget = fs.realpathSync(resolved);
+          if (isPathContainedIn(realTarget, realRoot)) {
+            absPaths.push(realTarget);
+          }
+        } catch {
+          // ignore inaccessible file
         }
       }
 
@@ -1073,6 +1211,9 @@ function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstan
       }
     } catch {
       // ignore cancelled/disconnected requests
+    } finally {
+      clearTimeout(pickerTimeout);
+      if (!wc.isDestroyed()) wc.removeListener('destroyed', onWcDestroyed);
     }
   });
 
@@ -1089,6 +1230,7 @@ function attachRemoteFilePicker(wc: Electron.WebContents, service: ServiceInstan
 const failedServiceUrls = new Map<string, string>();
 const serviceRetryTimers = new Map<string, NodeJS.Timeout>();
 const serviceRetryAttempts = new Map<string, number>();
+let wasFullScreenBeforeHtml = false;
 
 function clearServiceRetry(serviceId: string): void {
   const timer = serviceRetryTimers.get(serviceId);
@@ -1115,15 +1257,23 @@ function reloadServiceView(service: ServiceInstance, wc: Electron.WebContents, i
   else wc.reload();
 }
 
-function ensureServiceView(service: ServiceInstance): WebContentsView {
-  const existing = serviceViews.get(service.id);
+function isSafeDownloadMediaUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  return isAllowedWebUrl(rawUrl) || rawUrl.startsWith('blob:') || rawUrl.startsWith('data:');
+}
+
+function ensureServiceView(initialService: ServiceInstance): WebContentsView {
+  const existing = serviceViews.get(initialService.id);
   if (existing) return existing;
 
-  configurePartitionSession(service.sessionPartition);
+  const serviceId = initialService.id;
+  const getLiveService = () => workspaceState.services.find((s) => s.id === serviceId) ?? initialService;
+
+  configurePartitionSession(initialService.sessionPartition);
 
   const view = new WebContentsView({
     webPreferences: {
-      partition: service.sessionPartition,
+      partition: initialService.sessionPartition,
       preload: path.join(__dirname, 'servicePreload.js'),
       contextIsolation: true,
       nodeIntegration: false,
@@ -1135,16 +1285,26 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
   view.setBackgroundColor('#0c0f14');
   const wc = view.webContents;
-  wc.setUserAgent(getUserAgentForPartition(service.sessionPartition));
-  wc.setAudioMuted(service.muted);
-  wc.setZoomFactor(service.zoomFactor || 1);
-  attachRemoteFilePicker(wc, service);
+  wc.setUserAgent(getUserAgentForPartition(initialService.sessionPartition));
+  wc.setAudioMuted(initialService.muted);
+  wc.setZoomFactor(initialService.zoomFactor || 1);
+  attachRemoteFilePicker(wc, initialService);
 
-  webContentsToServiceId.set(wc.id, service.id);
-  const status = getOrCreateRuntimeStatus(service);
+  webContentsToServiceId.set(wc.id, serviceId);
+  const status = getOrCreateRuntimeStatus(initialService);
   status.loaded = true;
   status.loading = true;
-  emitRuntimeStatus(service.id);
+  emitRuntimeStatus(serviceId);
+
+  // Forward Find-in-Page match counts to renderer Find Bar
+  wc.on('found-in-page', (_e, result) => {
+    if (activeViewServiceId === serviceId && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('tabby:find-result', {
+        activeMatchOrdinal: result.activeMatchOrdinal || 0,
+        matches: result.matches || 0,
+      });
+    }
+  });
 
   // Block dangerous schemes (file://, javascript:, chrome://)
   wc.on('will-navigate', (event, targetUrl) => {
@@ -1160,9 +1320,10 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
   // - External links from WhatsApp, Telegram, Discord, Gmail, SMS NEVER hijack your chat tab — they open in
   //   your Default Browser (or a standalone Tabby Popup window if configured / in Docker).
   wc.setWindowOpenHandler(({ url, disposition, features }) => {
+    const svc = getLiveService();
     const isBlankPopup = url === 'about:blank' || url === '';
     if (!isBlankPopup && isSafeExternalProtocol(url)) {
-      openExternalLink(url, service.sessionPartition);
+      openExternalLink(url, svc.sessionPartition);
       return { action: 'deny' };
     }
     if (!isBlankPopup && !isAllowedWebUrl(url)) {
@@ -1171,7 +1332,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
     const isSameGoogleFlow =
       !isBlankPopup &&
-      isGoogleSessionPartition(service.sessionPartition) &&
+      isGoogleSessionPartition(svc.sessionPartition) &&
       (isGoogleAuthUrl(url) || /(^|\.)google\.com$/i.test(new URL(url).hostname));
 
     const looksLikeThirdPartyOAuthPopup =
@@ -1194,7 +1355,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
           backgroundColor: '#0c0f14',
           icon: getWindowIconPath(),
           webPreferences: {
-            partition: service.sessionPartition,
+            partition: svc.sessionPartition,
             preload: path.join(__dirname, 'servicePreload.js'),
             contextIsolation: true,
             nodeIntegration: false,
@@ -1205,10 +1366,10 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     }
 
     // Same-app / same-origin links (e.g. Gmail attachments/print, Google Drive docs, Discord sub-views)
-    if (isSameAppOrOrigin(url, service.url, service.sessionPartition)) {
+    if (isSameAppOrOrigin(url, svc.url, svc.sessionPartition)) {
       // If a site explicitly opens a new tab inside the same app (like Gmail opening a Google Doc), open in a Tabby popup so we don't lose Gmail
       if (disposition === 'foreground-tab' || disposition === 'background-tab') {
-        openPopupWindow(url, service.sessionPartition);
+        openPopupWindow(url, svc.sessionPartition);
       } else {
         wc.loadURL(url).catch(() => {});
       }
@@ -1216,33 +1377,44 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     }
 
     // External link clicked in chat/email/SMS: open in Default Browser (or Tabby Popup) — NEVER hijack the chat tab!
-    openExternalLink(url, service.sessionPartition);
+    openExternalLink(url, svc.sessionPartition);
     return { action: 'deny' };
   });
 
   wc.on('did-create-window', (childWin) => {
-    childWin.webContents.setUserAgent(getUserAgentForPartition(service.sessionPartition));
+    const svc = getLiveService();
+    childWin.webContents.setUserAgent(getUserAgentForPartition(svc.sessionPartition));
     childWin.webContents.on('will-navigate', (event, targetUrl) => {
       if (targetUrl !== 'about:blank' && !isAllowedWebUrl(targetUrl)) {
         event.preventDefault();
       }
     });
+    childWin.webContents.setWindowOpenHandler(({ url: nestedUrl }) => {
+      if (isAllowedWebUrl(nestedUrl)) {
+        childWin.webContents.loadURL(nestedUrl).catch(() => {});
+      }
+      return { action: 'deny' };
+    });
   });
 
   // True fullscreen video support (WhatsApp, Telegram, YouTube, Discord, X, Netflix, Twitch)
   wc.on('enter-html-full-screen', () => {
-    fullscreenServiceId = service.id;
+    fullscreenServiceId = serviceId;
     if (mainWindow && !mainWindow.isDestroyed()) {
-      if (!mainWindow.isFullScreen()) mainWindow.setFullScreen(true);
-      layoutActiveView();
+      wasFullScreenBeforeHtml = mainWindow.isFullScreen();
+      if (!wasFullScreenBeforeHtml) mainWindow.setFullScreen(true);
+      layoutActiveView(true);
     }
   });
   wc.on('leave-html-full-screen', () => {
-    if (fullscreenServiceId === service.id) {
+    if (fullscreenServiceId === serviceId) {
       fullscreenServiceId = null;
       if (mainWindow && !mainWindow.isDestroyed()) {
-        if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
-        layoutActiveView();
+        if (!wasFullScreenBeforeHtml && mainWindow.isFullScreen()) {
+          mainWindow.setFullScreen(false);
+        }
+        wasFullScreenBeforeHtml = false;
+        layoutActiveView(true);
       }
     }
   });
@@ -1252,6 +1424,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
   // Note: ArrowLeft, ArrowRight, Escape, Space are NEVER intercepted so WhatsApp/Telegram image lightboxes work natively!
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
+    const svc = getLiveService();
     const mod = input.control || input.meta;
     const key = input.key.toLowerCase();
     if (mod && !input.alt && !input.shift && key === 'k') {
@@ -1271,12 +1444,15 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     }
     if (mod && !input.alt && (key === '=' || key === '+' || key === '-' || key === '0')) {
       event.preventDefault();
-      const currentZoom = service.zoomFactor || 1;
+      const currentZoom = svc.zoomFactor || 1;
       const nextZoom =
         key === '0' ? 1 : Math.round(Math.min(2, Math.max(0.5, currentZoom + (key === '-' ? -0.1 : 0.1))) * 100) / 100;
-      service.zoomFactor = nextZoom;
+      svc.zoomFactor = nextZoom;
       wc.setZoomFactor(nextZoom);
       saveWorkspaceState(workspaceState, { deferDiskWrite: true });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tabby:state-updated', workspaceState);
+      }
       return;
     }
     if (mod && !input.alt && !input.shift && /^[1-9]$/.test(key)) {
@@ -1296,10 +1472,10 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     }
     if ((mod && !input.alt && key === 'r') || key === 'f5') {
       event.preventDefault();
-      reloadServiceView(service, wc, input.shift);
+      reloadServiceView(svc, wc, input.shift);
       return;
     }
-    if (mod && !input.alt && !input.shift && key === 'c' && isVaultService(service)) {
+    if (mod && !input.alt && !input.shift && key === 'c' && isVaultService(svc)) {
       scheduleVaultClipboardClear();
     }
   });
@@ -1314,64 +1490,65 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     crashTimestamps.push(now);
     setTimeout(() => {
       if (!wc.isDestroyed()) {
-        reloadServiceView(service, wc, false);
+        reloadServiceView(getLiveService(), wc, false);
       }
     }, 1500);
   });
 
   wc.on('did-start-loading', () => {
-    const s = getOrCreateRuntimeStatus(service);
+    const s = getOrCreateRuntimeStatus(getLiveService());
     s.loading = true;
-    emitRuntimeStatus(service.id);
+    emitRuntimeStatus(serviceId);
   });
 
   wc.on('did-stop-loading', () => {
-    const s = getOrCreateRuntimeStatus(service);
+    const s = getOrCreateRuntimeStatus(getLiveService());
     s.loading = false;
     s.currentUrl = wc.getURL() || s.currentUrl;
     s.canGoBack = wc.navigationHistory.canGoBack();
     s.canGoForward = wc.navigationHistory.canGoForward();
-    emitRuntimeStatus(service.id);
+    emitRuntimeStatus(serviceId);
   });
 
   wc.on('did-navigate', (_e, url) => {
-    const s = getOrCreateRuntimeStatus(service);
+    const s = getOrCreateRuntimeStatus(getLiveService());
     s.currentUrl = url;
     s.canGoBack = wc.navigationHistory.canGoBack();
     s.canGoForward = wc.navigationHistory.canGoForward();
-    emitRuntimeStatus(service.id);
+    emitRuntimeStatus(serviceId);
   });
 
   wc.on('did-navigate-in-page', (_e, url) => {
-    const s = getOrCreateRuntimeStatus(service);
+    const s = getOrCreateRuntimeStatus(getLiveService());
     s.currentUrl = url;
     s.canGoBack = wc.navigationHistory.canGoBack();
     s.canGoForward = wc.navigationHistory.canGoForward();
-    emitRuntimeStatus(service.id);
+    emitRuntimeStatus(serviceId);
   });
 
   wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame || errorCode === -3) return; // -3 is ERR_ABORTED (normal redirect)
     if (validatedURL && validatedURL.startsWith('data:')) return;
 
-    const s = getOrCreateRuntimeStatus(service);
+    const svc = getLiveService();
+    const s = getOrCreateRuntimeStatus(svc);
     s.loading = false;
-    emitRuntimeStatus(service.id);
+    emitRuntimeStatus(serviceId);
 
-    const targetUrl = validatedURL && isAllowedWebUrl(validatedURL) ? validatedURL : service.url;
-    failedServiceUrls.set(service.id, targetUrl);
-    clearServiceRetry(service.id);
+    const targetUrl = validatedURL && isAllowedWebUrl(validatedURL) ? validatedURL : svc.url;
+    failedServiceUrls.set(serviceId, targetUrl);
+    clearServiceRetry(serviceId);
 
     // Automatically retry transient DNS/network blips (e.g. startup before Wi-Fi/VPN connects, wake from sleep)
     let autoRetryNote = '';
     if (TRANSIENT_NETWORK_ERRORS.has(errorCode)) {
-      const attempt = serviceRetryAttempts.get(service.id) ?? 0;
+      const attempt = serviceRetryAttempts.get(serviceId) ?? 0;
       if (attempt < RETRY_DELAYS_SEC.length) {
         const delaySec = RETRY_DELAYS_SEC[attempt];
-        serviceRetryAttempts.set(service.id, attempt + 1);
+        serviceRetryAttempts.set(serviceId, attempt + 1);
         autoRetryNote = `Automatically retrying in ${delaySec}s… (attempt ${attempt + 1} of ${RETRY_DELAYS_SEC.length})`;
         const timer = setTimeout(() => {
-          serviceRetryTimers.delete(service.id);
+          serviceRetryTimers.delete(serviceId);
           if (wc.isDestroyed()) return;
           const cur = wc.getURL();
           if (!cur || cur.startsWith('data:') || cur === 'about:blank') {
@@ -1380,12 +1557,12 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
             }
           }
         }, delaySec * 1000);
-        serviceRetryTimers.set(service.id, timer);
+        serviceRetryTimers.set(serviceId, timer);
       }
     }
 
     const html = buildLoadErrorHtml({
-      serviceName: service.name,
+      serviceName: svc.name,
       targetUrl,
       errorCode,
       errorDescription,
@@ -1398,13 +1575,13 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
 
   wc.on('page-favicon-updated', (_e, favicons) => {
     if (favicons.length > 0) {
-      const s = getOrCreateRuntimeStatus(service);
+      const currentSvc = getLiveService();
+      const s = getOrCreateRuntimeStatus(currentSvc);
       s.faviconUrl = favicons[0];
-      emitRuntimeStatus(service.id);
-      const currentSvc = workspaceState.services.find((item) => item.id === service.id);
-      if (currentSvc && (currentSvc.iconKey === 'globe' || currentSvc.presetId === 'custom') && !currentSvc.customIconUrl) {
+      emitRuntimeStatus(serviceId);
+      if ((currentSvc.iconKey === 'globe' || currentSvc.presetId === 'custom') && !currentSvc.customIconUrl) {
         void discoverAndPersistServiceIcon(
-          service.id,
+          serviceId,
           favicons.map((url) => ({ url, rel: 'icon' }))
         );
       }
@@ -1414,12 +1591,12 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
   wc.on('did-finish-load', () => {
     const currentUrl = wc.getURL();
     if (currentUrl && isAllowedWebUrl(currentUrl)) {
-      failedServiceUrls.delete(service.id);
-      serviceRetryAttempts.delete(service.id);
-      clearServiceRetry(service.id);
+      failedServiceUrls.delete(serviceId);
+      serviceRetryAttempts.delete(serviceId);
+      clearServiceRetry(serviceId);
     }
     if (!currentUrl || isGoogleAuthUrl(currentUrl)) return;
-    const currentSvc = workspaceState.services.find((item) => item.id === service.id);
+    const currentSvc = workspaceState.services.find((item) => item.id === serviceId);
     if (!currentSvc || (currentSvc.iconKey !== 'globe' && currentSvc.presetId !== 'custom')) return;
     if (currentSvc.customIconUrl) return;
 
@@ -1443,14 +1620,15 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
         const candidates = Array.isArray(links)
           ? (links as Array<{ url: string; rel?: string; sizes?: string }>)
           : [];
-        void discoverAndPersistServiceIcon(service.id, candidates);
+        void discoverAndPersistServiceIcon(serviceId, candidates);
       })
       .catch(() => {
-        void discoverAndPersistServiceIcon(service.id);
+        void discoverAndPersistServiceIcon(serviceId);
       });
   });
 
   wc.on('context-menu', (_e, params) => {
+    const svc = getLiveService();
     const menuItems: Electron.MenuItemConstructorOptions[] = [];
     // Native spellcheck suggestions & dictionary when right-clicking a misspelled word in chats/emails
     if (params.misspelledWord) {
@@ -1473,16 +1651,18 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       );
     }
     if (params.mediaType === 'image' && params.srcURL) {
-      menuItems.push({
-        label: 'Save Image to My PC',
-        click: () => wc.downloadURL(params.srcURL),
-      });
+      if (isSafeDownloadMediaUrl(params.srcURL)) {
+        menuItems.push({
+          label: 'Save Image to My PC',
+          click: () => wc.downloadURL(params.srcURL),
+        });
+      }
       menuItems.push({
         label: 'Copy Image',
         click: () => wc.copyImageAt(params.x, params.y),
       });
       menuItems.push({ type: 'separator' });
-    } else if ((params.mediaType === 'video' || params.mediaType === 'audio') && params.srcURL) {
+    } else if ((params.mediaType === 'video' || params.mediaType === 'audio') && params.srcURL && isSafeDownloadMediaUrl(params.srcURL)) {
       menuItems.push({
         label: 'Save Media to My PC',
         click: () => wc.downloadURL(params.srcURL),
@@ -1499,13 +1679,13 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       if (isAllowedWebUrl(params.linkURL)) {
         menuItems.push({
           label: 'Open Link in Tabby Popup',
-          click: () => openPopupWindow(params.linkURL, service.sessionPartition),
+          click: () => openPopupWindow(params.linkURL, svc.sessionPartition),
+        });
+        menuItems.push({
+          label: 'Save Link to My PC',
+          click: () => wc.downloadURL(params.linkURL),
         });
       }
-      menuItems.push({
-        label: 'Save Link to My PC',
-        click: () => wc.downloadURL(params.linkURL),
-      });
       menuItems.push({
         label: 'Copy Link Address',
         click: () => clipboard.writeText(params.linkURL),
@@ -1518,7 +1698,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
         accelerator: 'CmdOrCtrl+C',
         click: () => {
           wc.copy();
-          if (isVaultService(service)) scheduleVaultClipboardClear();
+          if (isVaultService(svc)) scheduleVaultClipboardClear();
         },
       });
     }
@@ -1529,8 +1709,8 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
       { type: 'separator' },
       { label: 'Back', enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() },
       { label: 'Forward', enabled: wc.navigationHistory.canGoForward(), click: () => wc.navigationHistory.goForward() },
-      { label: 'Reload', click: () => reloadServiceView(service, wc, false) },
-      { label: 'Hard Reload (Clear Cache)', click: () => reloadServiceView(service, wc, true) },
+      { label: 'Reload', click: () => reloadServiceView(getLiveService(), wc, false) },
+      { label: 'Hard Reload (Clear Cache)', click: () => reloadServiceView(getLiveService(), wc, true) },
       {
         label: 'Fix Stuck App (Reset Workers & Cache — Keeps Login)',
         click: async () => {
@@ -1540,7 +1720,7 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
           } catch {
             // ignore partial clear failures
           }
-          if (!wc.isDestroyed()) reloadServiceView(service, wc, true);
+          if (!wc.isDestroyed()) reloadServiceView(getLiveService(), wc, true);
         },
       },
       { label: 'Inspect Element', click: () => wc.inspectElement(params.x, params.y) }
@@ -1548,14 +1728,16 @@ function ensureServiceView(service: ServiceInstance): WebContentsView {
     Menu.buildFromTemplate(menuItems).popup();
   });
 
-  serviceViews.set(service.id, view);
-  wc.loadURL(service.url).catch(() => {
-    // User may have an offline local site like Home Assistant before configuring URL
-  });
+  serviceViews.set(serviceId, view);
+  if (isAllowedWebUrl(initialService.url)) {
+    wc.loadURL(initialService.url).catch(() => {
+      // User may have an offline local site like Home Assistant before configuring URL
+    });
+  }
   return view;
 }
 
-function layoutActiveView(): void {
+function layoutActiveView(shouldFocus = false): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const [winWidth, winHeight] = mainWindow.getContentSize();
 
@@ -1583,7 +1765,9 @@ function layoutActiveView(): void {
         });
       }
       view.setVisible(true);
-      view.webContents.focus();
+      if (shouldFocus) {
+        view.webContents.focus();
+      }
     } else {
       view.setVisible(false);
     }
@@ -1611,7 +1795,7 @@ function scheduleLayoutActiveView(): void {
   if (layoutCoalesceTimer) return;
   layoutCoalesceTimer = setTimeout(() => {
     layoutCoalesceTimer = null;
-    layoutActiveView();
+    layoutActiveView(false);
   }, 16);
 }
 
@@ -1630,7 +1814,7 @@ function activateService(serviceId: string | null): void {
       ensureServiceView(svc);
     }
   }
-  layoutActiveView();
+  layoutActiveView(true);
 }
 
 function destroyServiceView(serviceId: string): void {
@@ -1719,7 +1903,7 @@ function saveWindowStateSync(): void {
       height: Math.max(500, bounds.height),
       maximized,
     };
-    fs.writeFileSync(WINDOW_STATE_FILE, JSON.stringify(data), 'utf8');
+    writeFileAtomic(WINDOW_STATE_FILE, JSON.stringify(data));
   } catch {
     // ignore transient disk errors
   }
@@ -1737,9 +1921,10 @@ function scheduleSaveWindowState(): void {
 function resolveAssetPath(fileName: string): string {
   // When packaged in app.asar with asarUnpack: ["assets/**"], Windows native LoadImageW
   // prefers the unpacked path on disk (app.asar.unpacked/assets/...).
-  const unpacked = path.join(__dirname, '..', 'assets', fileName).replace('app.asar', 'app.asar.unpacked');
-  if (fs.existsSync(unpacked)) return unpacked;
-  return path.join(__dirname, '..', 'assets', fileName);
+  const rawPath = path.join(__dirname, '..', 'assets', fileName);
+  const unpacked = rawPath.replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked');
+  if (unpacked !== rawPath && fs.existsSync(unpacked)) return unpacked;
+  return rawPath;
 }
 
 function getWindowIconPath(): string {
@@ -1780,14 +1965,18 @@ function showAndFocusWindow(): void {
   } else {
     mainWindow.focus();
   }
-  layoutActiveView();
+  layoutActiveView(true);
 }
 
 function setupDesktopTray(): void {
   if (IS_DOCKER || tray) return;
   tray = new Tray(createTrayIcon());
   tray.setToolTip('Tabby — Personal Workspace (Alt+Shift+T)');
+  let lastDndLabel: boolean | null = null;
   const rebuildMenu = () => {
+    if (!tray || tray.isDestroyed()) return;
+    if (lastDndLabel === workspaceState.dndEnabled) return;
+    lastDndLabel = workspaceState.dndEnabled;
     const menu = Menu.buildFromTemplate([
       { label: 'Show Tabby (Alt+Shift+T)', click: () => showAndFocusWindow() },
       {
@@ -1795,7 +1984,9 @@ function setupDesktopTray(): void {
         click: () => {
           workspaceState.dndEnabled = !workspaceState.dndEnabled;
           saveWorkspaceState(workspaceState);
-          rebuildMenu();
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('tabby:state-updated', workspaceState);
+          }
         },
       },
       { type: 'separator' },
@@ -1807,8 +1998,9 @@ function setupDesktopTray(): void {
         },
       },
     ]);
-    tray?.setContextMenu(menu);
+    tray.setContextMenu(menu);
   };
+  refreshTrayMenuHook = rebuildMenu;
   rebuildMenu();
   tray.on('click', () => {
     if (mainWindow?.isVisible() && mainWindow.isFocused()) {
@@ -1844,14 +2036,19 @@ async function createMainWindow(): Promise<void> {
 
   // Prevent main shell window (which holds privileged tabbyAPI) from navigating to remote web origins
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    const devUrl = process.env.TABBY_DEV_URL;
-    const isAllowedShell =
-      targetUrl.startsWith('file://') || (devUrl ? targetUrl.startsWith(devUrl) : false);
-    if (!isAllowedShell) {
+    if (!isAllowedShellUrl(targetUrl)) {
       event.preventDefault();
     }
   });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  mainWindow.on('leave-full-screen', () => {
+    if (fullscreenServiceId !== null) {
+      fullscreenServiceId = null;
+      wasFullScreenBeforeHtml = false;
+      layoutActiveView(true);
+    }
+  });
 
   if (IS_DOCKER) {
     mainWindow.maximize();
@@ -1863,7 +2060,7 @@ async function createMainWindow(): Promise<void> {
       shownOnce = true;
       if (savedBounds.maximized) mainWindow.maximize();
       mainWindow.show();
-      layoutActiveView();
+      layoutActiveView(true);
     };
     mainWindow.once('ready-to-show', revealWindow);
     setTimeout(revealWindow, 1500);
@@ -1875,8 +2072,8 @@ async function createMainWindow(): Promise<void> {
         mainWindow?.hide();
       }
     });
-    mainWindow.on('show', () => layoutActiveView());
-    mainWindow.on('restore', () => layoutActiveView());
+    mainWindow.on('show', () => layoutActiveView(true));
+    mainWindow.on('restore', () => layoutActiveView(true));
     mainWindow.on('focus', () => {
       // Forward focus into active chat/app so WhatsApp/Telegram lightbox Left/Right arrows & Escape work immediately after Alt-Tab
       if (contentVisible && activeViewServiceId) {
@@ -1894,12 +2091,6 @@ async function createMainWindow(): Promise<void> {
         activeView.webContents.navigationHistory.goBack();
       } else if (cmd === 'browser-forward' && activeView.webContents.navigationHistory.canGoForward()) {
         activeView.webContents.navigationHistory.goForward();
-      }
-    });
-    mainWindow.on('leave-full-screen', () => {
-      if (fullscreenServiceId !== null) {
-        fullscreenServiceId = null;
-        layoutActiveView();
       }
     });
     mainWindow.on('move', () => scheduleSaveWindowState());
@@ -1942,13 +2133,16 @@ async function createMainWindow(): Promise<void> {
 }
 
 // IPC Handlers
-ipcMain.handle('tabby:find-in-page', (event, payload: { query: string; forward?: boolean }) => {
+ipcMain.handle('tabby:find-in-page', (event, payload: { query: string; forward?: boolean; findNext?: boolean }) => {
   assertMainWindowSender(event);
   if (!activeViewServiceId) return { ok: false };
   const view = serviceViews.get(activeViewServiceId);
   const query = String(payload?.query ?? '').slice(0, 200);
   if (!view || view.webContents.isDestroyed() || !query.trim()) return { ok: false };
-  view.webContents.findInPage(query, { forward: payload?.forward !== false, findNext: true });
+  view.webContents.findInPage(query, {
+    forward: payload?.forward !== false,
+    findNext: Boolean(payload?.findNext),
+  });
   return { ok: true };
 });
 
@@ -1971,7 +2165,16 @@ ipcMain.handle('tabby:reveal-download', (event, rawFilePath: string) => {
     throw new Error('Path outside Downloads directory');
   }
   if (!fs.existsSync(resolved)) return { ok: false };
-  shell.showItemInFolder(resolved);
+  const lstat = fs.lstatSync(resolved);
+  if (lstat.isSymbolicLink()) {
+    throw new Error('Symlinks are not permitted');
+  }
+  const realTarget = fs.realpathSync(resolved);
+  const realRoot = fs.realpathSync(DOWNLOADS_DIR);
+  if (!isPathContainedIn(realTarget, realRoot)) {
+    throw new Error('Path outside Downloads directory');
+  }
+  shell.showItemInFolder(realTarget);
   return { ok: true };
 });
 ipcMain.on('tabby:service-title-update', (event, data: { title: string; unreadCount: number; hasUnreadDot: boolean }) => {
@@ -1981,8 +2184,13 @@ ipcMain.on('tabby:service-title-update', (event, data: { title: string; unreadCo
   if (!svc) return;
   const status = getOrCreateRuntimeStatus(svc);
   status.title = String(data?.title || svc.name).slice(0, 200);
-  status.unreadCount = Math.max(0, Math.min(9999, Number(data?.unreadCount) || 0));
-  status.hasUnreadDot = Boolean(data?.hasUnreadDot);
+  if (NO_BADGE_PRESETS.has(svc.presetId)) {
+    status.unreadCount = 0;
+    status.hasUnreadDot = false;
+  } else {
+    status.unreadCount = Math.max(0, Math.min(9999, Number(data?.unreadCount) || 0));
+    status.hasUnreadDot = status.unreadCount > 0 || Boolean(data?.hasUnreadDot);
+  }
   emitRuntimeStatus(serviceId);
 });
 
@@ -2152,6 +2360,7 @@ ipcMain.on(
         title,
         body,
       }),
+      signal: AbortSignal.timeout(5_000),
     }).catch(() => {
       // ignore transient gateway disconnect
     });
@@ -2169,8 +2378,11 @@ ipcMain.handle('tabby:save-state', (event, nextState: TabbyWorkspaceState) => {
     throw new Error('Invalid workspace state');
   }
   for (const svc of nextState.services) {
-    if (!isAllowedWebUrl(svc.url) || !String(svc.sessionPartition || '').startsWith('persist:')) {
+    if (!isAllowedWebUrl(svc.url) || !isValidSessionPartition(svc.sessionPartition)) {
       throw new Error('Invalid service URL or session partition');
+    }
+    if (svc.customIconUrl !== undefined && svc.customIconUrl !== '' && !isSafeCustomIconUrl(svc.customIconUrl)) {
+      throw new Error('Invalid custom icon URL');
     }
   }
   saveWorkspaceState(nextState);
@@ -2185,8 +2397,18 @@ ipcMain.handle('tabby:activate-service', (event, serviceId: string | null) => {
 
 ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
   assertMainWindowSender(event);
-  if (!isAllowedWebUrl(updated.url)) {
+  if (!updated || !isAllowedWebUrl(updated.url)) {
     throw new Error('Only http:// and https:// URLs are permitted');
+  }
+  if (!isValidSessionPartition(updated.sessionPartition)) {
+    throw new Error('Invalid session partition');
+  }
+  if (
+    updated.customIconUrl !== undefined &&
+    updated.customIconUrl !== '' &&
+    !isSafeCustomIconUrl(updated.customIconUrl)
+  ) {
+    throw new Error('Invalid custom icon URL');
   }
   const idx = workspaceState.services.findIndex((s) => s.id === updated.id);
   const previous = idx >= 0 ? workspaceState.services[idx] : null;
@@ -2220,7 +2442,7 @@ ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
       destroyServiceView(updated.id);
       if (activeViewServiceId === updated.id) {
         ensureServiceView(updated);
-        layoutActiveView();
+        layoutActiveView(true);
       }
     } else {
       view.webContents.setAudioMuted(updated.muted);
@@ -2259,8 +2481,12 @@ ipcMain.handle(
       return { ok: true };
     }
 
+    const hadView = serviceViews.has(serviceId);
     const view = ensureServiceView(svc);
     const wc = view.webContents;
+    if (!hadView && activeViewServiceId === serviceId) {
+      layoutActiveView(true);
+    }
 
     switch (action) {
       case 'reload':
@@ -2314,9 +2540,10 @@ ipcMain.handle(
   'tabby:set-content-bounds',
   (event, bounds: { x: number; y: number; width: number; height: number; visible: boolean }) => {
     assertMainWindowSender(event);
+    const wasVisible = contentVisible;
     contentBounds = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
     contentVisible = bounds.visible;
-    layoutActiveView();
+    layoutActiveView(!wasVisible && bounds.visible);
     return { ok: true };
   }
 );
@@ -2516,21 +2743,25 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
 
 ipcMain.handle('tabby:vault-list', async (event) => {
   assertMainWindowSender(event);
-  const token = readInternalToken();
-  try {
-    const res = await fetch(`${GATEWAY_INTERNAL_URL}/api/files`, {
-      headers: token ? { 'x-tabby-internal-token': token } : {},
-    });
-    if (!res.ok) throw new Error('Gateway unavailable');
-    return await res.json();
-  } catch {
-    // Standalone fallback: read local FILES_DIR directly
-    const results: Array<{ path: string; name: string; folder: string; size: number; modifiedAt: string }> = [];
-    for (const sub of ['Uploads', 'Downloads']) {
-      const dir = path.join(FILES_DIR, sub);
-      if (!fs.existsSync(dir)) continue;
-      for (const name of fs.readdirSync(dir)) {
-        const full = path.join(dir, name);
+  if (IS_DOCKER) {
+    const token = readInternalToken();
+    try {
+      const res = await fetch(`${GATEWAY_INTERNAL_URL}/api/files`, {
+        headers: token ? { 'x-tabby-internal-token': token } : {},
+        signal: AbortSignal.timeout(4000),
+      });
+      if (res.ok) return await res.json();
+    } catch {
+      // fall through to direct disk read
+    }
+  }
+  const results: Array<{ path: string; name: string; folder: string; size: number; modifiedAt: string }> = [];
+  for (const sub of ['Uploads', 'Downloads']) {
+    const dir = path.join(FILES_DIR, sub);
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      try {
         const stat = fs.lstatSync(full);
         if (stat.isFile() && !stat.isSymbolicLink()) {
           results.push({
@@ -2541,10 +2772,12 @@ ipcMain.handle('tabby:vault-list', async (event) => {
             modifiedAt: stat.mtime.toISOString(),
           });
         }
+      } catch {
+        // ignore transient file removal
       }
     }
-    return { rootDir: FILES_DIR, files: results };
   }
+  return { rootDir: FILES_DIR, files: results };
 });
 
 ipcMain.handle(
@@ -2552,17 +2785,25 @@ ipcMain.handle(
   async (event, payload: { filePath: string; expiresInMinutes?: number | null; password?: string }) => {
     assertMainWindowSender(event);
     const token = readInternalToken();
-    const res = await fetch(`${GATEWAY_INTERNAL_URL}/api/shares`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { 'x-tabby-internal-token': token } : {}),
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Failed to create share link');
-    return data;
+    try {
+      const res = await fetch(`${GATEWAY_INTERNAL_URL}/api/shares`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'x-tabby-internal-token': token } : {}),
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to create share link');
+      return data;
+    } catch (err) {
+      if (err instanceof Error && !/fetch failed|abort|ECONNREFUSED/i.test(err.message)) {
+        throw err;
+      }
+      throw new Error('Expiring share links require a running Tabby Docker server (Gateway).');
+    }
   }
 );
 
@@ -2577,6 +2818,8 @@ interface StoredSyncConfig {
 
 let syncConfig: StoredSyncConfig | null = null;
 let syncInProgress = false;
+let pendingPushAfterSync = false;
+let lastFocusPullAt = 0;
 let syncLastError: string | null = null;
 let syncPushTimer: ReturnType<typeof setTimeout> | null = null;
 let syncPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -2653,9 +2896,7 @@ function persistSyncConfig(next: StoredSyncConfig | null): void {
     }
     return;
   }
-  const tmp = `${SYNC_CONFIG_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, SYNC_CONFIG_FILE);
+  writeFileAtomic(SYNC_CONFIG_FILE, JSON.stringify(next, null, 2), 0o600);
 }
 
 function getSyncStatusSnapshot(): ServerSyncStatus {
@@ -2676,9 +2917,14 @@ function emitSyncStatus(): void {
 }
 
 function applyRemoteWorkspace(remote: TabbyWorkspaceState): void {
-  if (!Array.isArray(remote.services) || !Array.isArray(remote.workspaces)) return;
+  if (!remote || !Array.isArray(remote.services) || !Array.isArray(remote.workspaces)) return;
 
-  const remoteById = new Map(remote.services.map((s) => [s.id, s]));
+  // Strictly validate every synced service before loading URLs or attaching partitions
+  const safeServices = remote.services
+    .map((s) => sanitizeIncomingService(s))
+    .filter((s): s is ServiceInstance => s !== null);
+  const remoteById = new Map(safeServices.map((s) => [s.id, s]));
+
   // Clean up views for services removed on the server; keep unchanged running tabs alive!
   for (const [id, view] of Array.from(serviceViews.entries())) {
     const prevSvc = workspaceState.services.find((s) => s.id === id);
@@ -2691,7 +2937,7 @@ function applyRemoteWorkspace(remote: TabbyWorkspaceState): void {
     } else {
       view.webContents.setAudioMuted(nextSvc.muted);
       view.webContents.setZoomFactor(nextSvc.zoomFactor || 1);
-      if (prevSvc && prevSvc.url !== nextSvc.url) {
+      if (prevSvc && prevSvc.url !== nextSvc.url && isAllowedWebUrl(nextSvc.url)) {
         view.webContents.loadURL(nextSvc.url).catch(() => {});
       }
     }
@@ -2703,22 +2949,28 @@ function applyRemoteWorkspace(remote: TabbyWorkspaceState): void {
       ? activeViewServiceId
       : remote.activeServiceId && remoteById.has(remote.activeServiceId)
         ? remote.activeServiceId
-        : remote.services[0]?.id ?? null;
+        : safeServices[0]?.id ?? null;
 
   const merged: TabbyWorkspaceState = {
     ...remote,
+    services: safeServices,
     activeServiceId: keepActiveId,
     sidebarCollapsed: workspaceState.sidebarCollapsed,
     showTopBar: workspaceState.showTopBar,
+    startOnLogin: workspaceState.startOnLogin,
   };
 
   saveWorkspaceState(merged, { skipSyncPush: true });
 
-  if (keepActiveId && keepActiveId !== activeViewServiceId) {
+  // Ensure the active service view exists (covers both tab change and same-tab partition recreation)
+  if (keepActiveId && (keepActiveId !== activeViewServiceId || !serviceViews.has(keepActiveId))) {
     activeViewServiceId = keepActiveId;
     const svc = merged.services.find((s) => s.id === keepActiveId);
     if (svc) ensureServiceView(svc);
-    layoutActiveView();
+    layoutActiveView(false);
+  } else if (!keepActiveId && activeViewServiceId !== null) {
+    activeViewServiceId = null;
+    layoutActiveView(false);
   }
 
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -2744,15 +2996,24 @@ async function parseSyncJsonResponse(res: Response): Promise<Record<string, unkn
 }
 
 async function pushWorkspaceToServer(throwOnError = false): Promise<void> {
-  if (IS_DOCKER || !syncConfig || syncInProgress) return;
-  const token = decryptSyncToken(syncConfig);
+  if (IS_DOCKER || !syncConfig) return;
+  if (syncInProgress) {
+    pendingPushAfterSync = true;
+    if (throwOnError) {
+      throw new Error('Sync already in progress — please try again in a moment.');
+    }
+    return;
+  }
+  const activeConfig = syncConfig;
+  const token = decryptSyncToken(activeConfig);
   if (!token) return;
-  const origin = new URL(syncConfig.serverUrl).origin;
+  const origin = new URL(activeConfig.serverUrl).origin;
 
   syncInProgress = true;
+  pendingPushAfterSync = false;
   emitSyncStatus();
   try {
-    const res = await fetch(`${syncConfig.serverUrl}/api/workspace`, {
+    const res = await fetch(`${activeConfig.serverUrl}/api/workspace`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -2760,7 +3021,9 @@ async function pushWorkspaceToServer(throwOnError = false): Promise<void> {
         Origin: origin,
       },
       body: JSON.stringify({ workspace: workspaceState }),
+      signal: AbortSignal.timeout(15_000),
     });
+    if (syncConfig !== activeConfig) return; // User disconnected while request was in flight
     if (res.status === 401) {
       syncLastError = 'Sync session expired or password changed — please reconnect in Server Sync.';
       persistSyncConfig(null);
@@ -2776,31 +3039,48 @@ async function pushWorkspaceToServer(throwOnError = false): Promise<void> {
     lastWrittenWorkspaceUpdatedAt = serverUpdatedAt;
     writeWorkspaceFile(workspaceState);
     syncLastError = null;
-    persistSyncConfig({ ...syncConfig, lastSyncedAt: serverUpdatedAt });
+    if (syncConfig === activeConfig) {
+      persistSyncConfig({ ...activeConfig, lastSyncedAt: serverUpdatedAt });
+    }
   } catch (err) {
-    syncLastError = err instanceof Error ? err.message : 'Failed to push workspace to server';
+    if (syncConfig === activeConfig) {
+      syncLastError = err instanceof Error ? err.message : 'Failed to push workspace to server';
+    }
     if (throwOnError) throw err;
   } finally {
     syncInProgress = false;
     emitSyncStatus();
+    if (pendingPushAfterSync && syncConfig) {
+      pendingPushAfterSync = false;
+      void pushWorkspaceToServer(false);
+    }
   }
 }
 
 async function pullWorkspaceFromServer(forceApply = false, throwOnError = false): Promise<void> {
-  if (IS_DOCKER || !syncConfig || syncInProgress) return;
-  const token = decryptSyncToken(syncConfig);
+  if (IS_DOCKER || !syncConfig) return;
+  if (syncInProgress) {
+    if (throwOnError) {
+      throw new Error('Sync already in progress — please try again in a moment.');
+    }
+    return;
+  }
+  const activeConfig = syncConfig;
+  const token = decryptSyncToken(activeConfig);
   if (!token) return;
 
   syncInProgress = true;
   emitSyncStatus();
   try {
-    const res = await fetch(`${syncConfig.serverUrl}/api/workspace`, {
+    const res = await fetch(`${activeConfig.serverUrl}/api/workspace`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
       },
+      signal: AbortSignal.timeout(15_000),
     });
+    if (syncConfig !== activeConfig) return; // User disconnected while request was in flight
     if (res.status === 401) {
       syncLastError = 'Sync session expired or password changed — please reconnect in Server Sync.';
       persistSyncConfig(null);
@@ -2820,13 +3100,21 @@ async function pullWorkspaceFromServer(forceApply = false, throwOnError = false)
       applyRemoteWorkspace(remote);
     }
     syncLastError = null;
-    persistSyncConfig({ ...syncConfig, lastSyncedAt: new Date().toISOString() });
+    if (syncConfig === activeConfig) {
+      persistSyncConfig({ ...activeConfig, lastSyncedAt: new Date().toISOString() });
+    }
   } catch (err) {
-    syncLastError = err instanceof Error ? err.message : 'Failed to pull workspace from server';
+    if (syncConfig === activeConfig) {
+      syncLastError = err instanceof Error ? err.message : 'Failed to pull workspace from server';
+    }
     if (throwOnError) throw err;
   } finally {
     syncInProgress = false;
     emitSyncStatus();
+    if (pendingPushAfterSync && syncConfig) {
+      pendingPushAfterSync = false;
+      void pushWorkspaceToServer(false);
+    }
   }
 }
 
@@ -2867,6 +3155,7 @@ ipcMain.handle(
           password: payload.password,
           deviceName: os.hostname() || 'Windows Desktop',
         }),
+        signal: AbortSignal.timeout(15_000),
       });
       const data = await parseSyncJsonResponse(res);
       if (!res.ok || !data.token) {
@@ -2907,16 +3196,8 @@ ipcMain.handle(
 
 ipcMain.handle('tabby:sync-disconnect', async (event) => {
   assertMainWindowSender(event);
-  if (syncConfig) {
-    const token = decryptSyncToken(syncConfig);
-    if (token) {
-      const origin = new URL(syncConfig.serverUrl).origin;
-      await fetch(`${syncConfig.serverUrl}/api/workspace/unpair`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, Origin: origin },
-      }).catch(() => {});
-    }
-  }
+  const oldConfig = syncConfig;
+  pendingPushAfterSync = false;
   if (syncPushTimer) {
     clearTimeout(syncPushTimer);
     syncPushTimer = null;
@@ -2924,6 +3205,18 @@ ipcMain.handle('tabby:sync-disconnect', async (event) => {
   syncLastError = null;
   persistSyncConfig(null);
   emitSyncStatus();
+
+  if (oldConfig) {
+    const token = decryptSyncToken(oldConfig);
+    if (token) {
+      const origin = new URL(oldConfig.serverUrl).origin;
+      await fetch(`${oldConfig.serverUrl}/api/workspace/unpair`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, Origin: origin },
+        signal: AbortSignal.timeout(8000),
+      }).catch(() => {});
+    }
+  }
   return { ok: true, status: getSyncStatusSnapshot() };
 });
 
@@ -2952,7 +3245,11 @@ ipcMain.handle(
     if (brandIconKey) {
       return { iconDataUrl: null, brandIconKey };
     }
-    const ses = configurePartitionSession(payload?.partition || 'persist:icon-preview');
+    // Use an ephemeral in-memory partition unless a valid service partition was provided
+    const ses =
+      payload?.partition && isValidSessionPartition(payload.partition)
+        ? configurePartitionSession(payload.partition)
+        : session.fromPartition('icon-preview');
     const iconDataUrl = await resolveBestSiteIconDataUrl(ses, normalized, [], true);
     return { iconDataUrl, brandIconKey: null };
   }
@@ -3029,7 +3326,11 @@ function startSyncAndWatchers(): void {
     if (syncConfig) void pullWorkspaceFromServer(false, false);
   }, 45_000);
   mainWindow?.on('focus', () => {
-    if (syncConfig) void pullWorkspaceFromServer(false, false);
+    if (!syncConfig) return;
+    const now = Date.now();
+    if (now - lastFocusPullAt < 15_000) return;
+    lastFocusPullAt = now;
+    void pullWorkspaceFromServer(false, false);
   });
 }
 
@@ -3083,8 +3384,7 @@ async function checkForAppUpdates(silent = false): Promise<AppUpdateStatus> {
   }
 
   try {
-    const res = await fetch(LATEST_YML_URL, {
-      redirect: 'follow',
+    const { res, finalUrl } = await fetchTrustedGitHubUrl(LATEST_YML_URL, {
       signal: AbortSignal.timeout(15_000),
       headers: {
         'User-Agent': `Tabby-Desktop/${app.getVersion()}`,
@@ -3106,11 +3406,11 @@ async function checkForAppUpdates(silent = false): Promise<AppUpdateStatus> {
     if (!res.ok) {
       throw new Error(`Update server responded with HTTP ${res.status}`);
     }
-    if (!isTrustedGitHubHttpsUrl(res.url || LATEST_YML_URL)) {
+    if (!isTrustedGitHubHttpsUrl(finalUrl)) {
       throw new Error('Blocked update manifest from untrusted host');
     }
 
-    const yamlText = await res.text();
+    const yamlText = await readResponseTextPrefix(res, 64 * 1024);
     const manifest = parseLatestYml(yamlText);
     if (!manifest) {
       throw new Error('Invalid update manifest (missing version, installer filename, or SHA-512)');
@@ -3180,8 +3480,7 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
   setUpdateStatus({ status: 'downloading', progress: 0, error: null });
 
   try {
-    const res = await fetch(meta.downloadUrl, {
-      redirect: 'follow',
+    const { res, finalUrl } = await fetchTrustedGitHubUrl(meta.downloadUrl, {
       signal: AbortSignal.timeout(10 * 60 * 1000),
       headers: { 'User-Agent': `Tabby-Desktop/${app.getVersion()}` },
     });
@@ -3189,7 +3488,7 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
     if (!res.ok || !res.body) {
       throw new Error(`Failed to download update (HTTP ${res.status})`);
     }
-    if (!isTrustedGitHubHttpsUrl(res.url || meta.downloadUrl)) {
+    if (!isTrustedGitHubHttpsUrl(finalUrl)) {
       throw new Error('Blocked update binary from untrusted host');
     }
 
@@ -3218,8 +3517,16 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
         hash.update(value);
         if (!outStream.write(value)) {
           await new Promise<void>((resolve, reject) => {
-            outStream.once('drain', resolve);
-            outStream.once('error', reject);
+            const onDrain = () => {
+              outStream.off('error', onError);
+              resolve();
+            };
+            const onError = (streamErr: Error) => {
+              outStream.off('drain', onDrain);
+              reject(streamErr);
+            };
+            outStream.once('drain', onDrain);
+            outStream.once('error', onError);
           });
         }
 
@@ -3233,8 +3540,12 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
       }
 
       await new Promise<void>((resolve, reject) => {
-        outStream.end(() => resolve());
-        outStream.once('error', reject);
+        const onError = (streamErr: Error) => reject(streamErr);
+        outStream.once('error', onError);
+        outStream.end(() => {
+          outStream.off('error', onError);
+          resolve();
+        });
       });
     } catch (streamErr) {
       outStream.destroy();
@@ -3248,16 +3559,23 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
 
     setUpdateStatus({ status: 'installing', progress: 100, error: null });
 
+    // Flush workspace & SQLite cookies BEFORE launching the installer so Tabby exits immediately
+    flushDeferredWorkspaceSave();
+    saveWindowStateSync();
+    await Promise.allSettled([clearVaultClipboardIfUnchanged(), flushAllSessionStores(1800)]);
+    hasFlushedOnQuit = true;
+
     const installer = spawn(destPath, [], {
       detached: true,
       stdio: 'ignore',
+      shell: false,
     });
     installer.unref();
 
     setTimeout(() => {
       isQuitting = true;
       app.quit();
-    }, 450);
+    }, 300);
 
     return { ok: true };
   } catch (err) {
@@ -3295,7 +3613,10 @@ ipcMain.handle('tabby:update-download-and-install', async (event) => {
 ipcMain.handle('tabby:update-open-releases', async (event) => {
   assertMainWindowSender(event);
   const target = updateStatus.releaseUrl || RELEASES_PAGE_URL;
-  if (target.startsWith(`${GITHUB_RELEASES_BASE}`)) {
+  if (
+    isTrustedGitHubHttpsUrl(target) &&
+    (target === GITHUB_RELEASES_BASE || target.startsWith(`${GITHUB_RELEASES_BASE}/`))
+  ) {
     await shell.openExternal(target);
     return { ok: true };
   }
@@ -3321,6 +3642,15 @@ let hasFlushedOnQuit = false;
 let sessionFlushTimer: NodeJS.Timeout | null = null;
 let autoSleepTimer: NodeJS.Timeout | null = null;
 
+// Ensure Docker `docker stop` (SIGTERM) or Ctrl+C (SIGINT) runs graceful cookie & workspace flushing
+const handleShutdownSignal = () => {
+  if (isQuitting) return;
+  isQuitting = true;
+  app.quit();
+};
+process.on('SIGTERM', handleShutdownSignal);
+process.on('SIGINT', handleShutdownSignal);
+
 app.on('before-quit', (event) => {
   isQuitting = true;
   if (syncPollTimer) clearInterval(syncPollTimer);
@@ -3335,6 +3665,9 @@ app.on('before-quit', (event) => {
   serviceRetryTimers.clear();
   activeOsNotifications.clear();
   activeOsNotificationByTag.clear();
+  if (IS_DOCKER) {
+    fs.unwatchFile(WORKSPACE_FILE);
+  }
 
   flushDeferredWorkspaceSave();
   saveWindowStateSync();

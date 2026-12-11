@@ -3,6 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self';"
+    />
     <title>Connect Tabby Desktop</title>
     <style>
       :root {
@@ -80,6 +84,7 @@
         font-weight: 600;
         cursor: pointer;
       }
+      button:disabled { opacity: 0.6; cursor: not-allowed; }
       .btn-primary { flex: 1; background: var(--accent); color: #111317; }
       .btn-primary:hover { background: #fbbf24; }
       .btn-secondary { background: var(--elevated); color: var(--text); border-color: var(--border); }
@@ -132,30 +137,45 @@
 
         <div class="row">
           <button type="button" id="test-btn" class="btn-secondary">Test Connection</button>
-          <button type="submit" class="btn-primary">Save & Connect</button>
+          <button type="submit" id="connect-btn" class="btn-primary">Save & Connect</button>
         </div>
         <div id="status" class="status"></div>
       </form>
     </div>
 
     <script>
+      const statusEl = document.getElementById('status');
+      const testBtn = document.getElementById('test-btn');
+      const connectBtn = document.getElementById('connect-btn');
+
       (async () => {
-        const cfg = await window.tabbyDesktop.getConfig();
-        document.getElementById('remote-url').value = cfg.remoteUrl || '';
-        document.getElementById('lan-url').value = cfg.lanUrl || '';
-        document.getElementById('minimize-tray').checked = cfg.minimizeToTray !== false;
-        document.getElementById('start-login').checked = Boolean(cfg.startOnLogin);
+        try {
+          const cfg = await window.tabbyDesktop.getConfig();
+          document.getElementById('remote-url').value = cfg.remoteUrl || '';
+          document.getElementById('lan-url').value = cfg.lanUrl || '';
+          document.getElementById('minimize-tray').checked = cfg.minimizeToTray !== false;
+          document.getElementById('start-login').checked = Boolean(cfg.startOnLogin);
+        } catch (err) {
+          statusEl.className = 'status err';
+          statusEl.textContent = err?.message || 'Failed to load desktop configuration.';
+        }
       })();
 
-      const statusEl = document.getElementById('status');
-
-      document.getElementById('test-btn').addEventListener('click', async () => {
+      testBtn.addEventListener('click', async () => {
         const target = document.getElementById('lan-url').value.trim() || document.getElementById('remote-url').value.trim();
         statusEl.className = 'status';
         statusEl.textContent = 'Testing connection…';
-        const res = await window.tabbyDesktop.testUrl(target);
-        statusEl.className = 'status ' + (res.ok ? 'ok' : 'err');
-        statusEl.textContent = res.message;
+        testBtn.disabled = true;
+        try {
+          const res = await window.tabbyDesktop.testUrl(target);
+          statusEl.className = 'status ' + (res.ok ? 'ok' : 'err');
+          statusEl.textContent = res.message;
+        } catch (err) {
+          statusEl.className = 'status err';
+          statusEl.textContent = err?.message || 'Connection test failed.';
+        } finally {
+          testBtn.disabled = false;
+        }
       });
 
       document.getElementById('connect-form').addEventListener('submit', async (e) => {
@@ -169,12 +189,20 @@
         }
         statusEl.className = 'status';
         statusEl.textContent = 'Connecting to Tabby…';
-        await window.tabbyDesktop.saveAndConnect({
-          remoteUrl,
-          lanUrl,
-          minimizeToTray: document.getElementById('minimize-tray').checked,
-          startOnLogin: document.getElementById('start-login').checked,
-        });
+        connectBtn.disabled = true;
+        try {
+          await window.tabbyDesktop.saveAndConnect({
+            remoteUrl,
+            lanUrl,
+            minimizeToTray: document.getElementById('minimize-tray').checked,
+            startOnLogin: document.getElementById('start-login').checked,
+          });
+        } catch (err) {
+          statusEl.className = 'status err';
+          statusEl.textContent = err?.message || 'Could not save settings or connect to server.';
+        } finally {
+          connectBtn.disabled = false;
+        }
       });
     </script>
   </body>

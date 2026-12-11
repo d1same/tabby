@@ -13,6 +13,8 @@ const ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
 const MAX_RATE_BUCKETS = 10_000;
 const MAX_ACTIVE_SESSIONS = 2_000;
 const USERNAME_REGEX = /^[a-z0-9._-]{2,32}$/;
+export const MAX_PASSWORD_LENGTH = 256;
+export const MAX_PIN_LENGTH = 64;
 
 const DUMMY_HASH = hashSecret('tabby-timing-equalization-dummy-secret-v1');
 
@@ -188,10 +190,13 @@ export class AuthManager {
   }
 
   private writeState(state: StoredAuth): void {
-    const tmp = `${this.authFile}.tmp`;
+    const suffix = `${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const tmp = `${this.authFile}.${suffix}`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, this.authFile);
-    fs.writeFileSync(this.internalTokenFile, state.internalToken, { mode: 0o600 });
+    const tokenTmp = `${this.internalTokenFile}.${suffix}`;
+    fs.writeFileSync(tokenTmp, state.internalToken, { mode: 0o600 });
+    fs.renameSync(tokenTmp, this.internalTokenFile);
   }
 
   public getInternalToken(): string {
@@ -216,6 +221,8 @@ export class AuthManager {
   }
 
   public getPangolinUser(req: IncomingMessage | Request): string | null {
+    // Never trust spoofable proxy identity headers when trustProxy is disabled
+    if (!this.config.trustProxy) return null;
     const headers = req.headers;
     const raw =
       headers['remote-user'] ||
@@ -293,15 +300,19 @@ export class AuthManager {
     if (!password || password.length < 10) {
       throw new Error('Master password must be at least 10 characters');
     }
-    if (pin && pin.trim().length > 0 && pin.trim().length < 4) {
-      throw new Error('Quick-lock PIN must be at least 4 characters');
+    if (password.length > MAX_PASSWORD_LENGTH) {
+      throw new Error(`Master password must be at most ${MAX_PASSWORD_LENGTH} characters`);
+    }
+    const trimmedPin = typeof pin === 'string' ? pin.trim() : '';
+    if (trimmedPin.length > 0 && (trimmedPin.length < 4 || trimmedPin.length > MAX_PIN_LENGTH)) {
+      throw new Error(`Quick-lock PIN must be 4–${MAX_PIN_LENGTH} characters`);
     }
 
     const admin: StoredUser = {
       id: crypto.randomUUID(),
       username,
       passwordHash: hashSecret(password),
-      pinHash: pin && pin.trim().length >= 4 ? hashSecret(pin.trim()) : null,
+      pinHash: trimmedPin.length >= 4 ? hashSecret(trimmedPin) : null,
       role: 'admin',
       disabled: false,
       tokenVersion: 1,
@@ -325,11 +336,18 @@ export class AuthManager {
     if (!password || password.length < 10) {
       throw new Error('Password must be at least 10 characters');
     }
+    if (password.length > MAX_PASSWORD_LENGTH) {
+      throw new Error(`Password must be at most ${MAX_PASSWORD_LENGTH} characters`);
+    }
+    const trimmedPin = typeof pin === 'string' ? pin.trim() : '';
+    if (trimmedPin.length > 0 && (trimmedPin.length < 4 || trimmedPin.length > MAX_PIN_LENGTH)) {
+      throw new Error(`Quick-lock PIN must be 4–${MAX_PIN_LENGTH} characters`);
+    }
     const user: StoredUser = {
       id: crypto.randomUUID(),
       username,
       passwordHash: hashSecret(password),
-      pinHash: pin && pin.trim().length >= 4 ? hashSecret(pin.trim()) : null,
+      pinHash: trimmedPin.length >= 4 ? hashSecret(trimmedPin) : null,
       role: role === 'admin' ? 'admin' : 'user',
       disabled: false,
       tokenVersion: 1,
@@ -373,6 +391,9 @@ export class AuthManager {
   }
 
   public authenticateUser(usernameRaw: string, password: string): StoredUser | null {
+    if (typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH) {
+      return null;
+    }
     const username = normalizeUsername(usernameRaw || '');
     const user = this.state.users.find((u) => u.username === username);
     if (!user || user.disabled) {
@@ -396,12 +417,19 @@ export class AuthManager {
   ): StoredUser {
     const user = this.state.users.find((u) => u.id === userId);
     if (!user || user.disabled) throw new Error('Account not found');
-    if (!verifySecret(currentPassword, user.passwordHash)) {
+    if (
+      typeof currentPassword !== 'string' ||
+      currentPassword.length > MAX_PASSWORD_LENGTH ||
+      !verifySecret(currentPassword, user.passwordHash)
+    ) {
       throw new Error('Current password is incorrect');
     }
     if (newPassword !== undefined) {
       if (newPassword.length < 10) {
         throw new Error('New password must be at least 10 characters');
+      }
+      if (newPassword.length > MAX_PASSWORD_LENGTH) {
+        throw new Error(`New password must be at most ${MAX_PASSWORD_LENGTH} characters`);
       }
       user.passwordHash = hashSecret(newPassword);
       // Invalidate all existing sessions & sync tokens across all devices on password change
@@ -412,10 +440,11 @@ export class AuthManager {
     if (newPin === null) {
       user.pinHash = null;
     } else if (typeof newPin === 'string' && newPin.trim().length > 0) {
-      if (newPin.trim().length < 4) {
-        throw new Error('Quick-lock PIN must be at least 4 characters');
+      const trimmedPin = newPin.trim();
+      if (trimmedPin.length < 4 || trimmedPin.length > MAX_PIN_LENGTH) {
+        throw new Error(`Quick-lock PIN must be 4–${MAX_PIN_LENGTH} characters`);
       }
-      user.pinHash = hashSecret(newPin.trim());
+      user.pinHash = hashSecret(trimmedPin);
     }
     this.state.updatedAt = new Date().toISOString();
     this.writeState(this.state);
@@ -423,12 +452,15 @@ export class AuthManager {
   }
 
   public verifyUnlockSecret(userId: string, secret: string): boolean {
+    if (typeof secret !== 'string' || secret.length === 0 || secret.length > MAX_PASSWORD_LENGTH) {
+      return false;
+    }
     const user = this.state.users.find((u) => u.id === userId && !u.disabled);
     if (!user) {
       verifySecret(secret || '', DUMMY_HASH);
       return false;
     }
-    if (user.pinHash && verifySecret(secret, user.pinHash)) return true;
+    if (user.pinHash && secret.length <= MAX_PIN_LENGTH && verifySecret(secret, user.pinHash)) return true;
     return verifySecret(secret, user.passwordHash);
   }
 
@@ -465,10 +497,22 @@ export class AuthManager {
     for (const part of parts) {
       const [rawKey, ...rest] = part.trim().split('=');
       if (rawKey === SESSION_COOKIE) {
-        return decodeURIComponent(rest.join('='));
+        try {
+          return decodeURIComponent(rest.join('='));
+        } catch {
+          return undefined;
+        }
       }
     }
     return undefined;
+  }
+
+  private isHttpsRequest(req?: Request): boolean {
+    if (!req) return false;
+    if (req.secure) return true;
+    if (!this.config.trustProxy) return false;
+    const forwardedProto = (req.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+    return forwardedProto === 'https';
   }
 
   private pruneSessions(): void {
@@ -507,7 +551,7 @@ export class AuthManager {
       iat: now,
       exp: session.expiresAt,
     });
-    const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+    const isHttps = this.isHttpsRequest(req);
     res.cookie(SESSION_COOKIE, token, {
       httpOnly: true,
       sameSite: 'lax',
@@ -550,8 +594,13 @@ export class AuthManager {
     this.emitRevocation({ userId });
   }
 
-  public clearSessionCookie(res: Response): void {
-    res.clearCookie(SESSION_COOKIE, { path: '/' });
+  public clearSessionCookie(res: Response, req?: Request): void {
+    res.clearCookie(SESSION_COOKIE, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: this.isHttpsRequest(req),
+      path: '/',
+    });
   }
 
   public resolveSessionFromToken(token: string | undefined): ServerSession | null {
@@ -655,16 +704,20 @@ export class AuthManager {
     const id = crypto.randomUUID();
     const cleanedDevice = String(deviceName || 'Desktop').trim().slice(0, 64) || 'Desktop';
 
-    const list = Array.isArray(this.state.syncTokens) ? this.state.syncTokens : [];
+    const now = Date.now();
+    // Prune expired tokens before enforcing the per-user cap
+    const list = (Array.isArray(this.state.syncTokens) ? this.state.syncTokens : []).filter(
+      (t) => !t.expiresAt || Date.parse(t.expiresAt) > now
+    );
     // Keep at most 20 active sync tokens per user (FIFO eviction)
     const userTokens = list.filter((t) => t.userId === user.id);
-    if (userTokens.length >= 20) {
-      const oldestId = userTokens[0].id;
-      const idx = list.findIndex((t) => t.id === oldestId);
+    while (userTokens.length >= 20) {
+      const oldest = userTokens.shift();
+      if (!oldest) break;
+      const idx = list.findIndex((t) => t.id === oldest.id);
       if (idx >= 0) list.splice(idx, 1);
     }
 
-    const now = Date.now();
     list.push({
       id,
       userId: user.id,

@@ -31,11 +31,11 @@ export function extractOtpCode(title: string, body: string): string | null {
   if (!hasOtpContext) return null;
 
   // Match 6-digit split codes like "123 456" or "123-456"
-  const splitMatch = combined.match(/(?<![\d+$€£])(\d{3})[-\s](\d{3})(?!\d)/);
+  const splitMatch = combined.match(/(?<![\d+$€£¥])(\d{3})[-\s](\d{3})(?!\d)/);
   if (splitMatch) return `${splitMatch[1]}${splitMatch[2]}`;
 
   // Match contiguous 4–8 digit codes not part of a decimal number, currency amount, or phone '+'
-  const digitMatches = [...combined.matchAll(/(?<![\d+$€£])(?<!\d\.)(\d{4,8})(?!\d|\.\d)/g)];
+  const digitMatches = [...combined.matchAll(/(?<![\d+$€£¥])(?<!\d\.)(\d{4,8})(?!\d|\.\d)/g)];
   for (const m of digitMatches) {
     const candidate = m[1];
     // Skip plausible standalone years (1990-2035) when length is 4

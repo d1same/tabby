@@ -18,7 +18,17 @@ export function escapeHtml(str: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isSafeRetryHref(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 export interface LoadErrorPageOptions {
@@ -39,6 +49,9 @@ export function buildLoadErrorHtml(opts: LoadErrorPageOptions): string {
       ? 'mDNS (.local) hostnames do not resolve inside Docker bridge networking. Right-click this app in the sidebar → Edit App and enter your LAN IP (e.g. http://192.168.1.x:8123) or HTTPS URL.'
       : 'Check that your Docker container has working internet & DNS resolution (e.g. container DNS settings), or right-click this app in the sidebar → Edit App to verify the URL.'
     : 'Check your internet connection, VPN, or DNS settings. You can click Retry Now below, press Ctrl+R, or right-click the app in the sidebar → Edit App.';
+  const retryControl = isSafeRetryHref(opts.targetUrl)
+    ? `<a class="retry-btn" href="${safeUrl}">↻ Retry Now</a>`
+    : `<span class="retry-note">Edit App in the sidebar to set a valid http:// or https:// URL.</span>`;
 
   return `<!doctype html><html><head><meta charset="utf-8"><style>
       body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0c0f14;color:#eef2f7;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}
@@ -57,7 +70,7 @@ export function buildLoadErrorHtml(opts: LoadErrorPageOptions): string {
       <div class="err">${safeErr}</div>
       <p>${escapeHtml(hint)}</p>
       <div class="actions">
-        <a class="retry-btn" href="${safeUrl}">↻ Retry Now</a>
+        ${retryControl}
         ${opts.autoRetryNote ? `<span class="retry-note">${escapeHtml(opts.autoRetryNote)}</span>` : ''}
       </div>
     </div></body></html>`;

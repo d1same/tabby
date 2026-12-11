@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { ServiceInstance, ServiceRuntimeStatus } from '@tabby/shared';
 import {
   ArrowLeftIcon,
@@ -21,8 +21,16 @@ interface Props {
 
 export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditService, onOpenVault }) => {
   const [urlValue, setUrlValue] = useState(service?.url ?? '');
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const lastServiceIdRef = useRef<string | undefined>(service?.id);
 
   useEffect(() => {
+    const switchedService = lastServiceIdRef.current !== service?.id;
+    lastServiceIdRef.current = service?.id;
+    // Never clobber an address the user is actively editing unless they switched tabs
+    if (!switchedService && inputRef.current && document.activeElement === inputRef.current) {
+      return;
+    }
     setUrlValue(runtime?.currentUrl || service?.url || '');
   }, [service?.id, service?.url, runtime?.currentUrl]);
 
@@ -42,7 +50,10 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onAction('navigate', urlValue);
+    const trimmed = urlValue.trim();
+    if (!trimmed) return;
+    inputRef.current?.blur();
+    onAction('navigate', trimmed);
   };
 
   return (
@@ -74,6 +85,7 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
 
       <form className="url-bar-form" onSubmit={handleSubmit}>
         <input
+          ref={inputRef}
           className="url-input"
           value={urlValue}
           onChange={(e) => setUrlValue(e.target.value)}

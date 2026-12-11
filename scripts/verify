@@ -17,7 +17,7 @@ npm audit --omit=dev
 
 echo ""
 echo "=== [4/4] Checking git tracked-file hygiene ==="
-SENSITIVE="$(git ls-files | grep -iE '(^|/)(\.env($|\..+)|workspace\.json|sync\.json|users\.json|.*\.(pem|key|pfx|p12))$' | grep -ivE '(^|/)\.env\.example$' || true)"
+SENSITIVE="$(git ls-files | grep -iE '(^|/)(\.env($|\..+)|workspace\.json|sync\.json|users\.json|auth\.json|shares\.json|\.internal-token|desktop-config\.json|.*\.(pem|key|pfx|p12))$' | grep -ivE '(^|/)\.env\.example$' || true)"
 if [[ -n "$SENSITIVE" ]]; then
   echo "ERROR: Sensitive files tracked in git:"
   echo "$SENSITIVE"

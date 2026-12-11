@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   app,
   BrowserWindow,
@@ -28,6 +30,8 @@ const DEFAULT_CONFIG: DesktopConfig = {
 };
 
 const CONFIG_PATH = path.join(app.getPath('userData'), 'desktop-config.json');
+const SETUP_HTML_PATH = path.join(__dirname, 'connect.html');
+const SETUP_HTML_URL = pathToFileURL(SETUP_HTML_PATH).href;
 
 let config: DesktopConfig = loadConfig();
 let mainWindow: BrowserWindow | null = null;
@@ -48,13 +52,43 @@ function loadConfig(): DesktopConfig {
 function saveConfig(next: DesktopConfig): void {
   config = next;
   fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2));
+  const tmp = `${CONFIG_PATH}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, CONFIG_PATH);
+}
+
+function applyLoginItemSetting(openAtLogin: boolean): void {
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return;
+  try {
+    app.setLoginItemSettings({ openAtLogin });
+  } catch {
+    // ignore unsupported desktop environments
+  }
 }
 
 function normalizeUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) return '';
   return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
+function isConfiguredOrigin(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  let candidateOrigin: string;
+  try {
+    candidateOrigin = new URL(rawUrl).origin;
+  } catch {
+    return false;
+  }
+  for (const configured of [config.remoteUrl, config.lanUrl]) {
+    if (!configured) continue;
+    try {
+      if (new URL(configured).origin === candidateOrigin) return true;
+    } catch {
+      // ignore invalid configured URL
+    }
+  }
+  return false;
 }
 
 async function isReachable(baseUrl: string, timeoutMs = 1500): Promise<boolean> {
@@ -93,12 +127,12 @@ function createTrayIcon(): Electron.NativeImage {
 }
 
 function showSetupScreen(): void {
-  if (!mainWindow) return;
-  mainWindow.loadFile(path.join(__dirname, 'connect.html'));
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.loadFile(SETUP_HTML_PATH).catch(() => {});
 }
 
 async function connectToTabby(): Promise<void> {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   const target = await resolveBestUrl(config);
   if (!target) {
     showSetupScreen();
@@ -110,7 +144,7 @@ async function connectToTabby(): Promise<void> {
 }
 
 function toggleWindow(): void {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isVisible() && mainWindow.isFocused()) {
     mainWindow.hide();
   } else {
@@ -133,14 +167,20 @@ function setupTray(): void {
         {
           label: 'Open File Vault',
           click: () => {
-            mainWindow?.show();
-            mainWindow?.webContents.executeJavaScript('window.__tabbyPortal?.openVault?.()').catch(() => {});
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            mainWindow.show();
+            if (isConfiguredOrigin(mainWindow.webContents.getURL())) {
+              mainWindow.webContents.executeJavaScript('window.__tabbyPortal?.openVault?.()').catch(() => {});
+            }
           },
         },
         {
           label: 'Lock Workspace',
           click: () => {
-            mainWindow?.webContents.executeJavaScript('window.__tabbyPortal?.lock?.()').catch(() => {});
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            if (isConfiguredOrigin(mainWindow.webContents.getURL())) {
+              mainWindow.webContents.executeJavaScript('window.__tabbyPortal?.lock?.()').catch(() => {});
+            }
           },
         },
         { type: 'separator' },
@@ -157,7 +197,7 @@ function setupTray(): void {
           checked: config.startOnLogin,
           click: (item) => {
             saveConfig({ ...config, startOnLogin: item.checked });
-            app.setLoginItemSettings({ openAtLogin: item.checked });
+            applyLoginItemSetting(item.checked);
             rebuildMenu();
           },
         },
@@ -185,9 +225,21 @@ function isHttpOrHttps(raw: string): boolean {
   }
 }
 
+function isSetupPageUrl(raw: string): boolean {
+  return raw === SETUP_HTML_URL || raw.startsWith(`${SETUP_HTML_URL}?`) || raw.startsWith(`${SETUP_HTML_URL}#`);
+}
+
 function assertLocalSetupCaller(event: Electron.IpcMainInvokeEvent): void {
+  if (
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    event.sender.id !== mainWindow.webContents.id ||
+    event.senderFrame !== mainWindow.webContents.mainFrame
+  ) {
+    throw new Error('Desktop configuration IPC is only allowed from the main setup window');
+  }
   const callerUrl = event.senderFrame?.url || '';
-  if (!callerUrl.startsWith('file://')) {
+  if (!isSetupPageUrl(callerUrl)) {
     throw new Error('Desktop configuration IPC is only allowed from the local setup screen');
   }
 }
@@ -211,10 +263,18 @@ function createWindow(): void {
     },
   });
 
-  // Allow native Windows OS notifications & clipboard seamlessly for the connected Tabby origin
-  mainWindow.webContents.session.setPermissionRequestHandler((_wc, permission, callback) => {
+  // Allow native Windows OS notifications & clipboard only for the user's configured Tabby server origin
+  mainWindow.webContents.session.setPermissionRequestHandler((wc, permission, callback, details) => {
     const allowed = new Set(['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen', 'media']);
-    callback(allowed.has(permission));
+    const targetUrl = details?.requestingUrl || wc.getURL();
+    callback(allowed.has(permission) && isConfiguredOrigin(targetUrl));
+  });
+
+  // Restrict main window navigation to http(s) destinations or the bundled setup screen
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isHttpOrHttps(targetUrl) && !isSetupPageUrl(targetUrl)) {
+      event.preventDefault();
+    }
   });
 
   mainWindow.on('close', (e) => {
@@ -227,7 +287,7 @@ function createWindow(): void {
   // Strictly permit only http/https URLs for external shell launches (blocks file://, smb://, ms-msdt:, etc.)
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isHttpOrHttps(url)) {
-      shell.openExternal(url);
+      shell.openExternal(url).catch(() => {});
     }
     return { action: 'deny' };
   });
@@ -251,7 +311,11 @@ if (!gotLock) {
   app.whenReady().then(() => {
     createWindow();
     setupTray();
-    globalShortcut.register(config.hotkey || 'Alt+Shift+T', toggleWindow);
+    try {
+      globalShortcut.register(config.hotkey || 'Alt+Shift+T', toggleWindow);
+    } catch {
+      // ignore shortcut registration failure if already claimed by OS
+    }
   });
 
   app.on('before-quit', () => {
@@ -291,7 +355,7 @@ ipcMain.handle(
       startOnLogin: Boolean(payload.startOnLogin),
     };
     saveConfig(next);
-    app.setLoginItemSettings({ openAtLogin: next.startOnLogin });
+    applyLoginItemSetting(next.startOnLogin);
     await connectToTabby();
     return { ok: true };
   }

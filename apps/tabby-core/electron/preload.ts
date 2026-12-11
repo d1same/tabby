@@ -31,14 +31,19 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
   updateCheck: () => ipcRenderer.invoke('tabby:update-check'),
   updateDownloadAndInstall: () => ipcRenderer.invoke('tabby:update-download-and-install'),
   updateOpenReleases: () => ipcRenderer.invoke('tabby:update-open-releases'),
-  findInPage: (query: string, forward = true) =>
-    ipcRenderer.invoke('tabby:find-in-page', { query, forward }),
+  findInPage: (query: string, forward = true, findNext = false) =>
+    ipcRenderer.invoke('tabby:find-in-page', { query, forward, findNext }),
   stopFindInPage: () => ipcRenderer.invoke('tabby:stop-find-in-page'),
   revealDownload: (filePath: string) => ipcRenderer.invoke('tabby:reveal-download', filePath),
   onRuntimeUpdate: (cb: (status: unknown) => void) => {
     const handler = (_e: unknown, status: unknown) => cb(status);
     ipcRenderer.on('tabby:runtime-update', handler);
     return () => ipcRenderer.removeListener('tabby:runtime-update', handler);
+  },
+  onFindResult: (cb: (result: { activeMatchOrdinal: number; matches: number }) => void) => {
+    const handler = (_e: unknown, result: { activeMatchOrdinal: number; matches: number }) => cb(result);
+    ipcRenderer.on('tabby:find-result', handler);
+    return () => ipcRenderer.removeListener('tabby:find-result', handler);
   },
   onDownloadComplete: (cb: (info: { fileName: string; path: string; absPath?: string }) => void) => {
     const handler = (_e: unknown, info: { fileName: string; path: string; absPath?: string }) => cb(info);

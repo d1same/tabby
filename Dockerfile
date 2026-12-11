@@ -67,14 +67,15 @@ RUN groupadd -f render && \
 
 WORKDIR /app
 
-# Copy workspace manifests first for Docker layer caching
-COPY package.json tsconfig.base.json ./
+# Copy workspace manifests & lockfile first for reproducible Docker layer caching
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY apps/tabby-gateway/package.json ./apps/tabby-gateway/
 COPY apps/tabby-core/package.json ./apps/tabby-core/
+COPY apps/tabby-desktop/package.json ./apps/tabby-desktop/
 
 RUN --mount=type=cache,target=/root/.npm \
-    npm install --workspace=@tabby/shared --workspace=@tabby/gateway --workspace=@tabby/core --prefer-offline --no-audit --no-fund && \
+    npm ci --workspace=@tabby/shared --workspace=@tabby/gateway --workspace=@tabby/core --prefer-offline --no-audit --no-fund && \
     if [ -f /app/node_modules/electron/install.js ] && [ ! -f /app/node_modules/electron/dist/electron ]; then \
       node /app/node_modules/electron/install.js; \
     fi
@@ -97,6 +98,6 @@ EXPOSE 8080 59000/udp
 VOLUME ["/data/profiles", "/data/config", "/data/shared-files"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8080/api/health || exit 1
+  CMD curl -fsS "http://127.0.0.1:${TABBY_GATEWAY_PORT:-8080}/api/health" || exit 1
 
 ENTRYPOINT ["/app/docker/entrypoint.sh"]

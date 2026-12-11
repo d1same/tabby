@@ -24,7 +24,8 @@ export const QuickSwitcher: React.FC<Props> = ({
 
   const items = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const matchedServices = services
+    const matchedServices = [...services]
+      .sort((a, b) => a.order - b.order)
       .filter((s) => !q || s.name.toLowerCase().includes(q) || s.url.toLowerCase().includes(q))
       .map((s) => ({
         id: s.id,
@@ -69,18 +70,22 @@ export const QuickSwitcher: React.FC<Props> = ({
     return [...matchedServices, ...actions];
   }, [query, services, onSelectService, onOpenAdd, onOpenVault, onOpenSettings]);
 
+  const safeSelectedIdx = items.length > 0 ? Math.min(selectedIdx, items.length - 1) : 0;
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
       onClose();
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedIdx((i) => Math.min(items.length - 1, i + 1));
+      if (items.length > 0) {
+        setSelectedIdx((i) => Math.min(items.length - 1, i + 1));
+      }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setSelectedIdx((i) => Math.max(0, i - 1));
-    } else if (e.key === 'Enter' && items[selectedIdx]) {
+    } else if (e.key === 'Enter' && items[safeSelectedIdx]) {
       e.preventDefault();
-      items[selectedIdx].run();
+      items[safeSelectedIdx].run();
       onClose();
     }
   };
@@ -100,28 +105,34 @@ export const QuickSwitcher: React.FC<Props> = ({
             }}
           />
           <div className="qs-list">
-            {items.map((item, idx) => (
-              <button
-                key={item.id}
-                className={`qs-item ${idx === selectedIdx ? 'selected' : ''}`}
-                onClick={() => {
-                  item.run();
-                  onClose();
-                }}
-              >
-                <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <ServiceIcon
-                    iconKey={item.iconKey}
-                    accentColor={item.accentColor}
-                    customIconUrl={item.customIconUrl}
-                    name={item.label}
-                    size={17}
-                  />
-                  <span>{item.label}</span>
-                </span>
-                <span className="qs-sub">{item.sub}</span>
-              </button>
-            ))}
+            {items.length === 0 ? (
+              <p style={{ color: 'var(--text-secondary)', fontSize: 13, textAlign: 'center', padding: '18px 0' }}>
+                No matching apps or commands
+              </p>
+            ) : (
+              items.map((item, idx) => (
+                <button
+                  key={item.id}
+                  className={`qs-item ${idx === safeSelectedIdx ? 'selected' : ''}`}
+                  onClick={() => {
+                    item.run();
+                    onClose();
+                  }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <ServiceIcon
+                      iconKey={item.iconKey}
+                      accentColor={item.accentColor}
+                      customIconUrl={item.customIconUrl}
+                      name={item.label}
+                      size={17}
+                    />
+                    <span>{item.label}</span>
+                  </span>
+                  <span className="qs-sub">{item.sub}</span>
+                </button>
+              ))
+            )}
           </div>
         </div>
       </div>

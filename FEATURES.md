@@ -69,13 +69,13 @@
   - Syncs apps, websites, icons, workspaces, and preferences — NEVER cookies or website passwords.
   - Live `fs.watchFile` reload inside Docker; HTTPS enforced for non-LAN servers.
   - Mandatory per-user login, PIN lock, CSRF/CSWSH protection, File Vault path/symlink containment, strict CSP, and Selkies WebRTC streaming proxy.
-- **Verification:** `./scripts/verify` (includes `npm test --workspace=@tabby/gateway` — 9/9 automated security tests).
+- **Verification:** `./scripts/verify` (includes `npm test --workspace=@tabby/gateway` — 12/12 automated security tests, and `npm test --workspace=@tabby/core` — 24/24 core regression & policy tests).
 
 ## 8. Built-in SHA-512 Auto-Updater & CI Release Pipeline
-- **Files:** `apps/tabby-core/electron/updater.ts` (`parseLatestYml`, `isNewerSemver`, `isTrustedGitHubHttpsUrl`, `verifySha512Digest`), `apps/tabby-core/electron/main.ts` (`checkForAppUpdates`, `downloadAndInstallUpdate`), `apps/tabby-core/renderer/components/SettingsModal.tsx`, `.github/workflows/build-windows.yml`, `.github/workflows/publish-docker.yml`, `Dockerfile`, `apps/tabby-core/electron-builder.yml`, `apps/tabby-core/assets/icon.ico`, `scripts/verify`
+- **Files:** `apps/tabby-core/electron/updater.ts` (`parseLatestYml`, `isNewerSemver`, `isTrustedGitHubHttpsUrl`, `fetchTrustedGitHubUrl`, `verifySha512Digest`), `apps/tabby-core/electron/main.ts` (`checkForAppUpdates`, `downloadAndInstallUpdate`), `apps/tabby-core/renderer/components/SettingsModal.tsx`, `apps/tabby-core/renderer/components/ErrorBoundary.tsx`, `.github/workflows/build-windows.yml`, `.github/workflows/publish-docker.yml`, `Dockerfile`, `apps/tabby-core/electron-builder.yml`, `apps/tabby-core/assets/icon.ico`, `scripts/verify`
 - **Features:**
   - Automatic update checks (15s after launch + every 6h) and manual **Check for Updates** + 1-click **Download & Install** with live progress bar in Settings.
-  - Enforces HTTPS GitHub Releases allowlist, strict `.exe` filename allowlist, 512 MB cap, constant-time `crypto.timingSafeEqual` SHA-512 verification, cleanup on mismatch, and `shell: false`.
+  - Enforces HTTPS GitHub Releases allowlist across every redirect hop (`fetchTrustedGitHubUrl`), strict `.exe` filename allowlist, 512 MB cap, constant-time `crypto.timingSafeEqual` SHA-512 verification, cleanup on mismatch, and `shell: false`.
   - 7-size Windows `.ico` (`16..256px`) unpacked via `asarUnpack: [assets/**/*]`.
-  - Cached Windows GitHub Actions workflow generates `latest.yml` and publishes GitHub Releases on `v*` tags; Docker workflow builds & pushes `ghcr.io/d1same/tabby:latest`.
+  - Cached Windows GitHub Actions workflow runs core tests, generates `latest.yml`, and publishes GitHub Releases on `v*` tags; Docker workflow gates GHCR builds on full workspace builds and automated tests.
 - **Adjacent Features to Check:** Portable build detection (`PORTABLE_EXECUTABLE_FILE` → Open Release Page), Docker mode hides desktop installer updater.

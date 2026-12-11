@@ -118,14 +118,24 @@ export class FileVaultManager extends EventEmitter {
 
     let candidate = cleanName;
     let counter = 1;
-    while (fs.existsSync(path.join(folderAbs, candidate))) {
-      candidate = `${stem} (${counter})${ext}`;
-      counter += 1;
+    // Atomically reserve the destination file with O_CREAT|O_EXCL ('wx') so concurrent uploads cannot overwrite each other
+    for (let attempt = 0; attempt < 10_000; attempt += 1) {
+      const absPath = path.join(folderAbs, candidate);
+      try {
+        const fd = fs.openSync(absPath, 'wx', 0o644);
+        fs.closeSync(fd);
+        const relPath = path.relative(this.rootDir, absPath).replace(/\\/g, '/');
+        return { absPath, relPath, fileName: candidate };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          candidate = `${stem} (${counter})${ext}`;
+          counter += 1;
+          continue;
+        }
+        throw err;
+      }
     }
-
-    const absPath = path.join(folderAbs, candidate);
-    const relPath = path.relative(this.rootDir, absPath).replace(/\\/g, '/');
-    return { absPath, relPath, fileName: candidate };
+    throw new Error('Could not allocate unique upload filename');
   }
 
   public listFiles(folderFilter?: string): VaultFileItem[] {
@@ -228,7 +238,14 @@ export class FileVaultManager extends EventEmitter {
     }
     const safeName = this.sanitizeFilename(newName);
     const targetAbs = path.join(path.dirname(absPath), safeName);
-    if (fs.existsSync(targetAbs)) {
+    let targetExists = false;
+    try {
+      fs.lstatSync(targetAbs);
+      targetExists = true;
+    } catch {
+      targetExists = false;
+    }
+    if (targetExists) {
       throw new Error('A file with that name already exists');
     }
     fs.renameSync(absPath, targetAbs);

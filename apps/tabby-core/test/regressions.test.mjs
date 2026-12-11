@@ -79,11 +79,17 @@ describe('Tabby Core — Auto-Updater Supply-Chain Behavior (dist-electron/updat
     }
   });
 
-  it('compares semver versions accurately including multi-digit minors and prereleases', () => {
+  it('compares semver versions accurately including multi-digit minors and SemVer 2.0.0 prereleases', () => {
     assert.equal(updater.isNewerSemver('1.3.1', '1.3.0'), true);
     assert.equal(updater.isNewerSemver('1.10.0', '1.9.9'), true);
     assert.equal(updater.isNewerSemver('v2.0.0', '1.99.99'), true);
     assert.equal(updater.isNewerSemver('1.2.0', '1.2.0-beta.1'), true);
+    assert.equal(updater.isNewerSemver('1.4.0-beta.2', '1.4.0-beta.1'), true);
+    assert.equal(updater.isNewerSemver('1.4.0-beta.10', '1.4.0-beta.2'), true);
+    assert.equal(updater.isNewerSemver('1.4.0-rc.1', '1.4.0-beta.9'), true);
+    assert.equal(updater.isNewerSemver('1.4.0-beta.1', '1.4.0-1'), true);
+    assert.equal(updater.isNewerSemver('1.4.0-beta.1.1', '1.4.0-beta.1'), true);
+    assert.equal(updater.isNewerSemver('1.4.0-beta.1', '1.4.0-beta.2'), false);
     assert.equal(updater.isNewerSemver('1.3.1', '1.3.1'), false);
     assert.equal(updater.isNewerSemver('1.2.9', '1.3.0'), false);
     assert.equal(updater.isNewerSemver('1.2.0-beta.1', '1.2.0'), false);
@@ -100,6 +106,68 @@ describe('Tabby Core — Auto-Updater Supply-Chain Behavior (dist-electron/updat
     assert.equal(updater.isTrustedGitHubHttpsUrl('https://evilgithub.com/Tabby.exe'), false);
     assert.equal(updater.isTrustedGitHubHttpsUrl('https://github.com.attacker.test/Tabby.exe'), false);
     assert.equal(updater.isTrustedGitHubHttpsUrl('file:///C:/Windows/System32/calc.exe'), false);
+  });
+
+  it('validates every redirect hop in fetchTrustedGitHubUrl and blocks untrusted hosts or downgrades', async () => {
+    const trustedFetch = async (url) => {
+      if (url === 'https://github.com/d1same/tabby/releases/download/v1.4.0/Tabby-Setup-1.4.0.exe') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://objects.githubusercontent.com/assets/Tabby-Setup-1.4.0.exe' },
+        });
+      }
+      return new Response('ok', { status: 200 });
+    };
+    const ok = await updater.fetchTrustedGitHubUrl(
+      'https://github.com/d1same/tabby/releases/download/v1.4.0/Tabby-Setup-1.4.0.exe',
+      {},
+      trustedFetch
+    );
+    assert.equal(ok.res.status, 200);
+    assert.equal(ok.finalUrl, 'https://objects.githubusercontent.com/assets/Tabby-Setup-1.4.0.exe');
+
+    const maliciousRedirectFetch = async () =>
+      new Response(null, {
+        status: 302,
+        headers: { location: 'https://evil.attacker.example/Tabby-Setup.exe' },
+      });
+    await assert.rejects(
+      () =>
+        updater.fetchTrustedGitHubUrl(
+          'https://github.com/d1same/tabby/releases/latest/download/latest.yml',
+          {},
+          maliciousRedirectFetch
+        ),
+      /Blocked update redirect/
+    );
+
+    const downgradeFetch = async () =>
+      new Response(null, {
+        status: 302,
+        headers: { location: 'http://objects.githubusercontent.com/assets/Tabby.exe' },
+      });
+    await assert.rejects(
+      () =>
+        updater.fetchTrustedGitHubUrl(
+          'https://github.com/d1same/tabby/releases/latest/download/latest.yml',
+          {},
+          downgradeFetch
+        ),
+      /Blocked update redirect/
+    );
+
+    const loopFetch = async (url) =>
+      new Response(null, { status: 302, headers: { location: url } });
+    await assert.rejects(
+      () =>
+        updater.fetchTrustedGitHubUrl(
+          'https://github.com/d1same/tabby/releases/latest/download/latest.yml',
+          {},
+          loopFetch,
+          2
+        ),
+      /Too many redirects/
+    );
   });
 
   it('verifies SHA-512 digests in constant time and detects single-bit tampering', () => {
@@ -134,7 +202,7 @@ describe('Tabby Core — URL, Protocol & Link Routing Policy (dist-electron/secu
     assert.equal(securityPolicy.isSafeExternalProtocol('ms-msdt:/id'), false);
   });
 
-  it('distinguishes same-app navigation from external chat links without hijacking chat tabs', () => {
+  it('distinguishes same-app navigation from external chat links without hijacking chat tabs or colliding IPv4 hosts', () => {
     // Same origin & subdomains stay in-app
     assert.equal(
       securityPolicy.isSameAppOrOrigin('https://web.whatsapp.com/send?phone=123', 'https://web.whatsapp.com', 'persist:service-whatsapp'),
@@ -142,6 +210,17 @@ describe('Tabby Core — URL, Protocol & Link Routing Policy (dist-electron/secu
     );
     assert.equal(
       securityPolicy.isSameAppOrOrigin('https://bbc.co.uk/news', 'https://www.bbc.co.uk/', 'persist:service-bbc'),
+      true
+    );
+    // Distinct IPv4 addresses sharing last two octets MUST NOT collide as the same registrable domain!
+    assert.equal(securityPolicy.getRegistrableDomain('192.168.1.10'), '192.168.1.10');
+    assert.equal(securityPolicy.getRegistrableDomain('10.0.1.10'), '10.0.1.10');
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('http://10.0.1.10:8080/', 'http://192.168.1.10:8080/', 'persist:service-nas'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('http://192.168.1.10:8080/settings', 'http://192.168.1.10:8080/', 'persist:service-nas'),
       true
     );
     // External links clicked inside WhatsApp/Telegram must NOT be treated as same-app
@@ -169,14 +248,21 @@ describe('Tabby Core — URL, Protocol & Link Routing Policy (dist-electron/secu
     );
   });
 
-  it('detects private LAN hosts accurately for sync HTTPS enforcement', () => {
+  it('detects private LAN IPv4/IPv6 hosts accurately for sync HTTPS enforcement', () => {
     assert.equal(securityPolicy.isPrivateLanHost('http://localhost:8080'), true);
     assert.equal(securityPolicy.isPrivateLanHost('http://127.0.0.1:8080'), true);
+    assert.equal(securityPolicy.isPrivateLanHost('http://127.0.1.5:8080'), true);
     assert.equal(securityPolicy.isPrivateLanHost('http://192.168.1.42:8080'), true);
     assert.equal(securityPolicy.isPrivateLanHost('http://10.0.0.5:8080'), true);
     assert.equal(securityPolicy.isPrivateLanHost('http://172.16.4.2:8080'), true);
+    assert.equal(securityPolicy.isPrivateLanHost('http://169.254.10.20:8080'), true);
+    assert.equal(securityPolicy.isPrivateLanHost('http://[::1]:8080'), true);
+    assert.equal(securityPolicy.isPrivateLanHost('http://[fd12:3456:789a::1]:8080'), true);
+    assert.equal(securityPolicy.isPrivateLanHost('http://[fe80::1]:8080'), true);
     assert.equal(securityPolicy.isPrivateLanHost('http://unraid.local:8080'), true);
     assert.equal(securityPolicy.isPrivateLanHost('http://172.32.0.1:8080'), false);
+    assert.equal(securityPolicy.isPrivateLanHost('http://192.168.999.1:8080'), false);
+    assert.equal(securityPolicy.isPrivateLanHost('http://[2001:4860:4860::8888]:8080'), false);
     assert.equal(securityPolicy.isPrivateLanHost('https://example.com'), false);
   });
 
@@ -329,16 +415,48 @@ describe('Tabby Core — Vault Isolation, Cookie Persistence & Auto-Sleep (dist-
   });
 });
 
-describe('Tabby Core — OTP Extraction, Safe Icons & Path Containment (dist-electron/securityPolicy.js)', () => {
-  it('extracts 2FA/OTP codes accurately without false positives on prices or years', () => {
+describe('Tabby Core — OTP Extraction, Title Badges, Safe Icons & Path Containment (dist-electron/securityPolicy.js)', () => {
+  it('extracts 2FA/OTP codes accurately without false positives on prices, years, or phone prefixes', () => {
     assert.equal(securityPolicy.extractOtpCode('Google', 'G-482913 is your Google verification code.'), '482913');
     assert.equal(securityPolicy.extractOtpCode('Login Code', 'Use 739-204 to sign in'), '739204');
     assert.equal(securityPolicy.extractOtpCode('Security', 'Your one-time passcode is 849201'), '849201');
+    assert.equal(
+      securityPolicy.extractOtpCode('Alert', 'Security alert (2026): Your verification code is 849201'),
+      '849201'
+    );
+    assert.equal(securityPolicy.extractOtpCode('Bank', 'Payment $1200 verification code 559281'), '559281');
     assert.equal(securityPolicy.extractOtpCode('Receipt', 'Your order total is $1299.99 in 2026'), null);
     assert.equal(securityPolicy.extractOtpCode('Chat', 'Meet me at 1234 Main Street'), null);
   });
 
-  it('matches known brand icons and rejects unsafe or XSS-laden favicon payloads', () => {
+  it('parses unread title badges accurately without false positives on (0) or years', () => {
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('(3) WhatsApp'), { count: 3, hasDot: true });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('(0) WhatsApp'), { count: 0, hasDot: false });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('(99+) Messages'), { count: 99, hasDot: true });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('Inbox (12) - Gmail'), { count: 12, hasDot: true });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('• Discord'), { count: 0, hasDot: true });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('Annual Report (2026) - Docs'), { count: 0, hasDot: false });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle(''), { count: 0, hasDot: false });
+  });
+
+  it('validates sessionPartition format and custom icon URLs strictly', () => {
+    assert.equal(securityPolicy.isValidSessionPartition('persist:service-whatsapp'), true);
+    assert.equal(securityPolicy.isValidSessionPartition('persist:group-google'), true);
+    assert.equal(securityPolicy.isValidSessionPartition('persist:../escape'), false);
+    assert.equal(securityPolicy.isValidSessionPartition('persist:foo/bar'), false);
+    assert.equal(securityPolicy.isValidSessionPartition('temp:service-whatsapp'), false);
+    assert.equal(securityPolicy.isValidSessionPartition('persist:'), false);
+
+    const safeSvgUrl = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>').toString('base64')}`;
+    const foreignObjSvgUrl = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body>hi</body></foreignObject></svg>').toString('base64')}`;
+    assert.equal(securityPolicy.isSafeCustomIconUrl('https://example.com/icon.png'), true);
+    assert.equal(securityPolicy.isSafeCustomIconUrl(safeSvgUrl), true);
+    assert.equal(securityPolicy.isSafeCustomIconUrl(foreignObjSvgUrl), false);
+    assert.equal(securityPolicy.isSafeCustomIconUrl('javascript:alert(1)'), false);
+    assert.equal(securityPolicy.isSafeCustomIconUrl('file:///etc/passwd'), false);
+  });
+
+  it('matches known brand icons and rejects unsafe, non-SVG, or XSS-laden favicon payloads', () => {
     assert.equal(securityPolicy.matchKnownBrandIconKey('https://vault.bitwarden.com/#/login'), 'bitwarden');
     assert.equal(securityPolicy.matchKnownBrandIconKey('https://my-vaultwarden.example.org'), 'bitwarden');
     assert.equal(securityPolicy.matchKnownBrandIconKey('https://youtu.be/abc'), 'youtube');
@@ -353,13 +471,23 @@ describe('Tabby Core — OTP Extraction, Safe Icons & Path Containment (dist-ele
     const cleanSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>');
     assert.equal(securityPolicy.detectSafeImageMime(cleanSvg, 'image/svg+xml'), 'image/svg+xml');
 
+    // Fake HTML disguised with Content-Type: image/svg+xml MUST be rejected
+    const fakeHtmlAsSvg = Buffer.from('<html><body><p>Not an SVG at all, padded to exceed 32 bytes</p></body></html>');
+    assert.equal(securityPolicy.detectSafeImageMime(fakeHtmlAsSvg, 'image/svg+xml'), null);
+
     // XSS SVG vectors MUST be rejected
     const scriptSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
     const onloadSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>');
     const jsHrefSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><rect width="10" height="10"/></a></svg>');
+    const foreignObjSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div/></foreignObject></svg>');
+    const iframeSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><iframe src="https://evil.test"/></svg>');
+    const entityObfuscatedSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><a href="&#x6a;avascript:alert(1)"><rect/></a></svg>');
     assert.equal(securityPolicy.detectSafeImageMime(scriptSvg, 'image/svg+xml'), null);
     assert.equal(securityPolicy.detectSafeImageMime(onloadSvg, 'image/svg+xml'), null);
     assert.equal(securityPolicy.detectSafeImageMime(jsHrefSvg, 'image/svg+xml'), null);
+    assert.equal(securityPolicy.detectSafeImageMime(foreignObjSvg, 'image/svg+xml'), null);
+    assert.equal(securityPolicy.detectSafeImageMime(iframeSvg, 'image/svg+xml'), null);
+    assert.equal(securityPolicy.detectSafeImageMime(entityObfuscatedSvg, 'image/svg+xml'), null);
 
     // Tiny or oversized buffers rejected
     assert.equal(securityPolicy.detectSafeImageMime(Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'image/png'), null);
@@ -412,6 +540,17 @@ describe('Tabby Core — Load Error Recovery Card (dist-electron/errorPage.js)',
     assert.ok(xssHtml.includes('class="retry-btn"'));
     assert.ok(xssHtml.includes('Automatically retrying in 3s…'));
     assert.ok(!xssHtml.includes('Docker'), 'Windows desktop error hint must not mention Docker');
+    assert.equal(errorPage.escapeHtml("a'b\"c"), 'a&#39;b&quot;c');
+
+    const unsafeHrefHtml = errorPage.buildLoadErrorHtml({
+      serviceName: "User's App",
+      targetUrl: 'javascript:alert(1)',
+      errorCode: -300,
+      errorDescription: 'ERR_INVALID_URL',
+      isDocker: false,
+    });
+    assert.ok(unsafeHrefHtml.includes('User&#39;s App'));
+    assert.ok(!unsafeHrefHtml.includes('href="javascript:'), 'Must never emit executable javascript: href on Retry button');
 
     const dockerMdnsHtml = errorPage.buildLoadErrorHtml({
       serviceName: 'Home Assistant',

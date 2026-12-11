@@ -48,9 +48,10 @@ jobs:
           if (Test-Path package-lock.json) { Remove-Item -Force package-lock.json }
           npm install --workspace=@tabby/shared --workspace=@tabby/core --include=optional --prefer-offline --no-audit --no-fund
 
-      - name: Build @tabby/shared and standalone Windows Tabby.exe (Installer + Portable)
+      - name: Build @tabby/shared, run tests, and package standalone Windows Tabby.exe (Installer + Portable)
         run: |
           npm run build --workspace=@tabby/shared
+          npm test --workspace=@tabby/core
           npm run dist:win --workspace=@tabby/core
 
       - name: Generate SHA-512 latest.yml update manifest

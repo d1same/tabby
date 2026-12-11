@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { AppUpdateStatus, ServerSyncStatus, TabbyWorkspaceState } from '@tabby/shared';
 import {
   CloseIcon,
@@ -58,11 +58,15 @@ export const SettingsModal: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(syncStatus.lastError);
 
+  useEffect(() => {
+    setSyncError(syncStatus.lastError);
+  }, [syncStatus.lastError]);
+
   const handleToggleStartOnLogin = async () => {
     const next = !state.startOnLogin;
-    onUpdateState({ ...state, startOnLogin: next });
     try {
       await window.tabbyAPI.setStartOnLogin(next);
+      onSyncStateReplaced({ ...state, startOnLogin: next });
       onToast(next ? 'Tabby will launch on startup' : 'Startup launch disabled');
     } catch {
       onToast('Could not update OS startup preference');
@@ -70,8 +74,12 @@ export const SettingsModal: React.FC<Props> = ({
   };
 
   const handleSleepInactive = async () => {
-    const res = await window.tabbyAPI.sleepInactiveTabs();
-    onToast(res.slept > 0 ? `Put ${res.slept} inactive tab${res.slept === 1 ? '' : 's'} to sleep` : 'No inactive tabs running');
+    try {
+      const res = await window.tabbyAPI.sleepInactiveTabs();
+      onToast(res.slept > 0 ? `Put ${res.slept} inactive tab${res.slept === 1 ? '' : 's'} to sleep` : 'No inactive tabs running');
+    } catch {
+      onToast('Could not sleep inactive tabs');
+    }
   };
 
   const handleRefreshIcons = async () => {
@@ -84,6 +92,8 @@ export const SettingsModal: React.FC<Props> = ({
           ? `Refreshed icons for ${res.count} custom website${res.count === 1 ? '' : 's'}`
           : 'No custom websites to refresh'
       );
+    } catch {
+      onToast('Could not refresh website icons');
     } finally {
       setBusy(false);
     }
@@ -104,11 +114,19 @@ export const SettingsModal: React.FC<Props> = ({
   };
 
   const handleDownloadAndInstall = async () => {
-    await window.tabbyAPI.updateDownloadAndInstall();
+    try {
+      await window.tabbyAPI.updateDownloadAndInstall();
+    } catch {
+      onToast('Could not start update download');
+    }
   };
 
   const handleOpenReleases = async () => {
-    await window.tabbyAPI.updateOpenReleases();
+    try {
+      await window.tabbyAPI.updateOpenReleases();
+    } catch {
+      onToast('Could not open releases page');
+    }
   };
 
   const handleConnect = async (e: React.FormEvent) => {
@@ -300,41 +318,45 @@ export const SettingsModal: React.FC<Props> = ({
                 </label>
               </div>
 
-              <div className="setting-row">
-                <div>
-                  <div className="setting-title">Launch on Windows Startup</div>
-                  <div className="setting-desc">Start Tabby automatically when you sign into Windows.</div>
+              {!updateStatus.isDocker && (
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-title">Launch on Windows Startup</div>
+                    <div className="setting-desc">Start Tabby automatically when you sign into Windows.</div>
+                  </div>
+                  <label className="toggle-switch">
+                    <input type="checkbox" checked={Boolean(state.startOnLogin)} onChange={handleToggleStartOnLogin} />
+                    <span className="toggle-track" />
+                  </label>
                 </div>
-                <label className="toggle-switch">
-                  <input type="checkbox" checked={Boolean(state.startOnLogin)} onChange={handleToggleStartOnLogin} />
-                  <span className="toggle-track" />
-                </label>
-              </div>
+              )}
 
               <div className="settings-divider" />
 
-              <div className="setting-row">
-                <div>
-                  <div className="setting-title">Open Chat &amp; Email Links In</div>
-                  <div className="setting-desc">
-                    External links never leave your chat. Open them in your default browser or a standalone Tabby window.
+              {!updateStatus.isDocker && (
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-title">Open Chat &amp; Email Links In</div>
+                    <div className="setting-desc">
+                      External links never leave your chat. Open them in your default browser or a standalone Tabby window.
+                    </div>
+                  </div>
+                  <div className="segmented-control">
+                    <button
+                      className={state.externalLinkMode !== 'popup' ? 'active' : ''}
+                      onClick={() => onUpdateState({ ...state, externalLinkMode: 'browser' })}
+                    >
+                      Default Browser
+                    </button>
+                    <button
+                      className={state.externalLinkMode === 'popup' ? 'active' : ''}
+                      onClick={() => onUpdateState({ ...state, externalLinkMode: 'popup' })}
+                    >
+                      Tabby Popup
+                    </button>
                   </div>
                 </div>
-                <div className="segmented-control">
-                  <button
-                    className={state.externalLinkMode !== 'popup' ? 'active' : ''}
-                    onClick={() => onUpdateState({ ...state, externalLinkMode: 'browser' })}
-                  >
-                    Default Browser
-                  </button>
-                  <button
-                    className={state.externalLinkMode === 'popup' ? 'active' : ''}
-                    onClick={() => onUpdateState({ ...state, externalLinkMode: 'popup' })}
-                  >
-                    Tabby Popup
-                  </button>
-                </div>
-              </div>
+              )}
 
               <div className="setting-row">
                 <div>
@@ -482,86 +504,102 @@ export const SettingsModal: React.FC<Props> = ({
 
           {tab === 'sync' && (
             <div>
-              <p className="form-hint" style={{ marginTop: 0, marginBottom: 14 }}>
-                Syncs your apps, custom websites, auto-fetched icons, and workspaces with your Tabby server.
-                Website logins &amp; cookies stay encrypted locally on each device for maximum speed and security.
-              </p>
-
-              {syncError && <div className="inline-error">{syncError}</div>}
-
-              {syncStatus.connected ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                  <div className="sync-connected-card">
-                    <div className="sync-connected-title">
-                      <CloudCheckIcon size={16} />
-                      <span>Connected to {syncStatus.serverUrl}</span>
-                    </div>
-                    <div className="sync-connected-meta">
-                      Account: <strong>{syncStatus.username}</strong>
-                      {syncStatus.lastSyncedAt
-                        ? ` · Last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}`
-                        : ''}
-                    </div>
+              {updateStatus.isDocker ? (
+                <div className="sync-connected-card">
+                  <div className="sync-connected-title">
+                    <CloudCheckIcon size={16} />
+                    <span>Running as Tabby Sync Server</span>
                   </div>
-
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'space-between' }}>
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                      <button className="btn btn-primary" disabled={busy} onClick={handlePull}>
-                        {busy ? 'Syncing…' : '↓ Pull from Server'}
-                      </button>
-                      <button className="btn btn-secondary" disabled={busy} onClick={handlePush}>
-                        ↑ Push This PC to Server
-                      </button>
-                    </div>
-                    <button className="btn btn-danger" disabled={busy} onClick={handleDisconnect}>
-                      Disconnect
-                    </button>
+                  <div className="sync-connected-meta">
+                    This Docker container hosts your shared workspace configuration. Connect your Windows Tabby
+                    desktop app under <strong>Settings → Server Sync</strong> using this server&apos;s URL and your
+                    Tabby login — changes sync automatically in both directions.
                   </div>
                 </div>
               ) : (
-                <form id="settings-sync-form" onSubmit={handleConnect}>
-                  <div className="form-field">
-                    <label htmlFor="sync-url">Tabby Server URL</label>
-                    <input
-                      id="sync-url"
-                      required
-                      value={serverUrl}
-                      onChange={(e) => setServerUrl(e.target.value)}
-                      placeholder="https://tabby.yourdomain.com or http://192.168.1.x:8080"
-                    />
-                  </div>
-                  <div className="form-grid-2">
-                    <div className="form-field">
-                      <label htmlFor="sync-user">Username</label>
-                      <input
-                        id="sync-user"
-                        required
-                        autoComplete="username"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
-                        placeholder="Your Tabby username"
-                      />
-                    </div>
-                    <div className="form-field">
-                      <label htmlFor="sync-pass">Password</label>
-                      <input
-                        id="sync-pass"
-                        type="password"
-                        required
-                        autoComplete="current-password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Your Tabby password"
-                      />
-                    </div>
-                  </div>
-                  <p className="form-hint" style={{ marginBottom: 14 }}>
-                    Your password is never saved — Tabby stores a revocable sync token encrypted with Windows DPAPI.
+                <>
+                  <p className="form-hint" style={{ marginTop: 0, marginBottom: 14 }}>
+                    Syncs your apps, custom websites, auto-fetched icons, and workspaces with your Tabby server.
+                    Website logins &amp; cookies stay encrypted locally on each device for maximum speed and security.
                   </p>
-                  <button type="submit" className="btn btn-primary" disabled={busy}>
-                    {busy ? 'Connecting…' : 'Connect & Sync Now'}
-                  </button>
-                </form>
+
+                  {syncError && <div className="inline-error">{syncError}</div>}
+
+                  {syncStatus.connected ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                      <div className="sync-connected-card">
+                        <div className="sync-connected-title">
+                          <CloudCheckIcon size={16} />
+                          <span>Connected to {syncStatus.serverUrl}</span>
+                        </div>
+                        <div className="sync-connected-meta">
+                          Account: <strong>{syncStatus.username}</strong>
+                          {syncStatus.lastSyncedAt
+                            ? ` · Last synced ${new Date(syncStatus.lastSyncedAt).toLocaleString()}`
+                            : ''}
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'space-between' }}>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <button className="btn btn-primary" disabled={busy} onClick={handlePull}>
+                            {busy ? 'Syncing…' : '↓ Pull from Server'}
+                          </button>
+                          <button className="btn btn-secondary" disabled={busy} onClick={handlePush}>
+                            ↑ Push This PC to Server
+                          </button>
+                        </div>
+                        <button className="btn btn-danger" disabled={busy} onClick={handleDisconnect}>
+                          Disconnect
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <form id="settings-sync-form" onSubmit={handleConnect}>
+                      <div className="form-field">
+                        <label htmlFor="sync-url">Tabby Server URL</label>
+                        <input
+                          id="sync-url"
+                          required
+                          value={serverUrl}
+                          onChange={(e) => setServerUrl(e.target.value)}
+                          placeholder="https://tabby.yourdomain.com or http://192.168.1.x:8080"
+                        />
+                      </div>
+                      <div className="form-grid-2">
+                        <div className="form-field">
+                          <label htmlFor="sync-user">Username</label>
+                          <input
+                            id="sync-user"
+                            required
+                            autoComplete="username"
+                            value={username}
+                            onChange={(e) => setUsername(e.target.value)}
+                            placeholder="Your Tabby username"
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label htmlFor="sync-pass">Password</label>
+                          <input
+                            id="sync-pass"
+                            type="password"
+                            required
+                            autoComplete="current-password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="Your Tabby password"
+                          />
+                        </div>
+                      </div>
+                      <p className="form-hint" style={{ marginBottom: 14 }}>
+                        Your password is never saved — Tabby stores a revocable sync token encrypted with Windows DPAPI.
+                      </p>
+                      <button type="submit" className="btn btn-primary" disabled={busy}>
+                        {busy ? 'Connecting…' : 'Connect & Sync Now'}
+                      </button>
+                    </form>
+                  )}
+                </>
               )}
             </div>
           )}

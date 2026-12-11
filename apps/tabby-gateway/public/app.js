@@ -226,6 +226,16 @@ function setAuthError(msg) {
   }
 }
 
+function closeAllPortalOverlays() {
+  $('vault-backdrop').classList.add('hidden');
+  $('vault-drawer').classList.add('hidden');
+  $('clipboard-modal').classList.add('hidden');
+  $('share-modal').classList.add('hidden');
+  $('security-modal').classList.add('hidden');
+  $('alerts-modal').classList.add('hidden');
+  $('drop-overlay').classList.add('hidden');
+}
+
 function renderAuthState(auth) {
   state.auth = auth;
   const screen = $('auth-screen');
@@ -247,6 +257,7 @@ function renderAuthState(auth) {
   }
 
   if (auth.needsSetup) {
+    closeAllPortalOverlays();
     $('auth-heading').textContent = 'Set up your Tabby Admin Account';
     $('auth-description').textContent =
       'Create your admin username and master password. You can add additional user logins anytime in Security.';
@@ -259,6 +270,7 @@ function renderAuthState(auth) {
   }
 
   if (!auth.authenticated) {
+    closeAllPortalOverlays();
     $('auth-heading').textContent = auth.mode === 'pangolin' ? 'Pangolin Authentication Required' : 'Sign in to Tabby';
     $('auth-description').textContent =
       auth.mode === 'pangolin'
@@ -277,6 +289,7 @@ function renderAuthState(auth) {
   }
 
   if (auth.locked) {
+    closeAllPortalOverlays();
     $('auth-heading').textContent = 'Workspace Locked';
     $('auth-description').textContent =
       'Your apps remain running safely in Docker. Enter your PIN or account password to resume.';
@@ -318,6 +331,21 @@ function hideConnectBanner() {
   $('connect-banner').classList.add('hidden');
 }
 
+let lastAuthRecheckAt = 0;
+async function recheckAuthAfterDisconnect() {
+  const now = Date.now();
+  if (now - lastAuthRecheckAt < 3000) return;
+  lastAuthRecheckAt = now;
+  try {
+    const status = await apiJson('/api/auth/status');
+    if (!status.authenticated || status.locked) {
+      renderAuthState(status);
+    }
+  } catch {
+    // gateway temporarily unreachable; browser SSE will retry
+  }
+}
+
 function wireStreamFrameBridge(frame) {
   try {
     const win = frame.contentWindow;
@@ -347,9 +375,11 @@ function wireStreamFrameBridge(frame) {
     );
 
     // Bridge drag-and-drop over the Selkies iframe directly into Tabby File Vault + X11 clipboard
+    let iframeDragCounter = 0;
     win.addEventListener('dragenter', (e) => {
       if (!state.auth?.authenticated || state.auth?.locked) return;
       if (!e.dataTransfer?.types?.includes('Files')) return;
+      iframeDragCounter += 1;
       $('drop-overlay').classList.remove('hidden');
     });
     win.addEventListener('dragover', (e) => {
@@ -358,7 +388,16 @@ function wireStreamFrameBridge(frame) {
         e.preventDefault();
       }
     });
+    win.addEventListener('dragleave', () => {
+      iframeDragCounter = Math.max(0, iframeDragCounter - 1);
+      if (iframeDragCounter === 0) $('drop-overlay').classList.add('hidden');
+    });
+    win.addEventListener('dragend', () => {
+      iframeDragCounter = 0;
+      $('drop-overlay').classList.add('hidden');
+    });
     win.addEventListener('drop', async (e) => {
+      iframeDragCounter = 0;
       $('drop-overlay').classList.add('hidden');
       if (!state.auth?.authenticated || state.auth?.locked) return;
       if (e.dataTransfer?.files?.length) {
@@ -699,7 +738,8 @@ function connectFileEvents() {
     }
   });
   es.onerror = () => {
-    // Browser will automatically reconnect
+    // Re-check auth state in case session was locked/revoked on another device
+    recheckAuthAfterDisconnect();
   };
   state.vaultEventSource = es;
 }
@@ -880,9 +920,13 @@ function renderSharesList(shares) {
     revokeBtn.className = 'btn btn-danger btn-sm';
     revokeBtn.textContent = 'Revoke';
     revokeBtn.addEventListener('click', async () => {
-      await apiJson(`/api/shares/${encodeURIComponent(s.token)}`, { method: 'DELETE' });
-      showToast('Share link revoked');
-      refreshVault();
+      try {
+        await apiJson(`/api/shares/${encodeURIComponent(s.token)}`, { method: 'DELETE' });
+        showToast('Share link revoked');
+        refreshVault();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
     });
 
     actions.append(copyBtn, revokeBtn);
@@ -1045,6 +1089,12 @@ $('close-clipboard-btn').addEventListener('click', () => {
   $('clipboard-modal').classList.add('hidden');
   focusStream();
 });
+$('clipboard-modal').addEventListener('click', (e) => {
+  if (e.target === $('clipboard-modal')) {
+    $('clipboard-modal').classList.add('hidden');
+    focusStream();
+  }
+});
 $('pull-remote-btn').addEventListener('click', () => pullRemoteClipboardToLocal(true));
 $('push-remote-btn').addEventListener('click', async () => {
   const text = $('clipboard-text').value;
@@ -1093,6 +1143,9 @@ $('clipboard-text').addEventListener('paste', async (e) => {
 
 // Share Modal
 $('close-share-btn').addEventListener('click', () => $('share-modal').classList.add('hidden'));
+$('share-modal').addEventListener('click', (e) => {
+  if (e.target === $('share-modal')) $('share-modal').classList.add('hidden');
+});
 $('share-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!state.shareTargetPath) return;
@@ -1129,6 +1182,9 @@ $('settings-btn').addEventListener('click', () => {
   refreshUsersList();
 });
 $('close-security-btn').addEventListener('click', () => $('security-modal').classList.add('hidden'));
+$('security-modal').addEventListener('click', (e) => {
+  if (e.target === $('security-modal')) $('security-modal').classList.add('hidden');
+});
 $('credentials-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
@@ -1171,10 +1227,14 @@ $('create-user-form').addEventListener('submit', async (e) => {
 });
 
 $('logout-btn').addEventListener('click', async () => {
-  await apiJson('/api/auth/logout', { method: 'POST' });
-  $('security-modal').classList.add('hidden');
-  const status = await apiJson('/api/auth/status');
-  renderAuthState(status);
+  try {
+    await apiJson('/api/auth/logout', { method: 'POST' });
+    $('security-modal').classList.add('hidden');
+    const status = await apiJson('/api/auth/status');
+    renderAuthState(status);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
 });
 
 // Global Drag & Drop to Upload into File Vault + Load into Tabby Clipboard!
@@ -1194,6 +1254,14 @@ window.addEventListener('dragover', (e) => {
 window.addEventListener('dragleave', () => {
   dragCounter = Math.max(0, dragCounter - 1);
   if (dragCounter === 0) $('drop-overlay').classList.add('hidden');
+});
+window.addEventListener('dragend', () => {
+  dragCounter = 0;
+  $('drop-overlay').classList.add('hidden');
+});
+window.addEventListener('blur', () => {
+  dragCounter = 0;
+  $('drop-overlay').classList.add('hidden');
 });
 window.addEventListener('drop', async (e) => {
   dragCounter = 0;
@@ -1230,6 +1298,46 @@ window.addEventListener(
     if (!state.auth?.authenticated || state.auth?.locked) return;
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
+
+    if (e.key === 'Escape') {
+      if (!$('drop-overlay').classList.contains('hidden')) {
+        dragCounter = 0;
+        $('drop-overlay').classList.add('hidden');
+      }
+      if (!$('local-picker-modal').classList.contains('hidden')) {
+        e.preventDefault();
+        cancelLocalFilePicker();
+        return;
+      }
+      if (!$('share-modal').classList.contains('hidden')) {
+        e.preventDefault();
+        $('share-modal').classList.add('hidden');
+        return;
+      }
+      if (!$('clipboard-modal').classList.contains('hidden')) {
+        e.preventDefault();
+        $('clipboard-modal').classList.add('hidden');
+        focusStream();
+        return;
+      }
+      if (!$('security-modal').classList.contains('hidden')) {
+        e.preventDefault();
+        $('security-modal').classList.add('hidden');
+        focusStream();
+        return;
+      }
+      if (!$('alerts-modal').classList.contains('hidden')) {
+        e.preventDefault();
+        $('alerts-modal').classList.add('hidden');
+        focusStream();
+        return;
+      }
+      if (!$('vault-drawer').classList.contains('hidden')) {
+        e.preventDefault();
+        closeVaultDrawer();
+        return;
+      }
+    }
 
     if (mod && e.shiftKey && key === 'l') {
       e.preventDefault();
@@ -1405,6 +1513,9 @@ function connectNotificationEvents() {
       // ignore malformed event
     }
   });
+  es.onerror = () => {
+    recheckAuthAfterDisconnect();
+  };
   state.notifEventSource = es;
 }
 
@@ -1465,6 +1576,12 @@ $('open-alerts-btn').addEventListener('click', () => {
 $('close-alerts-btn').addEventListener('click', () => {
   $('alerts-modal').classList.add('hidden');
   focusStream();
+});
+$('alerts-modal').addEventListener('click', (e) => {
+  if (e.target === $('alerts-modal')) {
+    $('alerts-modal').classList.add('hidden');
+    focusStream();
+  }
 });
 $('enable-os-notif-btn').addEventListener('click', async () => {
   if (!('Notification' in window)) return;

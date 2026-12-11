@@ -37,15 +37,15 @@
           </div>
           <div class="field">
             <label for="setup-password">Master Password (min 10 characters)</label>
-            <input id="setup-password" type="password" autocomplete="new-password" required minlength="10" placeholder="Create a strong password" />
+            <input id="setup-password" type="password" autocomplete="new-password" required minlength="10" maxlength="256" placeholder="Create a strong password" />
           </div>
           <div class="field">
             <label for="setup-confirm">Confirm Password</label>
-            <input id="setup-confirm" type="password" autocomplete="new-password" required minlength="10" placeholder="Re-enter password" />
+            <input id="setup-confirm" type="password" autocomplete="new-password" required minlength="10" maxlength="256" placeholder="Re-enter password" />
           </div>
           <div class="field">
             <label for="setup-pin">Quick-Lock PIN (optional, 4+ chars)</label>
-            <input id="setup-pin" type="password" inputmode="numeric" placeholder="Optional fast unlock PIN" />
+            <input id="setup-pin" type="password" inputmode="numeric" maxlength="64" placeholder="Optional fast unlock PIN" />
           </div>
           <button type="submit" class="btn btn-primary btn-full">Create Admin Account</button>
         </form>
@@ -54,11 +54,11 @@
         <form id="login-form" class="hidden">
           <div class="field">
             <label for="login-username">Username</label>
-            <input id="login-username" type="text" autocomplete="username" required placeholder="Enter your username" />
+            <input id="login-username" type="text" autocomplete="username" required maxlength="32" placeholder="Enter your username" />
           </div>
           <div class="field">
             <label for="login-password">Password</label>
-            <input id="login-password" type="password" autocomplete="current-password" required placeholder="Enter your password" />
+            <input id="login-password" type="password" autocomplete="current-password" required maxlength="256" placeholder="Enter your password" />
           </div>
           <button type="submit" class="btn btn-primary btn-full">Sign In</button>
         </form>
@@ -67,7 +67,7 @@
         <form id="unlock-form" class="hidden">
           <div class="field">
             <label for="unlock-secret">PIN or Account Password</label>
-            <input id="unlock-secret" type="password" autocomplete="current-password" required placeholder="Enter PIN or password" />
+            <input id="unlock-secret" type="password" autocomplete="current-password" required maxlength="256" placeholder="Enter PIN or password" />
           </div>
           <button type="submit" class="btn btn-primary btn-full">Resume Session</button>
         </form>
@@ -219,7 +219,7 @@
           </div>
           <div class="field">
             <label for="share-password">Link Password (optional)</label>
-            <input id="share-password" type="password" placeholder="Leave blank for open link" />
+            <input id="share-password" type="password" maxlength="256" placeholder="Leave blank for open link" />
           </div>
           <div class="modal-actions">
             <button type="submit" class="btn btn-primary">Generate Link</button>
@@ -243,15 +243,15 @@
         <form id="credentials-form">
           <div class="field">
             <label for="sec-current-pw">Current Password</label>
-            <input id="sec-current-pw" type="password" autocomplete="current-password" placeholder="Required to change password or PIN" />
+            <input id="sec-current-pw" type="password" autocomplete="current-password" maxlength="256" placeholder="Required to change password or PIN" />
           </div>
           <div class="field">
             <label for="sec-new-pw">New Password (min 10 chars, revokes other sessions)</label>
-            <input id="sec-new-pw" type="password" autocomplete="new-password" minlength="10" placeholder="Leave blank to keep current" />
+            <input id="sec-new-pw" type="password" autocomplete="new-password" minlength="10" maxlength="256" placeholder="Leave blank to keep current" />
           </div>
           <div class="field">
             <label for="sec-new-pin">Quick-Lock PIN (optional, 4+ chars)</label>
-            <input id="sec-new-pin" type="password" placeholder="Set or update fast unlock PIN" />
+            <input id="sec-new-pin" type="password" maxlength="64" placeholder="Set or update fast unlock PIN" />
           </div>
           <div class="modal-actions">
             <button type="button" id="logout-btn" class="btn btn-danger">Sign Out</button>
@@ -271,7 +271,7 @@
             </div>
             <div class="field">
               <label for="new-user-pw">Password (min 10 characters)</label>
-              <input id="new-user-pw" type="password" required minlength="10" placeholder="Strong user password" />
+              <input id="new-user-pw" type="password" required minlength="10" maxlength="256" placeholder="Strong user password" />
             </div>
             <div class="field">
               <label for="new-user-role">Role</label>
