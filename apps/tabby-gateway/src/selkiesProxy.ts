@@ -12,8 +12,10 @@ interface TrackedStreamSocket {
   userId: string;
 }
 
+// Selkies 2.2.1 loads AudioFrameProcessor & MicWorkletProcessor via audioWorklet.addModule('data:text/javascript;...')
+// and a data: Worker fallback; omitting `data:` from script-src/worker-src silently kills all audio playback & mic capture.
 const STREAM_CSP =
-  "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self' ws: wss: blob: data:; worker-src 'self' blob:; child-src 'self' blob:; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
+  "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data: mediastream:; connect-src 'self' ws: wss: blob: data:; worker-src 'self' blob: data:; child-src 'self' blob: data:; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
 
 /**
  * Authenticated HTTP + WebSocket reverse proxy for internal Selkies (127.0.0.1:8081) under /stream/*.

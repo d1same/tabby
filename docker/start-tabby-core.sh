@@ -17,6 +17,15 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 
+# Wait until PulseAudio socket is ready so Chromium attaches directly to the `output` sink
+for _ in $(seq 1 25); do
+  if [ -S /tmp/pulse/native ]; then
+    break
+  fi
+  sleep 0.2
+done
+pactl set-default-sink output 2>/dev/null || true
+
 # Give Openbox a brief moment to register
 sleep 0.6
 

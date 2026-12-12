@@ -1,5 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
+const BASE_DOC_TITLE = 'Tabby — Personal Workspace';
+
 const state = {
   auth: null,
   streamActive: false,
@@ -17,7 +19,73 @@ const state = {
   lastRemoteImageBlob: null,
   lastRemoteImageUrl: null,
   dockPinned: false,
+  audioMuted: false,
+  micActive: false,
+  unreadCount: 0,
+  deferredInstallPrompt: null,
 };
+
+function postToSelkies(msg) {
+  const frame = $('stream-frame');
+  if (!frame || !state.streamActive) return false;
+  try {
+    frame.contentWindow?.postMessage(msg, window.location.origin);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function updateAudioUi() {
+  const btn = $('audio-toggle-btn');
+  const label = $('audio-btn-label');
+  if (!btn || !label) return;
+  btn.classList.toggle('muted', state.audioMuted);
+  btn.classList.toggle('active-live', !state.audioMuted);
+  label.textContent = state.audioMuted ? 'Muted' : 'Sound On';
+}
+
+function updateMicUi() {
+  const btn = $('mic-toggle-btn');
+  const label = $('mic-btn-label');
+  if (!btn || !label) return;
+  btn.classList.toggle('active-live', state.micActive);
+  label.textContent = state.micActive ? 'Mic Live' : 'Mic Off';
+}
+
+function updateUnreadBadge(count) {
+  state.unreadCount = Math.max(0, count);
+  document.title = state.unreadCount > 0 ? `(${state.unreadCount}) ${BASE_DOC_TITLE}` : BASE_DOC_TITLE;
+  try {
+    if (state.unreadCount > 0 && typeof navigator.setAppBadge === 'function') {
+      void navigator.setAppBadge(state.unreadCount).catch(() => {});
+    } else if (state.unreadCount === 0 && typeof navigator.clearAppBadge === 'function') {
+      void navigator.clearAppBadge().catch(() => {});
+    }
+  } catch {
+    // App Badging API unsupported in this browser
+  }
+}
+
+function computeNormalizedDropPoint(clientX, clientY, fromIframe) {
+  const frame = $('stream-frame');
+  if (!frame) return { nx: 0.5, ny: 0.5 };
+  if (fromIframe) {
+    const w = Math.max(1, frame.clientWidth || window.innerWidth || 1);
+    const h = Math.max(1, frame.clientHeight || window.innerHeight || 1);
+    return {
+      nx: Math.max(0, Math.min(1, clientX / w)),
+      ny: Math.max(0, Math.min(1, clientY / h)),
+    };
+  }
+  const rect = frame.getBoundingClientRect();
+  const w = Math.max(1, rect.width || window.innerWidth || 1);
+  const h = Math.max(1, rect.height || window.innerHeight || 1);
+  return {
+    nx: Math.max(0, Math.min(1, (clientX - rect.left) / w)),
+    ny: Math.max(0, Math.min(1, (clientY - rect.top) / h)),
+  };
+}
 
 function showToast(message, type = 'success') {
   const stack = $('toast-stack');
@@ -149,6 +217,76 @@ async function uploadAndPushFilesToRemoteClipboard(fileList) {
     focusStream();
     showToast(`Uploaded ${uploaded.length} file(s) — press Ctrl+V in your chat (also in Shared Files/Uploads)`);
   }
+}
+
+async function dropFilesDirectly(fileList, nx = 0.5, ny = 0.5) {
+  if (!fileList || !fileList.length) return;
+  const filesArr = Array.from(fileList);
+  const label = filesArr.length === 1 ? filesArr[0].name : `${filesArr.length} files`;
+
+  const pill = $('drop-progress-pill');
+  const progressLabel = $('drop-progress-label');
+  const progressBar = $('drop-progress-bar');
+  progressBar.style.width = '8%';
+  progressLabel.textContent = `Uploading ${label}…`;
+  pill.classList.remove('hidden');
+
+  try {
+    const uploaded = await uploadFilesWithProgress(filesArr, (pct) => {
+      progressBar.style.width = `${Math.max(8, pct)}%`;
+      progressLabel.textContent = pct >= 100 ? `Dropping ${label} into app…` : `Uploading ${label}… ${pct}%`;
+    });
+    if (!uploaded.length) {
+      throw new Error('No files were uploaded');
+    }
+    if (!$('vault-drawer').classList.contains('hidden')) {
+      refreshVault();
+    }
+
+    const dropRes = await apiJson('/api/files/drop', {
+      method: 'POST',
+      body: JSON.stringify({
+        paths: uploaded.map((f) => f.path),
+        nx,
+        ny,
+      }),
+    }).catch(() => ({ dispatched: false }));
+
+    if (dropRes.dispatched) {
+      focusStream();
+      showToast(`Dropped ${label} directly into your app!`);
+      return;
+    }
+
+    // Seamless fallback if active view is a protected page (e.g. Google Sign-In) or core bridge is disconnected
+    if (filesArr.length === 1 && filesArr[0].type.startsWith('image/')) {
+      await pushImageToRemoteClipboard(filesArr[0]).catch(() => {});
+    } else {
+      await apiJson('/api/clipboard/files', {
+        method: 'POST',
+        body: JSON.stringify({ paths: uploaded.map((f) => f.path) }),
+      }).catch(() => {});
+    }
+    focusStream();
+    showToast(`Uploaded ${label} — press Ctrl+V in your app (saved in Shared Files/Uploads)`);
+  } finally {
+    pill.classList.add('hidden');
+    progressBar.style.width = '0%';
+  }
+}
+
+async function focusRemoteNotification(evt) {
+  if (!evt?.serviceId) return;
+  window.focus();
+  updateUnreadBadge(0);
+  await apiJson('/api/notifications/click', {
+    method: 'POST',
+    body: JSON.stringify({
+      serviceId: evt.serviceId,
+      notifId: evt.notifId,
+    }),
+  }).catch(() => {});
+  focusStream();
 }
 
 function updateClipboardImagePreview(blob) {
@@ -356,6 +494,34 @@ function wireStreamFrameBridge(frame) {
       win.addEventListener(evt, () => resetIdleTimer(), { passive: true });
     });
 
+    // Prevent mouse side buttons (Back/Forward: buttons 3 & 4) from navigating the host browser tab away
+    ['mousedown', 'mouseup', 'auxclick'].forEach((evt) => {
+      win.addEventListener(
+        evt,
+        (e) => {
+          if (e.button === 3 || e.button === 4) {
+            e.preventDefault();
+          }
+        },
+        true
+      );
+    });
+
+    // Sync dock Sound & Mic buttons if toggled inside Selkies' own side panel
+    win.addEventListener('message', (e) => {
+      if (e.origin !== window.location.origin || !e.data || typeof e.data !== 'object') return;
+      if (e.data.type === 'pipelineStatusUpdate') {
+        if (typeof e.data.audio === 'boolean') {
+          state.audioMuted = !e.data.audio;
+          updateAudioUi();
+        }
+        if (typeof e.data.microphone === 'boolean') {
+          state.micActive = e.data.microphone;
+          updateMicUi();
+        }
+      }
+    });
+
     win.addEventListener(
       'keydown',
       (e) => {
@@ -374,7 +540,7 @@ function wireStreamFrameBridge(frame) {
       true
     );
 
-    // Bridge drag-and-drop over the Selkies iframe directly into Tabby File Vault + X11 clipboard
+    // True native drag-and-drop over the Selkies iframe directly into the active remote app at cursor coordinates
     let iframeDragCounter = 0;
     win.addEventListener('dragenter', (e) => {
       if (!state.auth?.authenticated || state.auth?.locked) return;
@@ -402,8 +568,9 @@ function wireStreamFrameBridge(frame) {
       if (!state.auth?.authenticated || state.auth?.locked) return;
       if (e.dataTransfer?.files?.length) {
         e.preventDefault();
+        const { nx, ny } = computeNormalizedDropPoint(e.clientX, e.clientY, true);
         try {
-          await uploadAndPushFilesToRemoteClipboard(e.dataTransfer.files);
+          await dropFilesDirectly(e.dataTransfer.files, nx, ny);
         } catch (err) {
           showToast(err.message, 'error');
         }
@@ -420,6 +587,10 @@ function disconnectStream() {
     state.reconnectTimer = null;
   }
   state.streamActive = false;
+  state.audioMuted = false;
+  state.micActive = false;
+  updateAudioUi();
+  updateMicUi();
   const frame = $('stream-frame');
   if (frame) {
     frame.onload = null;
@@ -1066,11 +1237,95 @@ document.querySelectorAll('.tab-chip').forEach((btn) => {
   });
 });
 
-$('fullscreen-btn').addEventListener('click', () => {
+$('audio-toggle-btn').addEventListener('click', () => {
+  state.audioMuted = !state.audioMuted;
+  if (!state.audioMuted) {
+    postToSelkies({ type: 'pipelineControl', pipeline: 'audio', enabled: true });
+  }
+  postToSelkies({ type: 'setMute', value: state.audioMuted });
+  updateAudioUi();
+  focusStream();
+  showToast(state.audioMuted ? 'Workspace sound muted' : 'Workspace sound enabled');
+});
+
+$('mic-toggle-btn').addEventListener('click', () => {
+  state.micActive = !state.micActive;
+  postToSelkies({ type: 'pipelineControl', pipeline: 'microphone', enabled: state.micActive });
+  updateMicUi();
+  focusStream();
+  showToast(
+    state.micActive
+      ? 'Microphone live — voice messages & calls can use your mic'
+      : 'Microphone muted'
+  );
+});
+
+const RDP_LOCKED_KEYS = [
+  'ControlLeft',
+  'ControlRight',
+  'AltLeft',
+  'AltRight',
+  'Tab',
+  'KeyW',
+  'KeyT',
+  'KeyN',
+  'Escape',
+];
+
+async function toggleRdpFullscreen() {
   if (!document.fullscreenElement) {
-    document.documentElement.requestFullscreen?.().catch(() => {});
+    try {
+      await document.documentElement.requestFullscreen?.({ navigationUI: 'hide' });
+    } catch {
+      await document.documentElement.requestFullscreen?.().catch(() => {});
+    }
   } else {
-    document.exitFullscreen?.().catch(() => {});
+    await document.exitFullscreen?.().catch(() => {});
+  }
+}
+
+$('fullscreen-btn').addEventListener('click', () => {
+  void toggleRdpFullscreen();
+});
+
+document.addEventListener('fullscreenchange', () => {
+  const inFs = Boolean(document.fullscreenElement);
+  const label = $('fullscreen-btn-label');
+  const btn = $('fullscreen-btn');
+  if (label) label.textContent = inFs ? 'Exit RDP' : 'Fullscreen';
+  if (btn) btn.classList.toggle('active-live', inFs);
+  if (inFs) {
+    if (navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
+      navigator.keyboard
+        .lock(RDP_LOCKED_KEYS)
+        .then(() => {
+          showToast('RDP Fullscreen active — hold Esc to exit (Ctrl+W, Ctrl+Tab & Esc stay inside Tabby)');
+        })
+        .catch(() => {});
+    }
+    focusStream();
+  } else if (navigator.keyboard && typeof navigator.keyboard.unlock === 'function') {
+    try {
+      navigator.keyboard.unlock();
+    } catch {
+      // ignore
+    }
+  }
+});
+
+$('install-app-btn').addEventListener('click', async () => {
+  const promptEvt = state.deferredInstallPrompt;
+  if (!promptEvt) return;
+  state.deferredInstallPrompt = null;
+  try {
+    promptEvt.prompt();
+    const choice = await promptEvt.userChoice;
+    if (choice?.outcome === 'accepted') {
+      $('install-app-btn').classList.add('hidden');
+      showToast('Installing Tabby as a standalone desktop app…');
+    }
+  } catch {
+    // ignore cancelled prompt
   }
 });
 
@@ -1269,11 +1524,48 @@ window.addEventListener('drop', async (e) => {
   if (!state.auth?.authenticated || state.auth?.locked) return;
   if (e.dataTransfer?.files?.length) {
     e.preventDefault();
+    const { nx, ny } = computeNormalizedDropPoint(e.clientX, e.clientY, false);
     try {
-      await uploadAndPushFilesToRemoteClipboard(e.dataTransfer.files);
+      await dropFilesDirectly(e.dataTransfer.files, nx, ny);
     } catch (err) {
       showToast(err.message, 'error');
     }
+  }
+});
+
+// Prevent mouse side buttons (Back/Forward: buttons 3 & 4) on the portal shell from leaving Tabby
+['mousedown', 'mouseup', 'auxclick'].forEach((evt) => {
+  window.addEventListener(
+    evt,
+    (e) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+      }
+    },
+    true
+  );
+});
+
+// Prevent accidental tab close / reload while a live remote workspace session is open
+window.addEventListener('beforeunload', (e) => {
+  if (state.streamActive && state.auth?.authenticated && !state.auth?.locked) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+// Clear unread badges and instantly return keyboard focus to the stream when Alt-Tabbing back to Tabby
+function handleWindowReturn() {
+  updateUnreadBadge(0);
+  if (isWorkspaceInteractive()) {
+    focusStream();
+  }
+}
+
+window.addEventListener('focus', handleWindowReturn);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    handleWindowReturn();
   }
 });
 
@@ -1359,6 +1651,7 @@ function disconnectNotificationEvents() {
     state.notifEventSource.close();
     state.notifEventSource = null;
   }
+  updateUnreadBadge(0);
   $('notif-stack').textContent = '';
 }
 
@@ -1407,6 +1700,7 @@ function showNotificationPopup(evt, autoCopied) {
   const stack = $('notif-stack');
   const card = document.createElement('div');
   card.className = evt.otpCode ? 'notif-card has-otp' : 'notif-card';
+  card.title = `Click to open ${evt.serviceName}`;
 
   const head = document.createElement('div');
   head.className = 'notif-head';
@@ -1416,7 +1710,10 @@ function showNotificationPopup(evt, autoCopied) {
   const closeBtn = document.createElement('button');
   closeBtn.className = 'btn btn-ghost btn-sm';
   closeBtn.textContent = '×';
-  closeBtn.addEventListener('click', () => card.remove());
+  closeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    card.remove();
+  });
   head.append(appEl, closeBtn);
 
   const titleEl = document.createElement('div');
@@ -1441,7 +1738,8 @@ function showNotificationPopup(evt, autoCopied) {
     const copyBtn = document.createElement('button');
     copyBtn.className = 'btn btn-primary btn-sm';
     copyBtn.textContent = autoCopied ? 'Copied!' : 'Copy Code';
-    copyBtn.addEventListener('click', async () => {
+    copyBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
       await copyMfaCodeEverywhere(evt.otpCode);
       copyBtn.textContent = 'Copied!';
       showToast(`Copied MFA code ${evt.otpCode} to Windows & Tabby clipboard`);
@@ -1449,6 +1747,11 @@ function showNotificationPopup(evt, autoCopied) {
     otpBar.append(codeSpan, copyBtn);
     card.appendChild(otpBar);
   }
+
+  card.addEventListener('click', () => {
+    card.remove();
+    void focusRemoteNotification(evt);
+  });
 
   stack.prepend(card);
   // Keep stack compact (max 4 visible popups)
@@ -1468,6 +1771,10 @@ async function handleIncomingNotification(evt) {
     autoCopied = await copyMfaCodeEverywhere(evt.otpCode);
   }
 
+  if (document.hidden || !document.hasFocus()) {
+    updateUnreadBadge(state.unreadCount + 1);
+  }
+
   showNotificationPopup(evt, autoCopied);
 
   // Trigger native Windows 10/11 / Browser OS Notification (works even when Tabby is minimized or in another window!)
@@ -1481,7 +1788,7 @@ async function handleIncomingNotification(evt) {
         : evt.body || '';
       const osNotif = new Notification(osTitle, {
         body: osBody,
-        icon: '/icons/tabby.svg',
+        icon: '/icons/tabby-192.png',
         tag: evt.id,
       });
       osNotif.onclick = async () => {
@@ -1490,6 +1797,7 @@ async function handleIncomingNotification(evt) {
           await copyMfaCodeEverywhere(evt.otpCode);
           showToast(`Copied MFA code ${evt.otpCode}`);
         }
+        await focusRemoteNotification(evt);
         osNotif.close();
       };
     } catch {
@@ -1549,6 +1857,16 @@ async function refreshAlertsHistory() {
 
       const actions = document.createElement('div');
       actions.className = 'file-actions';
+      if (item.serviceId && item.serviceId !== 'unknown') {
+        const openBtn = document.createElement('button');
+        openBtn.className = 'btn btn-secondary btn-sm';
+        openBtn.textContent = 'Open';
+        openBtn.addEventListener('click', () => {
+          $('alerts-modal').classList.add('hidden');
+          void focusRemoteNotification(item);
+        });
+        actions.appendChild(openBtn);
+      }
       if (item.otpCode) {
         const copyBtn = document.createElement('button');
         copyBtn.className = 'btn btn-primary btn-sm';
@@ -1600,8 +1918,31 @@ $('auto-copy-mfa-toggle').addEventListener('change', (e) => {
 });
 $('clear-alerts-btn').addEventListener('click', async () => {
   await apiJson('/api/notifications/clear', { method: 'POST' }).catch(() => {});
+  updateUnreadBadge(0);
   refreshAlertsHistory();
 });
+
+// PWA Standalone Desktop App Registration (Chrome / Edge frameless window + taskbar icon)
+const isStandalonePwa =
+  window.matchMedia?.('(display-mode: standalone)')?.matches || window.navigator?.standalone === true;
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  if (isStandalonePwa) return;
+  state.deferredInstallPrompt = e;
+  $('install-app-btn').classList.remove('hidden');
+});
+
+window.addEventListener('appinstalled', () => {
+  state.deferredInstallPrompt = null;
+  $('install-app-btn').classList.add('hidden');
+});
+
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {
+    // ignore service worker registration error on HTTP/self-signed origins
+  });
+}
 
 // Expose minimal hook for Tabby Desktop (Windows wrapper)
 window.__tabbyPortal = {

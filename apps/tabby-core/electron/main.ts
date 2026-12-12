@@ -106,6 +106,7 @@ if (IS_DOCKER) {
   app.commandLine.appendSwitch('disable-dev-shm-usage');
   app.commandLine.appendSwitch('disable-gpu-sandbox');
   app.commandLine.appendSwitch('disable-smooth-scrolling');
+  app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 }
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
@@ -1094,6 +1095,232 @@ function openPopupWindow(url: string, partition: string): void {
 }
 
 /**
+ * Resolves and strictly validates relative paths inside FILES_DIR (no traversal, no symlinks).
+ */
+function resolveVerifiedSharedFilePaths(relPaths: string[]): string[] {
+  if (!Array.isArray(relPaths) || relPaths.length === 0) return [];
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(FILES_DIR);
+  } catch {
+    return [];
+  }
+  const absPaths: string[] = [];
+  for (const rel of relPaths.slice(0, 25)) {
+    if (typeof rel !== 'string' || rel.includes('\0')) continue;
+    const resolved = path.resolve(FILES_DIR, rel);
+    if (!isPathContainedIn(resolved, FILES_DIR) || !fs.existsSync(resolved)) continue;
+    try {
+      const lstat = fs.lstatSync(resolved);
+      if (!lstat.isFile() || lstat.isSymbolicLink()) continue;
+      const realTarget = fs.realpathSync(resolved);
+      if (isPathContainedIn(realTarget, realRoot)) {
+        absPaths.push(realTarget);
+      }
+    } catch {
+      // ignore inaccessible file
+    }
+  }
+  return absPaths;
+}
+
+/**
+ * Dispatches a genuine, trusted Chromium OS file drag-and-drop sequence (dragEnter -> dragOver -> drop)
+ * via CDP at normalized viewport coordinates (nx, ny) directly onto the active app WebContentsView.
+ * Preserves the strict zero-CDP invariant on Google Sign-In pages (accounts.google.com).
+ */
+async function dispatchNativeFileDrop(relPaths: string[], nx: number, ny: number): Promise<boolean> {
+  if (!IS_DOCKER || !mainWindow || mainWindow.isDestroyed()) return false;
+  const targetServiceId = fullscreenServiceId || activeViewServiceId;
+  if (!targetServiceId) return false;
+  const view = serviceViews.get(targetServiceId);
+  if (!view || view.webContents.isDestroyed()) return false;
+
+  const wc = view.webContents;
+  const liveSvc = workspaceState.services.find((s) => s.id === targetServiceId);
+  const currentUrl = wc.getURL() || liveSvc?.url || '';
+  if (isGoogleAuthUrl(currentUrl)) {
+    return false;
+  }
+
+  const absPaths = resolveVerifiedSharedFilePaths(relPaths);
+  if (absPaths.length === 0) return false;
+
+  const [winWidth, winHeight] = mainWindow.getContentSize();
+  const bounds =
+    fullscreenServiceId === targetServiceId
+      ? { x: 0, y: 0, width: Math.max(1, winWidth), height: Math.max(1, winHeight) }
+      : {
+          x: Math.round(contentBounds.x),
+          y: Math.round(contentBounds.y),
+          width: Math.max(1, Math.round(contentBounds.width)),
+          height: Math.max(1, Math.round(contentBounds.height)),
+        };
+
+  const clampedNx = Number.isFinite(nx) ? Math.max(0, Math.min(1, nx)) : 0.5;
+  const clampedNy = Number.isFinite(ny) ? Math.max(0, Math.min(1, ny)) : 0.5;
+  const rawX = Math.round(clampedNx * winWidth - bounds.x);
+  const rawY = Math.round(clampedNy * winHeight - bounds.y);
+  const padX = Math.min(24, Math.floor(bounds.width / 4));
+  const padY = Math.min(24, Math.floor(bounds.height / 4));
+  const vx = Math.max(padX, Math.min(Math.max(padX, bounds.width - padX), rawX));
+  const vy = Math.max(padY, Math.min(Math.max(padY, bounds.height - padY), rawY));
+
+  try {
+    if (!wc.debugger.isAttached()) {
+      wc.debugger.attach('1.3');
+    }
+    wc.focus();
+    const dragData = {
+      items: [] as Array<{ mimeType: string; data: string }>,
+      files: absPaths,
+      dragOperationsMask: 1, // DRAG_COPY
+    };
+    await wc.debugger.sendCommand('Input.dispatchDragEvent', {
+      type: 'dragEnter',
+      x: vx,
+      y: vy,
+      data: dragData,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    if (wc.isDestroyed() || !wc.debugger.isAttached()) return false;
+    await wc.debugger.sendCommand('Input.dispatchDragEvent', {
+      type: 'dragOver',
+      x: vx,
+      y: vy,
+      data: dragData,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    if (wc.isDestroyed() || !wc.debugger.isAttached()) return false;
+    await wc.debugger.sendCommand('Input.dispatchDragEvent', {
+      type: 'drop',
+      x: vx,
+      y: vy,
+      data: dragData,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function handleRemoteNotificationClick(serviceId: string, notifId?: string): void {
+  const svc = workspaceState.services.find((s) => s.id === serviceId);
+  if (!svc) return;
+  contentVisible = true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('tabby:focus-service', svc.id);
+  }
+  activateService(svc.id);
+  const view = serviceViews.get(svc.id);
+  if (view && !view.webContents.isDestroyed()) {
+    const targetWc = view.webContents;
+    setTimeout(() => {
+      if (targetWc.isDestroyed()) return;
+      targetWc.focus();
+      if (notifId) {
+        targetWc.send('tabby:notification-clicked', notifId);
+      }
+    }, 80);
+  }
+}
+
+let coreEventsAbort: AbortController | null = null;
+let coreEventsRetryTimer: NodeJS.Timeout | null = null;
+
+function stopCoreEventsBridge(): void {
+  if (coreEventsRetryTimer) {
+    clearTimeout(coreEventsRetryTimer);
+    coreEventsRetryTimer = null;
+  }
+  if (coreEventsAbort) {
+    coreEventsAbort.abort();
+    coreEventsAbort = null;
+  }
+}
+
+function startCoreEventsBridge(): void {
+  if (!IS_DOCKER || isQuitting) return;
+  let retryDelayMs = 1500;
+
+  const connect = async (): Promise<void> => {
+    if (isQuitting) return;
+    const token = readInternalToken();
+    if (!token) {
+      coreEventsRetryTimer = setTimeout(() => void connect(), 2000);
+      return;
+    }
+
+    const abort = new AbortController();
+    coreEventsAbort = abort;
+    try {
+      const res = await fetch(`${GATEWAY_INTERNAL_URL}/api/internal/core-events`, {
+        headers: { 'x-tabby-internal-token': token, Accept: 'text/event-stream' },
+        signal: abort.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      retryDelayMs = 1500;
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let currentEvent = '';
+
+      while (!isQuitting) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nlIdx = buffer.indexOf('\n');
+        while (nlIdx !== -1) {
+          const line = buffer.slice(0, nlIdx).replace(/\r$/, '');
+          buffer = buffer.slice(nlIdx + 1);
+          if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            const rawData = line.slice(5).trim();
+            try {
+              const payload = JSON.parse(rawData) as Record<string, unknown>;
+              if (currentEvent === 'drop-files' && Array.isArray(payload.paths)) {
+                void dispatchNativeFileDrop(
+                  payload.paths as string[],
+                  typeof payload.nx === 'number' ? payload.nx : 0.5,
+                  typeof payload.ny === 'number' ? payload.ny : 0.5
+                );
+              } else if (currentEvent === 'focus-notification' && typeof payload.serviceId === 'string') {
+                handleRemoteNotificationClick(
+                  payload.serviceId,
+                  typeof payload.notifId === 'string' ? payload.notifId : undefined
+                );
+              }
+            } catch {
+              // ignore malformed SSE payload
+            }
+          } else if (line === '') {
+            currentEvent = '';
+          }
+          nlIdx = buffer.indexOf('\n');
+        }
+      }
+    } catch {
+      // Gateway restarting or shutting down; reconnect with bounded backoff
+    } finally {
+      if (coreEventsAbort === abort) {
+        coreEventsAbort = null;
+      }
+      if (!isQuitting) {
+        const delay = retryDelayMs;
+        retryDelayMs = Math.min(10_000, Math.round(retryDelayMs * 1.5));
+        coreEventsRetryTimer = setTimeout(() => void connect(), delay);
+      }
+    }
+  };
+
+  void connect();
+}
+
+/**
  * Intercepts <input type="file"> dialogs inside Docker via Chromium DevTools Protocol
  * so clicking Attach/Upload in WhatsApp, Telegram, Discord, Gmail, or SMS opens the
  * user's OWN computer's File Explorer instead of a Linux VM dialog.
@@ -1184,25 +1411,7 @@ function attachRemoteFilePicker(wc: Electron.WebContents, initialService: Servic
       const data = (await res.json()) as { cancelled?: boolean; paths?: string[] };
       if (data.cancelled || !Array.isArray(data.paths) || data.paths.length === 0) return;
 
-      // Strict containment + symlink check: only inject verified real files inside FILES_DIR
-      const realRoot = fs.realpathSync(FILES_DIR);
-      const absPaths: string[] = [];
-      for (const rel of data.paths) {
-        if (typeof rel !== 'string' || rel.includes('\0')) continue;
-        const resolved = path.resolve(FILES_DIR, rel);
-        if (!isPathContainedIn(resolved, FILES_DIR) || !fs.existsSync(resolved)) continue;
-        try {
-          const lstat = fs.lstatSync(resolved);
-          if (!lstat.isFile() || lstat.isSymbolicLink()) continue;
-          const realTarget = fs.realpathSync(resolved);
-          if (isPathContainedIn(realTarget, realRoot)) {
-            absPaths.push(realTarget);
-          }
-        } catch {
-          // ignore inaccessible file
-        }
-      }
-
+      const absPaths = resolveVerifiedSharedFilePaths(data.paths);
       if (absPaths.length > 0 && !wc.isDestroyed() && wc.debugger.isAttached()) {
         await wc.debugger.sendCommand('DOM.setFileInputFiles', {
           files: absPaths,
@@ -2355,6 +2564,7 @@ ipcMain.on(
         ...(token ? { 'x-tabby-internal-token': token } : {}),
       },
       body: JSON.stringify({
+        notifId,
         serviceId: svc.id,
         serviceName: svc.name,
         title,
@@ -3667,6 +3877,7 @@ app.on('before-quit', (event) => {
   activeOsNotificationByTag.clear();
   if (IS_DOCKER) {
     fs.unwatchFile(WORKSPACE_FILE);
+    stopCoreEventsBridge();
   }
 
   flushDeferredWorkspaceSave();
@@ -3690,6 +3901,9 @@ app.on('will-quit', () => {
 app.whenReady().then(async () => {
   await createMainWindow();
   startSyncAndWatchers();
+  if (IS_DOCKER) {
+    startCoreEventsBridge();
+  }
 
   // Periodically flush SQLite cookie & storage buffers so crashes or sudden reboots never lose logins
   sessionFlushTimer = setInterval(() => {

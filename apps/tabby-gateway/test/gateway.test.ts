@@ -324,7 +324,17 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
 
     const manifestRes = await fetch(`${started.baseUrl}/manifest.json`);
     assert.equal(manifestRes.status, 200);
-    assert.equal((await manifestRes.json()).short_name, 'Tabby');
+    const manifestJson = (await manifestRes.json()) as { short_name: string; icons: Array<{ sizes: string; type: string }> };
+    assert.equal(manifestJson.short_name, 'Tabby');
+    assert.ok(manifestJson.icons.some((i) => i.sizes === '192x192' && i.type === 'image/png'));
+    assert.ok(manifestJson.icons.some((i) => i.sizes === '512x512' && i.type === 'image/png'));
+
+    const swRes = await fetch(`${started.baseUrl}/sw.js`);
+    assert.equal(swRes.status, 200);
+    const icon192 = Buffer.from(await (await fetch(`${started.baseUrl}/icons/tabby-192.png`)).arrayBuffer());
+    assert.deepEqual([...icon192.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], 'tabby-192.png must be a valid PNG');
+    const icon512 = Buffer.from(await (await fetch(`${started.baseUrl}/icons/tabby-512.png`)).arrayBuffer());
+    assert.deepEqual([...icon512.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], 'tabby-512.png must be a valid PNG');
 
     // Integrity check: every $('id') referenced in app.js MUST exist in index.html
     const appJsRes = await fetch(`${started.baseUrl}/app.js`);
@@ -332,12 +342,15 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     const appJsSrc = await appJsRes.text();
     const indexHtml = await (await fetch(`${started.baseUrl}/`)).text();
     assert.ok(indexHtml.includes('id="stream-frame"'));
+    assert.ok(indexHtml.includes('autoplay'), 'stream iframe must allow autoplay');
+    assert.ok(indexHtml.includes('speaker-selection'), 'stream iframe must allow speaker-selection');
+    assert.ok(indexHtml.includes('keyboard-lock'), 'stream iframe must allow keyboard-lock for RDP fullscreen');
     const referencedIds = [...new Set([...appJsSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))];
     const missingIds = referencedIds.filter((id) => !indexHtml.includes(`id="${id}"`));
     assert.deepEqual(missingIds, [], `app.js references missing HTML element IDs: ${missingIds.join(', ')}`);
   });
 
-  it('guards Selkies /stream/* HTTP & WebSocket proxy with auth, CSWSH/CSRF Origin checks, POST body forwarding, loopback Origin normalization, and lock teardown', async () => {
+  it('guards Selkies /stream/* HTTP & WebSocket proxy with auth, CSWSH/CSRF Origin checks, POST body forwarding, loopback Origin normalization, AudioWorklet CSP, and lock teardown', async () => {
     let seenCookieHeader: string | undefined;
     let seenWsOrigin: string | undefined;
     let seenPostBody = '';
@@ -381,11 +394,15 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
       });
       const cookie = extractCookie(setupRes);
 
-      // Authenticated HTTP /stream/ proxied with SAMEORIGIN framing and stripped Cookie
+      // Authenticated HTTP /stream/ proxied with SAMEORIGIN framing, AudioWorklet data: CSP, and stripped Cookie
       const streamRes = await fetch(`${started.baseUrl}/stream/`, { headers: { Cookie: cookie } });
       assert.equal(streamRes.status, 200);
       assert.equal(streamRes.headers.get('x-frame-options'), 'SAMEORIGIN');
-      assert.ok((streamRes.headers.get('content-security-policy') || '').includes("frame-ancestors 'self'"));
+      const streamCsp = streamRes.headers.get('content-security-policy') || '';
+      assert.ok(streamCsp.includes("frame-ancestors 'self'"));
+      assert.match(streamCsp, /script-src[^;]*\bdata:/, 'STREAM_CSP script-src must allow data: for Selkies AudioWorklet.addModule');
+      assert.match(streamCsp, /worker-src[^;]*\bdata:/, 'STREAM_CSP worker-src must allow data: for Selkies audio worker fallback');
+      assert.match(streamCsp, /media-src[^;]*\bdata:/, 'STREAM_CSP media-src must allow data:');
       assert.equal(seenCookieHeader, undefined, 'Tabby session cookie must never leak to internal Selkies');
       assert.ok((await streamRes.text()).includes('Selkies OK'));
 
@@ -1096,5 +1113,144 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     ]);
     gw = null;
     assert.equal(closedOnTime, true, 'gateway.close() must not hang when SSE clients are connected');
+  });
+
+  it('guards /api/internal/core-events, relays direct file drops & notification clicks via CoreBridge, and enforces Docker audio pipeline config', async () => {
+    const started = await startTestGateway({ authMode: 'hybrid' });
+    gw = started.gw;
+    dir = started.dir;
+
+    // External caller without internal token MUST be denied access to /api/internal/core-events
+    assert.equal((await fetch(`${started.baseUrl}/api/internal/core-events`)).status, 403);
+
+    // Unauthenticated callers cannot invoke /api/files/drop or /api/notifications/click
+    assert.equal(
+      (
+        await fetch(`${started.baseUrl}/api/files/drop`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: ['Uploads/test.txt'], nx: 0.5, ny: 0.5 }),
+        })
+      ).status,
+      401
+    );
+    assert.equal(
+      (
+        await fetch(`${started.baseUrl}/api/notifications/click`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ serviceId: 'svc-telegram' }),
+        })
+      ).status,
+      401
+    );
+
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+    });
+    assert.equal(setupRes.status, 200);
+    const cookie = extractCookie(setupRes);
+    const internalToken = started.gw.auth.getInternalToken();
+
+    // Path traversal on /api/files/drop MUST be rejected (400)
+    const traversalDrop = await fetch(`${started.baseUrl}/api/files/drop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({ paths: ['../../etc/passwd'], nx: 0.5, ny: 0.5 }),
+    });
+    assert.equal(traversalDrop.status, 400);
+
+    // Open internal core-events SSE stream simulating Docker tabby-core
+    const coreAbort = new AbortController();
+    const coreSse = await fetch(`${started.baseUrl}/api/internal/core-events`, {
+      headers: { 'x-tabby-internal-token': internalToken },
+      signal: coreAbort.signal,
+    });
+    assert.equal(coreSse.status, 200);
+    const reader = coreSse.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Upload a real file and dispatch a coordinate-accurate native drop
+    const form = new FormData();
+    form.append('files', new Blob(['demo-video-bytes'], { type: 'video/mp4' }), 'clip.mp4');
+    const upRes = await fetch(`${started.baseUrl}/api/files/upload?folder=Uploads`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: started.baseUrl },
+      body: form,
+    });
+    assert.equal(upRes.status, 201);
+    const { files: uploaded } = (await upRes.json()) as { files: Array<{ path: string }> };
+
+    const dropRes = await fetch(`${started.baseUrl}/api/files/drop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({ paths: [uploaded[0].path], nx: 0.42, ny: 1.5 }),
+    });
+    assert.equal(dropRes.status, 200);
+    const dropJson = (await dropRes.json()) as { ok: boolean; dispatched: boolean; count: number };
+    assert.equal(dropJson.ok, true);
+    assert.equal(dropJson.dispatched, true);
+    assert.equal(dropJson.count, 1);
+
+    // Emit notification with notifId and click it from the browser
+    const emitRes = await fetch(`${started.baseUrl}/api/notifications/emit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-tabby-internal-token': internalToken },
+      body: JSON.stringify({
+        notifId: 'tg-msg-42',
+        serviceId: 'svc-telegram',
+        serviceName: 'Telegram',
+        title: 'Alex',
+        body: 'Check this video',
+      }),
+    });
+    assert.equal(emitRes.status, 201);
+
+    const clickRes = await fetch(`${started.baseUrl}/api/notifications/click`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({ serviceId: 'svc-telegram', notifId: 'tg-msg-42' }),
+    });
+    assert.equal(clickRes.status, 200);
+    assert.equal(((await clickRes.json()) as { dispatched: boolean }).dispatched, true);
+
+    // Read both SSE events from /api/internal/core-events
+    let sseBuf = '';
+    let dropEvt: { paths: string[]; nx: number; ny: number } | null = null;
+    let focusEvt: { serviceId: string; notifId?: string } | null = null;
+    while (!dropEvt || !focusEvt) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuf += decoder.decode(value, { stream: true });
+      const dropMatch = sseBuf.match(/event: drop-files\ndata: (.+)\n/);
+      if (dropMatch) dropEvt = JSON.parse(dropMatch[1]);
+      const focusMatch = sseBuf.match(/event: focus-notification\ndata: (.+)\n/);
+      if (focusMatch) focusEvt = JSON.parse(focusMatch[1]);
+    }
+    assert.deepEqual(dropEvt?.paths, [uploaded[0].path]);
+    assert.equal(dropEvt?.nx, 0.42);
+    assert.equal(dropEvt?.ny, 1, 'Out-of-range ny coordinate must clamp to [0, 1]');
+    assert.deepEqual(focusEvt, { serviceId: 'svc-telegram', notifId: 'tg-msg-42' });
+    coreAbort.abort();
+
+    // Docker audio pipeline static invariants: PulseAudio pre-creates `output` + `module-rescue-streams`
+    const repoRoot = path.resolve(process.cwd(), '..', '..');
+    const pulsePa = fs.readFileSync(path.join(repoRoot, 'docker', 'pulse-default.pa'), 'utf8');
+    assert.ok(pulsePa.includes('sink_name=output'), 'pulse-default.pa must pre-create the output sink');
+    assert.ok(pulsePa.includes('module-rescue-streams'), 'pulse-default.pa must load module-rescue-streams');
+    assert.ok(pulsePa.includes('set-default-sink output'), 'pulse-default.pa must set output as default sink');
+
+    const supervisordConf = fs.readFileSync(path.join(repoRoot, 'docker', 'supervisord.conf'), 'utf8');
+    assert.ok(supervisordConf.includes('-F /app/docker/pulse-default.pa'));
+
+    const startSelkies = fs.readFileSync(path.join(repoRoot, 'docker', 'start-selkies.sh'), 'utf8');
+    assert.ok(startSelkies.includes('--audio-enabled=true'));
+    assert.ok(startSelkies.includes('--audio-device-name=output.monitor'));
+    assert.ok(startSelkies.includes('--microphone-enabled=true'));
+
+    const startCore = fs.readFileSync(path.join(repoRoot, 'docker', 'start-tabby-core.sh'), 'utf8');
+    assert.ok(startCore.includes('/tmp/pulse/native'), 'start-tabby-core.sh must wait for PulseAudio socket');
   });
 });

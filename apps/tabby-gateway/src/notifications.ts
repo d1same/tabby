@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 
 export interface IncomingNotificationEvent {
   id: string;
+  notifId?: string;
   serviceId: string;
   serviceName: string;
   title: string;
@@ -52,6 +53,7 @@ export class NotificationHub extends EventEmitter {
   private readonly recent: IncomingNotificationEvent[] = [];
 
   public publish(input: {
+    notifId?: string;
     serviceId?: string;
     serviceName?: string;
     title?: string;
@@ -60,6 +62,7 @@ export class NotificationHub extends EventEmitter {
   }): IncomingNotificationEvent {
     const title = String(input.title || '').slice(0, 180);
     const body = String(input.body || '').slice(0, 500);
+    const notifId = typeof input.notifId === 'string' && input.notifId.trim() ? input.notifId.trim().slice(0, 64) : undefined;
     const otpCode =
       typeof input.otpCode === 'string' && /^\d{4,8}$/.test(input.otpCode)
         ? input.otpCode
@@ -67,6 +70,7 @@ export class NotificationHub extends EventEmitter {
 
     const event: IncomingNotificationEvent = {
       id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      ...(notifId ? { notifId } : {}),
       serviceId: String(input.serviceId || 'unknown').slice(0, 80),
       serviceName: String(input.serviceName || 'Tabby').slice(0, 80),
       title: title || String(input.serviceName || 'New Message'),

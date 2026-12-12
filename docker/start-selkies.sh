@@ -21,12 +21,13 @@ xset s noblank 2>/dev/null || true
 xset -dpms 2>/dev/null || true
 
 # Briefly wait for PulseAudio socket so Selkies initializes audio/mic cleanly
-for _ in $(seq 1 20); do
+for _ in $(seq 1 25); do
   if [ -S /tmp/pulse/native ]; then
     break
   fi
   sleep 0.2
 done
+pactl set-default-sink output 2>/dev/null || true
 
 # Preset initial RandR viewport from the 8192x4096 virtual Xvfb canvas;
 # Selkies dynamic resize automatically adapts to the browser window on connect.
@@ -102,7 +103,13 @@ exec /usr/bin/selkies \
   --use-css-scaling=false \
   --congestion-control=true \
   --backpressure-queue-size="${BACKPRESSURE}" \
+  --audio-enabled=true \
+  --audio-on-start=true \
+  --audio-device-name=output.monitor \
+  --audio-bitrate=128000 \
   --audio-frame-duration-ms=10 \
+  --microphone-enabled=true \
+  --microphone-on-start=false \
   --enable-resize=true \
   --enable-cursors=true \
   --enable-clipboard=true \

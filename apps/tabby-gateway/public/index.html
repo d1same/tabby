@@ -7,6 +7,7 @@
     <meta name="theme-color" content="#0c0f14" />
     <title>Tabby — Personal Workspace</title>
     <link rel="icon" type="image/svg+xml" href="/icons/tabby.svg" />
+    <link rel="apple-touch-icon" href="/icons/tabby-192.png" />
     <link rel="manifest" href="/manifest.json" crossorigin="use-credentials" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
@@ -82,7 +83,7 @@
         id="stream-frame"
         class="stream-frame"
         title="Tabby Workspace"
-        allow="clipboard-read; clipboard-write; microphone; camera; fullscreen; autoplay; display-capture"
+        allow="clipboard-read; clipboard-write; microphone; camera; fullscreen; autoplay; display-capture; speaker-selection; keyboard-lock"
       ></iframe>
 
       <div id="connect-banner" class="connect-banner hidden">
@@ -97,16 +98,22 @@
 
     <!-- Floating Auto-Hide Utility Pill (slides 100% off-screen until top notch is hovered) -->
     <div id="dock-anchor" class="portal-dock-anchor hidden">
-      <div class="dock-notch" title="Hover for Tabby controls (Files, Clipboard, Alerts, Lock, Security)"></div>
+      <div class="dock-notch" title="Hover for Tabby controls (Files, Sound, Mic, Clipboard, Alerts, RDP Fullscreen, Lock)"></div>
       <nav id="portal-dock" class="portal-dock tucked" aria-label="Workspace controls">
         <span id="status-dot" class="status-dot connecting" title="Connection status"></span>
         <button id="dock-pin-btn" class="dock-btn" title="Pin or auto-hide toolbar">
           <span id="dock-user-label">Tabby</span>
         </button>
         <div class="dock-divider"></div>
-        <button id="open-vault-btn" class="dock-btn highlight" title="Open File Vault &amp; Quick Share">
+        <button id="open-vault-btn" class="dock-btn highlight" title="Open File Vault &amp; Quick Share (Ctrl+Shift+U)">
           <span>Files</span>
           <span class="dock-label">Vault</span>
+        </button>
+        <button id="audio-toggle-btn" class="dock-btn active-live" title="Toggle workspace sound (unmutes & unlocks audio)">
+          <span id="audio-btn-label">Sound On</span>
+        </button>
+        <button id="mic-toggle-btn" class="dock-btn" title="Toggle microphone forwarding for calls &amp; voice messages">
+          <span id="mic-btn-label">Mic Off</span>
         </button>
         <button id="open-clipboard-btn" class="dock-btn" title="Sync clipboard with remote workspace">
           <span>Clipboard</span>
@@ -114,8 +121,11 @@
         <button id="open-alerts-btn" class="dock-btn" title="Windows notifications &amp; recent SMS/MFA codes">
           <span id="alerts-btn-label">Alerts</span>
         </button>
-        <button id="fullscreen-btn" class="dock-btn" title="Toggle fullscreen">
-          <span class="dock-label">Fullscreen</span>
+        <button id="fullscreen-btn" class="dock-btn" title="RDP Fullscreen &amp; Keyboard Lock (keeps Ctrl+W, Ctrl+Tab, Alt+Tab inside Tabby)">
+          <span id="fullscreen-btn-label" class="dock-label">Fullscreen</span>
+        </button>
+        <button id="install-app-btn" class="dock-btn highlight hidden" title="Install Tabby as a standalone frameless desktop app window">
+          <span>Install App</span>
         </button>
         <div class="dock-divider"></div>
         <button id="lock-btn" class="dock-btn" title="Lock workspace (Ctrl+Shift+L)">
@@ -127,10 +137,20 @@
       </nav>
     </div>
 
-    <!-- Global Drag-and-Drop Overlay -->
+    <!-- See-Through Direct Drag-and-Drop Target Frame (keeps apps clearly visible underneath your cursor) -->
     <div id="drop-overlay" class="drop-overlay hidden">
-      <h2>Drop files to send to Tabby</h2>
-      <p>Files save straight into Shared Files — ready to attach in WhatsApp, Telegram, Discord, SMS or Gmail.</p>
+      <div class="drop-pill">
+        <strong>Drop directly into your app</strong>
+        <span>Release over any chat, email, or upload box to attach immediately</span>
+      </div>
+    </div>
+
+    <!-- Compact Direct-Drop Upload Progress Pill -->
+    <div id="drop-progress-pill" class="drop-progress-pill hidden" aria-live="polite">
+      <div id="drop-progress-label" class="drop-progress-label">Uploading…</div>
+      <div class="picker-progress-track">
+        <div id="drop-progress-bar" class="picker-progress-bar"></div>
+      </div>
     </div>
 
     <!-- File Vault Drawer -->

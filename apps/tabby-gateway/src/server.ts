@@ -11,6 +11,7 @@ import type { ServiceInstance, TabbyWorkspaceState, UserRole, VaultFileItem, Wor
 import { AuthManager } from './auth.js';
 import { X11ClipboardBridge, MAX_CLIPBOARD_IMAGE_BYTES } from './clipboard.js';
 import { loadGatewayConfig, type GatewayConfig } from './config.js';
+import { CoreBridge, type CoreBridgeEvent } from './coreBridge.js';
 import { FileVaultManager } from './files.js';
 import { FilePickerHub } from './filePicker.js';
 import { NotificationHub, type IncomingNotificationEvent } from './notifications.js';
@@ -31,6 +32,7 @@ export interface GatewayInstance {
   shares: ShareManager;
   notifications: NotificationHub;
   filePicker: FilePickerHub;
+  coreBridge: CoreBridge;
   close: () => Promise<void>;
 }
 
@@ -85,6 +87,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
   const shares = new ShareManager(config.configDir);
   const notifications = new NotificationHub();
   const filePicker = new FilePickerHub();
+  const coreBridge = new CoreBridge();
   const clipboardBridge = new X11ClipboardBridge(process.env.DISPLAY || ':1');
 
   const app = express();
@@ -1029,15 +1032,84 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       res.status(403).json({ error: 'Internal relay only' });
       return;
     }
-    const { serviceId, serviceName, title, body, otpCode } = (req.body ?? {}) as {
+    const { notifId, serviceId, serviceName, title, body, otpCode } = (req.body ?? {}) as {
+      notifId?: string;
       serviceId?: string;
       serviceName?: string;
       title?: string;
       body?: string;
       otpCode?: string | null;
     };
-    const event = notifications.publish({ serviceId, serviceName, title, body, otpCode });
+    const event = notifications.publish({ notifId, serviceId, serviceName, title, body, otpCode });
     res.status(201).json({ ok: true, id: event.id, hasOtp: Boolean(event.otpCode) });
+  });
+
+  // Focus the originating app & chat inside Docker tabby-core when a user clicks a browser OS notification
+  app.post('/api/notifications/click', requireAuth, (req, res) => {
+    const { serviceId, notifId } = (req.body ?? {}) as { serviceId?: string; notifId?: string };
+    const cleanServiceId = typeof serviceId === 'string' ? serviceId.trim().slice(0, 80) : '';
+    if (!cleanServiceId) {
+      res.status(400).json({ error: 'Missing serviceId' });
+      return;
+    }
+    const cleanNotifId = typeof notifId === 'string' && notifId.trim() ? notifId.trim().slice(0, 64) : undefined;
+    const dispatched = coreBridge.dispatchFocusNotification({
+      serviceId: cleanServiceId,
+      ...(cleanNotifId ? { notifId: cleanNotifId } : {}),
+    });
+    res.json({ ok: true, dispatched });
+  });
+
+  // Direct native drag-and-drop injection: browser uploads dropped files then requests CDP drop at normalized (nx, ny)
+  app.post('/api/files/drop', requireAuth, (req, res) => {
+    const { paths, nx, ny } = (req.body ?? {}) as { paths?: string[]; nx?: number; ny?: number };
+    if (!Array.isArray(paths) || paths.length === 0 || paths.length > 25) {
+      res.status(400).json({ error: 'Provide between 1 and 25 valid uploaded file paths' });
+      return;
+    }
+    const normX = typeof nx === 'number' && Number.isFinite(nx) ? Math.max(0, Math.min(1, nx)) : 0.5;
+    const normY = typeof ny === 'number' && Number.isFinite(ny) ? Math.max(0, Math.min(1, ny)) : 0.5;
+    try {
+      const verifiedRelPaths: string[] = [];
+      for (const rel of paths) {
+        if (typeof rel !== 'string') throw new Error('Invalid path');
+        const info = files.getFileInfo(rel);
+        if (!info) throw new Error('Uploaded file not found');
+        verifiedRelPaths.push(info.item.path);
+      }
+      const dispatched = coreBridge.dispatchDropFiles({ paths: verifiedRelPaths, nx: normX, ny: normY });
+      res.json({ ok: true, dispatched, count: verifiedRelPaths.length });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid file paths' });
+    }
+  });
+
+  // Strictly internal loopback-only SSE stream consumed by tabby-core inside Docker for instant native drop & focus events
+  app.get('/api/internal/core-events', (req, res) => {
+    if (!auth.isInternalRequest(req)) {
+      res.status(403).json({ error: 'Internal loopback token required' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    activeSseResponses.add(res);
+    res.write(': connected\n\n');
+
+    const unsub = coreBridge.subscribe((evt: CoreBridgeEvent) => {
+      res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt.data)}\n\n`);
+    });
+    const heartbeat = setInterval(() => {
+      res.write(': heartbeat\n\n');
+    }, 25_000);
+
+    req.on('close', () => {
+      activeSseResponses.delete(res);
+      clearInterval(heartbeat);
+      unsub();
+    });
   });
 
   app.get('/api/notifications/recent', requireAuth, (_req, res) => {
@@ -1186,6 +1258,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
 
   const close = async () => {
     filePicker.closeAll();
+    coreBridge.closeAll();
     for (const sseRes of activeSseResponses) {
       try {
         sseRes.end();
@@ -1203,5 +1276,5 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
     await serverClosed;
   };
 
-  return { app, server, config, auth, files, shares, notifications, filePicker, close };
+  return { app, server, config, auth, files, shares, notifications, filePicker, coreBridge, close };
 }

@@ -1,0 +1,10 @@
+# Headless PulseAudio configuration for Tabby + Selkies pcmflux audio pipeline.
+# Pre-creates the `output` null sink that Selkies monitors (`output.monitor`) and
+# loads `module-rescue-streams` so Chromium/Electron audio streams never drop or
+# remain stuck on `auto_null` when Selkies connects or adds a virtual microphone.
+load-module module-native-protocol-unix auth-anonymous=1 socket=/tmp/pulse/native
+load-module module-null-sink sink_name=output sink_properties=device.description=Tabby_Audio_Output rate=48000 channels=2
+load-module module-rescue-streams
+load-module module-always-sink
+set-default-sink output
+set-default-source output.monitor
