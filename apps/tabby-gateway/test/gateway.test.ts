@@ -777,7 +777,7 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     });
     assert.equal(badIconPut.status, 400);
 
-    // Valid workspace with PNG icon syncs and persists cleanly
+    // Valid workspace with PNG icon, custom tenant partition, and badgeTag syncs and persists cleanly
     const validPng = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')}`;
     const validPut = await fetch(`${started.baseUrl}/api/workspace`, {
       method: 'PUT',
@@ -789,7 +789,10 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
       body: JSON.stringify({
         workspace: {
           version: 1,
-          workspaces: [{ id: 'all', name: 'All', icon: 'grid', order: 0 }],
+          workspaces: [
+            { id: 'all', name: 'All', icon: 'grid', order: 0 },
+            { id: 'ws-clients', name: 'Clients', icon: 'folder', order: 1 },
+          ],
           services: [
             {
               id: 'svc-unraid',
@@ -809,6 +812,24 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
               order: 0,
               createdAt: new Date().toISOString(),
             },
+            {
+              id: 'svc-m365-acme',
+              presetId: 'microsoft-365',
+              name: 'Acme O365',
+              url: 'https://outlook.office.com/mail/',
+              category: 'mail-calendar',
+              workspaceIds: ['all', 'ws-clients'],
+              accentColor: '#38BDF8',
+              badgeTag: ' ac! ',
+              iconKey: 'microsoft-365',
+              sessionPartition: 'persist:group-tenant-acme',
+              muted: false,
+              notificationsEnabled: true,
+              pinned: true,
+              zoomFactor: 1,
+              order: 1,
+              createdAt: new Date().toISOString(),
+            },
           ],
           activeWorkspaceId: 'all',
           activeServiceId: 'svc-unraid',
@@ -824,9 +845,17 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
       headers: { Authorization: `Bearer ${pairData.token}` },
     });
     assert.equal(getRes.status, 200);
-    const synced = (await getRes.json()) as { workspace: { services: Array<{ name: string; customIconUrl?: string }> } };
+    const synced = (await getRes.json()) as {
+      workspace: {
+        workspaces: Array<{ id: string; name: string }>;
+        services: Array<{ name: string; customIconUrl?: string; badgeTag?: string; sessionPartition: string }>;
+      };
+    };
     assert.equal(synced.workspace.services[0].name, 'Unraid');
     assert.equal(synced.workspace.services[0].customIconUrl, validPng);
+    assert.equal(synced.workspace.services[1].badgeTag, 'AC');
+    assert.equal(synced.workspace.services[1].sessionPartition, 'persist:group-tenant-acme');
+    assert.equal(synced.workspace.workspaces.some((w) => w.id === 'ws-clients'), true);
 
     // Changing user password MUST immediately revoke the sync token
     const pwRes = await fetch(`${started.baseUrl}/api/auth/credentials`, {

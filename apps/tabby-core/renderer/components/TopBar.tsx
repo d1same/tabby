@@ -19,6 +19,56 @@ interface Props {
   onOpenVault: () => void;
 }
 
+function detectSuiteKind(service: ServiceInstance): 'm365' | 'm365-admin' | 'google' | 'google-admin' | null {
+  try {
+    const host = new URL(service.url).hostname.toLowerCase();
+    if (
+      host === 'admin.cloud.microsoft' ||
+      host === 'admin.microsoft.com' ||
+      host === 'admin.exchange.microsoft.com' ||
+      host === 'entra.microsoft.com' ||
+      host === 'security.microsoft.com' ||
+      host === 'purview.microsoft.com' ||
+      host === 'intune.microsoft.com' ||
+      service.presetId === 'microsoft-365-admin'
+    ) {
+      return 'm365-admin';
+    }
+    if (
+      host === 'office.com' ||
+      host.endsWith('.office.com') ||
+      host === 'office365.com' ||
+      host.endsWith('.office365.com') ||
+      host === 'microsoft365.com' ||
+      host.endsWith('.microsoft365.com') ||
+      host === 'cloud.microsoft' ||
+      host.endsWith('.cloud.microsoft') ||
+      host === 'sharepoint.com' ||
+      host.endsWith('.sharepoint.com') ||
+      host === 'teams.microsoft.com' ||
+      host === 'outlook.live.com' ||
+      service.presetId === 'microsoft-365'
+    ) {
+      return 'm365';
+    }
+    if (host === 'admin.google.com' || service.presetId === 'google-admin') {
+      return 'google-admin';
+    }
+    if (
+      host === 'google.com' ||
+      host.endsWith('.google.com') ||
+      service.sessionPartition === 'persist:group-google' ||
+      service.sessionPartition.startsWith('persist:group-google-') ||
+      service.sessionPartition.startsWith('persist:group-google_')
+    ) {
+      return 'google';
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditService, onOpenVault }) => {
   const [urlValue, setUrlValue] = useState(service?.url ?? '');
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -47,6 +97,7 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
   const sessionLabel = service.sessionPartition.startsWith('persist:group-')
     ? `Shared: ${service.sessionPartition.replace('persist:group-', '')}`
     : 'Isolated Session';
+  const suiteKind = detectSuiteKind(service);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,11 +143,74 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
           aria-label="Current URL"
         />
         <span className="session-pill" title="Services in the same shared group stay logged in together">
-          {sessionLabel}
+          {service.badgeTag ? `${service.badgeTag} · ${sessionLabel}` : sessionLabel}
         </span>
       </form>
 
       <div className="topbar-right">
+        {(suiteKind === 'm365' || suiteKind === 'm365-admin') && (
+          <>
+            {suiteKind === 'm365' ? (
+              <button
+                className="topbar-chip suite-chip"
+                onClick={() => onAction('open-popup', 'https://admin.cloud.microsoft/')}
+                title={`Open Microsoft 365 Admin Center in ${service.name}'s isolated session`}
+              >
+                M365 Admin
+              </button>
+            ) : (
+              <button
+                className="topbar-chip suite-chip"
+                onClick={() => onAction('open-popup', 'https://outlook.office.com/mail/')}
+                title={`Open Outlook Webmail in ${service.name}'s isolated session`}
+              >
+                Mail
+              </button>
+            )}
+            <button
+              className="topbar-chip suite-chip"
+              onClick={() => onAction('open-popup', 'https://admin.exchange.microsoft.com/')}
+              title={`Open Exchange Admin Center in ${service.name}'s isolated session`}
+            >
+              Exchange
+            </button>
+            <button
+              className="topbar-chip suite-chip"
+              onClick={() => onAction('open-popup', 'https://entra.microsoft.com/')}
+              title={`Open Microsoft Entra ID in ${service.name}'s isolated session`}
+            >
+              Entra
+            </button>
+          </>
+        )}
+        {(suiteKind === 'google' || suiteKind === 'google-admin') && (
+          <>
+            {suiteKind === 'google' ? (
+              <button
+                className="topbar-chip suite-chip"
+                onClick={() => onAction('open-popup', 'https://admin.google.com/')}
+                title={`Open Google Admin Console in ${service.name}'s isolated session`}
+              >
+                Google Admin
+              </button>
+            ) : (
+              <button
+                className="topbar-chip suite-chip"
+                onClick={() => onAction('open-popup', 'https://mail.google.com/')}
+                title={`Open Gmail in ${service.name}'s isolated session`}
+              >
+                Gmail
+              </button>
+            )}
+            <button
+              className="topbar-chip suite-chip"
+              onClick={() => onAction('open-popup', 'https://drive.google.com/')}
+              title={`Open Google Drive in ${service.name}'s isolated session`}
+            >
+              Drive
+            </button>
+          </>
+        )}
         <button
           className="icon-btn"
           onClick={() => onAction('zoom', Number(((service.zoomFactor || 1) - 0.1).toFixed(2)))}

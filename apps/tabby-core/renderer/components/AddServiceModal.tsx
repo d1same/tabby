@@ -5,13 +5,36 @@ import { CloseIcon, GlobeIcon, PlusIcon, RefreshIcon } from './UiIcons';
 
 interface Props {
   workspaces: Workspace[];
+  services: ServiceInstance[];
   editingService: ServiceInstance | null;
   onClose: () => void;
   onSave: (service: ServiceInstance) => Promise<void> | void;
   onDelete?: (serviceId: string) => void;
 }
 
-const KNOWN_SESSION_GROUPS = new Set(['google', 'microsoft', 'proton', 'personal', 'work', 'isolated']);
+const BUILTIN_SESSION_GROUPS = new Set(['google', 'microsoft', 'proton', 'personal', 'work', 'isolated', '__new__']);
+
+function slugifyProfileName(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
+
+function sanitizeBadgeTagInput(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3);
+}
+
+function getBadgeTextColor(hex: string): string {
+  const clean = hex.replace('#', '');
+  if (!/^[0-9a-f]{6}$/i.test(clean)) return '#ffffff';
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.62 ? '#0b0f17' : '#ffffff';
+}
 
 const CATEGORY_TABS: Array<{ id: 'all' | ServiceCategory; label: string }> = [
   { id: 'all', label: 'All' },
@@ -49,6 +72,7 @@ function isValidHttpUrlInput(raw: string): boolean {
 
 export const AddServiceModal: React.FC<Props> = ({
   workspaces,
+  services,
   editingService,
   onClose,
   onSave,
@@ -61,6 +85,7 @@ export const AddServiceModal: React.FC<Props> = ({
 
   const [presetId, setPresetId] = useState(editingService?.presetId ?? 'custom');
   const [name, setName] = useState(editingService?.name ?? '');
+  const [badgeTag, setBadgeTag] = useState(editingService?.badgeTag ?? '');
   const [url, setUrl] = useState(editingService?.url ?? 'https://');
   const [accentColor, setAccentColor] = useState(editingService?.accentColor ?? '#F59E0B');
   const [iconKey, setIconKey] = useState(editingService?.iconKey ?? 'globe');
@@ -80,6 +105,23 @@ export const AddServiceModal: React.FC<Props> = ({
       : 'isolated'
     : 'isolated';
   const [sessionMode, setSessionMode] = useState(initialSessionMode);
+  const [customProfileName, setCustomProfileName] = useState('');
+
+  const existingCustomProfiles = useMemo(() => {
+    const discovered = new Set<string>();
+    for (const svc of services) {
+      if (svc.sessionPartition.startsWith('persist:group-')) {
+        const slug = svc.sessionPartition.replace('persist:group-', '');
+        if (slug && !BUILTIN_SESSION_GROUPS.has(slug)) {
+          discovered.add(slug);
+        }
+      }
+    }
+    if (sessionMode && !BUILTIN_SESSION_GROUPS.has(sessionMode)) {
+      discovered.add(sessionMode);
+    }
+    return Array.from(discovered).sort();
+  }, [services, sessionMode]);
 
   const previewSeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -168,13 +210,20 @@ export const AddServiceModal: React.FC<Props> = ({
     lastFetchedUrlRef.current = '';
     setPresetId(preset.id);
     setName(preset.id === 'custom' ? '' : preset.name);
+    setBadgeTag('');
     setUrl(preset.url);
     setAccentColor(preset.accentColor);
     setIconKey(preset.iconKey);
     setCustomIconUrl(undefined);
     setIconHint(null);
     setCategory(preset.category);
-    setSessionMode(preset.defaultSessionGroup ?? 'isolated');
+    setCustomProfileName('');
+    // If the user already has a Gmail / Outlook account in the default shared group, default the new one to Isolated
+    // so adding a 2nd/3rd/7th email account never collides with the first account's login cookies!
+    const alreadyHasMailPreset =
+      (preset.id === 'gmail' || preset.id === 'outlook') &&
+      services.some((s) => s.presetId === preset.id && s.sessionPartition === `persist:group-${preset.defaultSessionGroup}`);
+    setSessionMode(alreadyHasMailPreset ? 'isolated' : (preset.defaultSessionGroup ?? 'isolated'));
     const ws =
       preset.category === 'messaging'
         ? ['all', 'chats']
@@ -183,7 +232,7 @@ export const AddServiceModal: React.FC<Props> = ({
           : preset.category === 'social'
             ? ['all', 'social']
             : ['all', 'home'];
-    setSelectedWorkspaces(ws);
+    setSelectedWorkspaces(ws.filter((id) => id === 'all' || workspaces.some((w) => w.id === id)));
     setStep('form');
   };
 
@@ -194,6 +243,7 @@ export const AddServiceModal: React.FC<Props> = ({
     const normalized = raw ? (/^https?:\/\//i.test(raw) ? raw : `https://${raw}`) : 'https://';
     setPresetId('custom');
     setName(raw ? guessNameFromUrl(normalized) : '');
+    setBadgeTag('');
     setUrl(normalized);
     setAccentColor('#F59E0B');
     setIconKey('globe');
@@ -201,7 +251,8 @@ export const AddServiceModal: React.FC<Props> = ({
     setIconHint(null);
     setCategory('custom');
     setSessionMode('isolated');
-    setSelectedWorkspaces(['all', 'home']);
+    setCustomProfileName('');
+    setSelectedWorkspaces(['all', ...(workspaces.some((w) => w.id === 'home') ? ['home'] : [])]);
     setStep('form');
     if (raw) {
       void fetchPreviewIcon(normalized, true);
@@ -228,10 +279,21 @@ export const AddServiceModal: React.FC<Props> = ({
       setFormError('URL must be a valid http:// or https:// web address.');
       return;
     }
+
+    let resolvedGroupSlug = sessionMode;
+    if (sessionMode === '__new__') {
+      resolvedGroupSlug = slugifyProfileName(customProfileName);
+      if (!resolvedGroupSlug) {
+        setFormError('Enter a short custom profile name (letters, numbers, hyphens — e.g. tenant-acme).');
+        return;
+      }
+    }
+
     const id = editingService?.id ?? `svc-${presetId}-${Date.now().toString(36)}`;
     const sessionPartition =
-      sessionMode === 'isolated' ? `persist:service-${id}` : `persist:group-${sessionMode}`;
+      resolvedGroupSlug === 'isolated' ? `persist:service-${id}` : `persist:group-${resolvedGroupSlug}`;
     const fallbackName = guessNameFromUrl(normalizedUrl) || 'Website';
+    const cleanBadgeTag = sanitizeBadgeTagInput(badgeTag);
 
     const instance: ServiceInstance = {
       id,
@@ -241,6 +303,7 @@ export const AddServiceModal: React.FC<Props> = ({
       category,
       workspaceIds: Array.from(new Set(['all', ...selectedWorkspaces])),
       accentColor,
+      badgeTag: cleanBadgeTag || undefined,
       iconKey,
       customIconUrl,
       sessionPartition,
@@ -305,7 +368,7 @@ export const AddServiceModal: React.FC<Props> = ({
                   className="search-input"
                   style={{ marginBottom: 0, flex: 1 }}
                   autoFocus
-                  placeholder="Filter popular apps (WhatsApp, Discord, Unraid, Notion, Netflix…)"
+                  placeholder="Filter popular apps (Microsoft 365, Gmail, M365 Admin, WhatsApp, Discord…)"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                 />
@@ -351,13 +414,24 @@ export const AddServiceModal: React.FC<Props> = ({
                     name={name || guessNameFromUrl(url)}
                     size={36}
                   />
+                  {badgeTag && (
+                    <span
+                      className="service-tag-badge preview"
+                      style={{
+                        backgroundColor: accentColor,
+                        color: getBadgeTextColor(accentColor),
+                      }}
+                    >
+                      {badgeTag}
+                    </span>
+                  )}
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 13.5, fontWeight: 650 }}>
                     {name.trim() || guessNameFromUrl(url) || 'Website Icon'}
                   </div>
                   <div className="form-hint" style={{ marginTop: 2 }}>
-                    {iconHint || 'Automatically picks up the site favicon — or click Fetch Icon anytime.'}
+                    {iconHint || 'Automatically picks up the site favicon — or pick a color & short badge tag.'}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
                     {ACCENT_SWATCHES.map((swatch) => (
@@ -398,7 +472,7 @@ export const AddServiceModal: React.FC<Props> = ({
                 </div>
               </div>
 
-              <div className="form-grid-2">
+              <div className="form-grid-name-tag">
                 <div className="form-field">
                   <label htmlFor="svc-name">Display Name</label>
                   <input
@@ -406,45 +480,83 @@ export const AddServiceModal: React.FC<Props> = ({
                     required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="e.g., Home Assistant, Work Gmail, Unraid"
+                    placeholder="e.g., Acme O365, Work Gmail, Personal Mail"
                   />
                 </div>
                 <div className="form-field">
-                  <label htmlFor="svc-url">Website URL</label>
+                  <label htmlFor="svc-badge-tag">Sidebar Tag (optional)</label>
                   <input
-                    id="svc-url"
-                    required
-                    value={url}
-                    onChange={(e) => {
-                      const nextUrl = e.target.value;
-                      setUrl(nextUrl);
-                      if (formError) setFormError(null);
-                      if (!editingService && presetId === 'custom' && !name.trim()) {
-                        const guessed = guessNameFromUrl(nextUrl);
-                        if (guessed) setName(guessed);
-                      }
-                    }}
-                    placeholder="https://ha.yourdomain.com or https://..."
+                    id="svc-badge-tag"
+                    maxLength={3}
+                    value={badgeTag}
+                    onChange={(e) => setBadgeTag(sanitizeBadgeTagInput(e.target.value))}
+                    placeholder="AC"
+                    style={{ textTransform: 'uppercase', fontFamily: 'var(--font-mono)', fontWeight: 700 }}
                   />
                 </div>
               </div>
 
               <div className="form-field">
-                <label htmlFor="svc-session">Login Session Profile</label>
+                <label htmlFor="svc-url">Website URL</label>
+                <input
+                  id="svc-url"
+                  required
+                  value={url}
+                  onChange={(e) => {
+                    const nextUrl = e.target.value;
+                    setUrl(nextUrl);
+                    if (formError) setFormError(null);
+                    if (!editingService && presetId === 'custom' && !name.trim()) {
+                      const guessed = guessNameFromUrl(nextUrl);
+                      if (guessed) setName(guessed);
+                    }
+                  }}
+                  placeholder="https://outlook.office.com/mail/ or https://..."
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="svc-session">Login Session Profile (Cookie Isolation)</label>
                 <select id="svc-session" value={sessionMode} onChange={(e) => setSessionMode(e.target.value)}>
-                  <option value="google">Shared: Google (Gmail, Calendar, Android SMS, YouTube, Gemini, Drive)</option>
-                  <option value="microsoft">Shared: Microsoft (Outlook, Teams, OneDrive)</option>
+                  <option value="isolated">Isolated Account (separate cookies — best for separate Gmail / O365)</option>
+                  <option value="google">Shared: Google (primary Gmail, Calendar, SMS, YouTube, Drive)</option>
+                  <option value="microsoft">Shared: Microsoft (primary Outlook, Teams, OneDrive)</option>
                   <option value="proton">Shared: Proton (Proton Mail, Drive, Calendar)</option>
                   <option value="personal">Shared: Personal (share cookies across personal sites)</option>
                   <option value="work">Shared: Work (keep work accounts grouped together)</option>
-                  {!KNOWN_SESSION_GROUPS.has(sessionMode) && (
-                    <option value={sessionMode}>Shared: {sessionMode}</option>
-                  )}
-                  <option value="isolated">Isolated Account (separate cookies — ideal for 2nd account)</option>
+                  {existingCustomProfiles.map((slug) => (
+                    <option key={slug} value={slug}>
+                      Shared Tenant: {slug}
+                    </option>
+                  ))}
+                  <option value="__new__">+ Create Custom Named Profile (e.g. tenant-acme, google-work)…</option>
                 </select>
-                <p className="form-hint">
-                  Apps in the same Shared profile automatically reuse your sign-in so you only log in once.
-                </p>
+                {sessionMode === '__new__' && (
+                  <div style={{ marginTop: 8 }}>
+                    <input
+                      id="svc-custom-profile"
+                      value={customProfileName}
+                      onChange={(e) => {
+                        setCustomProfileName(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder="e.g. tenant-acme, client-northstar, google-work"
+                      autoFocus
+                    />
+                    <p className="form-hint">
+                      Partition ID:{' '}
+                      <code>
+                        persist:group-{slugifyProfileName(customProfileName) || 'your-profile-name'}
+                      </code>{' '}
+                      — any other app (like M365 Admin or Google Drive) assigned to this profile shares the exact same login!
+                    </p>
+                  </div>
+                )}
+                {sessionMode !== '__new__' && (
+                  <p className="form-hint">
+                    Use <strong>Isolated Account</strong> for each separate email account (right-click its icon anytime to open its own M365 Admin or Google Admin), or create a <strong>Custom Named Profile</strong> to link Mail + Admin + Teams icons for the same tenant.
+                  </p>
+                )}
               </div>
 
               <div className="form-field">

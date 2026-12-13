@@ -38,6 +38,8 @@ import {
   isAllowedWebUrl,
   isGoogleAuthUrl,
   isGoogleSessionPartition,
+  isGoogleSuiteUrl,
+  isMicrosoft365Url,
   isPathContainedIn,
   isPrivateLanHost,
   isProtectedFromAutoSleep,
@@ -47,7 +49,9 @@ import {
   isValidSessionPartition,
   isVaultService,
   matchKnownBrandIconKey,
+  sanitizeBadgeTag,
   scoreFaviconCandidate,
+  shouldUseNativeGoogleUa,
 } from './securityPolicy';
 import {
   GITHUB_RELEASES_BASE,
@@ -133,8 +137,9 @@ function buildChromeUserAgent(): string {
 
 const CHROME_UA = buildChromeUserAgent();
 
-function getUserAgentForPartition(partition: string): string {
-  return isGoogleSessionPartition(partition) ? NATIVE_ELECTRON_UA : CHROME_UA;
+function getUserAgentForPartition(partition: string, serviceUrl?: string): string {
+  const services = typeof workspaceState !== 'undefined' ? workspaceState.services : undefined;
+  return shouldUseNativeGoogleUa(partition, serviceUrl, services) ? NATIVE_ELECTRON_UA : CHROME_UA;
 }
 
 function createStarterState(): TabbyWorkspaceState {
@@ -342,9 +347,11 @@ function sanitizeIncomingService(svc: ServiceInstance): ServiceInstance | null {
   if (!isValidSessionPartition(svc.sessionPartition)) return null;
   const customIconUrl =
     svc.customIconUrl && isSafeCustomIconUrl(svc.customIconUrl) ? svc.customIconUrl : undefined;
+  const badgeTag = sanitizeBadgeTag(svc.badgeTag);
   return {
     ...svc,
     customIconUrl,
+    ...(badgeTag ? { badgeTag } : { badgeTag: undefined }),
     zoomFactor: Number.isFinite(Number(svc.zoomFactor)) ? Math.min(2, Math.max(0.5, Number(svc.zoomFactor))) : 1,
   };
 }
@@ -500,13 +507,12 @@ function uniqueDownloadPath(fileName: string): string {
   return path.join(DOWNLOADS_DIR, candidate);
 }
 
-function configurePartitionSession(partition: string): Electron.Session {
+function configurePartitionSession(partition: string, serviceUrl?: string): Electron.Session {
   const ses = session.fromPartition(partition);
+  // Keep Electron's native untouched UA on Google sessions/accounts; use clean Chrome UA on other sessions.
+  ses.setUserAgent(getUserAgentForPartition(partition, serviceUrl));
   if (configuredPartitions.has(partition)) return ses;
   configuredPartitions.add(partition);
-
-  // Keep Electron's native untouched UA on Google sessions; use clean Chrome UA on other sessions.
-  ses.setUserAgent(getUserAgentForPartition(partition));
 
   // Optional "Keep Session Cookies Across Restarts": promotes session-only cookies to 30-day persistent cookies
   // while strictly preserving Secure/HttpOnly/SameSite/HostOnly invariants and excluding password vaults.
@@ -998,7 +1004,7 @@ async function discoverAndPersistServiceIcon(
 
 let fullscreenServiceId: string | null = null;
 
-function openExternalLink(url: string, partition: string): void {
+function openExternalLink(url: string, partition: string, accountLabel?: string): void {
   if (isSafeExternalProtocol(url)) {
     if (!IS_DOCKER) {
       void shell.openExternal(url).catch(() => {});
@@ -1010,15 +1016,17 @@ function openExternalLink(url: string, partition: string): void {
     void shell.openExternal(url).catch(() => {});
     return;
   }
-  openPopupWindow(url, partition);
+  openPopupWindow(url, partition, accountLabel);
 }
 
-function openPopupWindow(url: string, partition: string): void {
+function openPopupWindow(url: string, partition: string, accountLabel?: string): void {
   if (!isAllowedWebUrl(url)) return;
-  configurePartitionSession(partition);
+  configurePartitionSession(partition, url);
+  const initialTitle = accountLabel ? `${accountLabel} — Tabby` : 'Tabby';
   const popup = new BrowserWindow({
-    width: 1080,
-    height: 780,
+    width: 1120,
+    height: 800,
+    title: initialTitle,
     backgroundColor: '#0c0f14',
     autoHideMenuBar: true,
     icon: getWindowIconPath(),
@@ -1032,17 +1040,88 @@ function openPopupWindow(url: string, partition: string): void {
     },
   });
   const pwc = popup.webContents;
-  pwc.setUserAgent(getUserAgentForPartition(partition));
+  pwc.setUserAgent(getUserAgentForPartition(partition, url));
+  if (accountLabel) {
+    pwc.on('page-title-updated', (event, pageTitle) => {
+      event.preventDefault();
+      if (!popup.isDestroyed()) {
+        popup.setTitle(pageTitle ? `${accountLabel} · ${pageTitle}` : initialTitle);
+      }
+    });
+  }
   pwc.on('will-navigate', (event, targetUrl) => {
     if (!isAllowedWebUrl(targetUrl)) {
       event.preventDefault();
     }
   });
-  pwc.setWindowOpenHandler(({ url: childUrl }) => {
-    if (isAllowedWebUrl(childUrl)) {
-      pwc.loadURL(childUrl).catch(() => {});
+  pwc.setWindowOpenHandler(({ url: childUrl, disposition, features }) => {
+    const isBlankPopup = childUrl === 'about:blank' || childUrl === '';
+    if (!isBlankPopup && isSafeExternalProtocol(childUrl)) {
+      openExternalLink(childUrl, partition, accountLabel);
+      return { action: 'deny' };
     }
+    if (!isBlankPopup && !isAllowedWebUrl(childUrl)) {
+      return { action: 'deny' };
+    }
+    const isExplicitPopup =
+      isBlankPopup ||
+      disposition === 'new-window' ||
+      /width=|height=|popup/i.test(features || '');
+    const isInTenantTab =
+      !isBlankPopup &&
+      !isExplicitPopup &&
+      isSameAppOrOrigin(childUrl, url, partition);
+    const looksLikeOAuth =
+      !isInTenantTab &&
+      (isExplicitPopup ||
+        /\/oauth|\/authorize|accounts\.google\.com|\/gsi\/|login\.microsoftonline\.com|appleid\.apple\.com/i.test(
+          childUrl
+        ));
+    if (looksLikeOAuth) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 560,
+          height: 700,
+          center: true,
+          parent: popup,
+          autoHideMenuBar: true,
+          backgroundColor: '#0c0f14',
+          icon: getWindowIconPath(),
+          webPreferences: {
+            partition,
+            preload: path.join(__dirname, 'servicePreload.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        },
+      };
+    }
+    if (isSameAppOrOrigin(childUrl, url, partition)) {
+      if (disposition === 'foreground-tab' || disposition === 'background-tab') {
+        openPopupWindow(childUrl, partition, accountLabel);
+      } else {
+        pwc.loadURL(childUrl).catch(() => {});
+      }
+      return { action: 'deny' };
+    }
+    openExternalLink(childUrl, partition, accountLabel);
     return { action: 'deny' };
+  });
+  pwc.on('did-create-window', (childWin) => {
+    childWin.webContents.setUserAgent(getUserAgentForPartition(partition, url));
+    childWin.webContents.on('will-navigate', (event, targetUrl) => {
+      if (targetUrl !== 'about:blank' && !isAllowedWebUrl(targetUrl)) {
+        event.preventDefault();
+      }
+    });
+    childWin.webContents.setWindowOpenHandler(({ url: nestedUrl }) => {
+      if (isAllowedWebUrl(nestedUrl)) {
+        childWin.webContents.loadURL(nestedUrl).catch(() => {});
+      }
+      return { action: 'deny' };
+    });
   });
   pwc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
@@ -1478,7 +1557,7 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
   const serviceId = initialService.id;
   const getLiveService = () => workspaceState.services.find((s) => s.id === serviceId) ?? initialService;
 
-  configurePartitionSession(initialService.sessionPartition);
+  configurePartitionSession(initialService.sessionPartition, initialService.url);
 
   const view = new WebContentsView({
     webPreferences: {
@@ -1494,7 +1573,7 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
 
   view.setBackgroundColor('#0c0f14');
   const wc = view.webContents;
-  wc.setUserAgent(getUserAgentForPartition(initialService.sessionPartition));
+  wc.setUserAgent(getUserAgentForPartition(initialService.sessionPartition, initialService.url));
   wc.setAudioMuted(initialService.muted);
   wc.setZoomFactor(initialService.zoomFactor || 1);
   attachRemoteFilePicker(wc, initialService);
@@ -1525,30 +1604,41 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
   // Smart link routing:
   // - OAuth / about:blank popups stay in an Electron child popup so window.opener sign-in works seamlessly.
   // - Safe mailto:/tel: links hand off to the OS on desktop.
-  // - Same-origin / same-app links (e.g. Gmail print/preview, Google Docs in shared Google partition) stay in Tabby.
-  // - External links from WhatsApp, Telegram, Discord, Gmail, SMS NEVER hijack your chat tab — they open in
+  // - Same-origin / same-suite links (e.g. Gmail ↔ Google Admin/Drive, M365 Mail ↔ M365 Admin/Exchange/Entra/Teams)
+  //   stay locked inside THAT account's isolated Tabby session!
+  // - External links from WhatsApp, Telegram, Discord, Gmail, Outlook NEVER hijack your tab — they open in
   //   your Default Browser (or a standalone Tabby Popup window if configured / in Docker).
   wc.setWindowOpenHandler(({ url, disposition, features }) => {
     const svc = getLiveService();
     const isBlankPopup = url === 'about:blank' || url === '';
     if (!isBlankPopup && isSafeExternalProtocol(url)) {
-      openExternalLink(url, svc.sessionPartition);
+      openExternalLink(url, svc.sessionPartition, svc.name);
       return { action: 'deny' };
     }
     if (!isBlankPopup && !isAllowedWebUrl(url)) {
       return { action: 'deny' };
     }
 
+    const isExplicitPopup =
+      isBlankPopup ||
+      disposition === 'new-window' ||
+      /width=|height=|popup/i.test(features || '');
+
     const isSameGoogleFlow =
       !isBlankPopup &&
-      isGoogleSessionPartition(svc.sessionPartition) &&
-      (isGoogleAuthUrl(url) || /(^|\.)google\.com$/i.test(new URL(url).hostname));
+      shouldUseNativeGoogleUa(svc.sessionPartition, svc.url, workspaceState.services) &&
+      (isGoogleAuthUrl(url) || isGoogleSuiteUrl(url));
+
+    const isSameM365TabFlow =
+      !isBlankPopup &&
+      !isExplicitPopup &&
+      isMicrosoft365Url(svc.url) &&
+      isMicrosoft365Url(url);
 
     const looksLikeThirdPartyOAuthPopup =
       !isSameGoogleFlow &&
-      (isBlankPopup ||
-        disposition === 'new-window' ||
-        /width=|height=|popup/i.test(features || '') ||
+      !isSameM365TabFlow &&
+      (isExplicitPopup ||
         /\/oauth|\/authorize|accounts\.google\.com|\/gsi\/|login\.microsoftonline\.com|appleid\.apple\.com/i.test(url));
 
     if (looksLikeThirdPartyOAuthPopup) {
@@ -1574,11 +1664,12 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
       };
     }
 
-    // Same-app / same-origin links (e.g. Gmail attachments/print, Google Drive docs, Discord sub-views)
+    // Same-app / same-suite links (e.g. Gmail ↔ Google Admin/Drive, M365 ↔ Admin/Exchange/Entra/Teams, Discord sub-views)
     if (isSameAppOrOrigin(url, svc.url, svc.sessionPartition)) {
-      // If a site explicitly opens a new tab inside the same app (like Gmail opening a Google Doc), open in a Tabby popup so we don't lose Gmail
+      // If a site explicitly opens a new tab inside the same suite (like Outlook opening M365 Admin or Gmail opening Drive),
+      // open in a clearly account-labeled Tabby popup locked to this exact session so we never lose your inbox
       if (disposition === 'foreground-tab' || disposition === 'background-tab') {
-        openPopupWindow(url, svc.sessionPartition);
+        openPopupWindow(url, svc.sessionPartition, svc.name);
       } else {
         wc.loadURL(url).catch(() => {});
       }
@@ -1586,13 +1677,13 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
     }
 
     // External link clicked in chat/email/SMS: open in Default Browser (or Tabby Popup) — NEVER hijack the chat tab!
-    openExternalLink(url, svc.sessionPartition);
+    openExternalLink(url, svc.sessionPartition, svc.name);
     return { action: 'deny' };
   });
 
   wc.on('did-create-window', (childWin) => {
     const svc = getLiveService();
-    childWin.webContents.setUserAgent(getUserAgentForPartition(svc.sessionPartition));
+    childWin.webContents.setUserAgent(getUserAgentForPartition(svc.sessionPartition, svc.url));
     childWin.webContents.on('will-navigate', (event, targetUrl) => {
       if (targetUrl !== 'about:blank' && !isAllowedWebUrl(targetUrl)) {
         event.preventDefault();
@@ -2594,6 +2685,7 @@ ipcMain.handle('tabby:save-state', (event, nextState: TabbyWorkspaceState) => {
     if (svc.customIconUrl !== undefined && svc.customIconUrl !== '' && !isSafeCustomIconUrl(svc.customIconUrl)) {
       throw new Error('Invalid custom icon URL');
     }
+    svc.badgeTag = sanitizeBadgeTag(svc.badgeTag);
   }
   saveWorkspaceState(nextState);
   return { ok: true };
@@ -2620,6 +2712,7 @@ ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
   ) {
     throw new Error('Invalid custom icon URL');
   }
+  updated.badgeTag = sanitizeBadgeTag(updated.badgeTag);
   const idx = workspaceState.services.findIndex((s) => s.id === updated.id);
   const previous = idx >= 0 ? workspaceState.services[idx] : null;
   const urlChanged = Boolean(previous && previous.url !== updated.url);
@@ -2689,6 +2782,14 @@ ipcMain.handle(
     if (action === 'hibernate') {
       destroyServiceView(serviceId);
       return { ok: true };
+    }
+
+    if (action === 'open-popup') {
+      if (typeof payload === 'string' && isAllowedWebUrl(payload)) {
+        openPopupWindow(payload, svc.sessionPartition, svc.name);
+        return { ok: true };
+      }
+      return { ok: false };
     }
 
     const hadView = serviceViews.has(serviceId);
@@ -2797,10 +2898,84 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
     ? `Shared (${svc.sessionPartition.replace('persist:group-', '')})`
     : 'Isolated Session';
   const zoomPct = Math.round((svc.zoomFactor || 1) * 100);
+  const suiteMenuItems: Electron.MenuItemConstructorOptions[] = [];
+
+  if (isMicrosoft365Url(svc.url) || svc.presetId === 'microsoft-365' || svc.presetId === 'microsoft-365-admin') {
+    suiteMenuItems.push({
+      label: 'Microsoft 365 Admin & Suite (This Account)',
+      submenu: [
+        {
+          label: 'Microsoft 365 Admin Center',
+          click: () => openPopupWindow('https://admin.cloud.microsoft/', svc.sessionPartition, svc.name),
+        },
+        {
+          label: 'Exchange Admin Center',
+          click: () => openPopupWindow('https://admin.exchange.microsoft.com/', svc.sessionPartition, svc.name),
+        },
+        {
+          label: 'Microsoft Entra ID (Azure AD)',
+          click: () => openPopupWindow('https://entra.microsoft.com/', svc.sessionPartition, svc.name),
+        },
+        {
+          label: 'Microsoft Defender (Security)',
+          click: () => openPopupWindow('https://security.microsoft.com/', svc.sessionPartition, svc.name),
+        },
+        {
+          label: 'Microsoft Purview (Compliance)',
+          click: () => openPopupWindow('https://purview.microsoft.com/', svc.sessionPartition, svc.name),
+        },
+        {
+          label: 'Microsoft Intune',
+          click: () => openPopupWindow('https://intune.microsoft.com/', svc.sessionPartition, svc.name),
+        },
+        { type: 'separator' },
+        {
+          label: 'Outlook Webmail',
+          click: () => openPopupWindow('https://outlook.office.com/mail/', svc.sessionPartition, svc.name),
+        },
+        {
+          label: 'Microsoft Teams',
+          click: () => openPopupWindow('https://teams.microsoft.com/', svc.sessionPartition, svc.name),
+        },
+        {
+          label: 'Microsoft 365 Apps Home',
+          click: () => openPopupWindow('https://m365.cloud.microsoft/', svc.sessionPartition, svc.name),
+        },
+      ],
+    });
+  } else if (
+    isGoogleSuiteUrl(svc.url) ||
+    isGoogleSessionPartition(svc.sessionPartition) ||
+    svc.presetId === 'google-admin'
+  ) {
+    suiteMenuItems.push({
+      label: 'Google Admin & Suite (This Account)',
+      submenu: [
+        {
+          label: 'Google Admin Console',
+          click: () => openPopupWindow('https://admin.google.com/', svc.sessionPartition, svc.name),
+        },
+        { type: 'separator' },
+        {
+          label: 'Gmail',
+          click: () => openPopupWindow('https://mail.google.com/', svc.sessionPartition, svc.name),
+        },
+        {
+          label: 'Google Drive',
+          click: () => openPopupWindow('https://drive.google.com/', svc.sessionPartition, svc.name),
+        },
+        {
+          label: 'Google Calendar',
+          click: () => openPopupWindow('https://calendar.google.com/', svc.sessionPartition, svc.name),
+        },
+      ],
+    });
+  }
 
   const menu = Menu.buildFromTemplate([
-    { label: `${svc.name}  •  ${sessionTag}`, enabled: false },
+    { label: `${svc.name}${svc.badgeTag ? ` [${svc.badgeTag}]` : ''}  •  ${sessionTag}`, enabled: false },
     { type: 'separator' },
+    ...(suiteMenuItems.length > 0 ? [...suiteMenuItems, { type: 'separator' as const }] : []),
     {
       label: 'Reload',
       accelerator: 'CmdOrCtrl+R',

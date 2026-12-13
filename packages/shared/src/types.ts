@@ -36,7 +36,9 @@ export interface ServiceInstance {
   accentColor: string;
   iconKey: string;
   customIconUrl?: string;
-  /** Partition key: "group:<name>" for shared login or "service:<id>" for isolated session */
+  /** Optional 1-3 character badge overlaid on the sidebar icon to distinguish multiple accounts (e.g., "AC", "PR", "WK") */
+  badgeTag?: string;
+  /** Partition key: "persist:group-<name>" for shared login or "persist:service-<id>" for isolated session */
   sessionPartition: string;
   muted: boolean;
   notificationsEnabled: boolean;

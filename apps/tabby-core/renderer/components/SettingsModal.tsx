@@ -57,10 +57,53 @@ export const SettingsModal: React.FC<Props> = ({
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(syncStatus.lastError);
+  const [newWorkspaceName, setNewWorkspaceName] = useState('');
 
   useEffect(() => {
     setSyncError(syncStatus.lastError);
   }, [syncStatus.lastError]);
+
+  const handleAddWorkspace = (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = newWorkspaceName.trim().slice(0, 24);
+    if (!label) return;
+    if (state.workspaces.length >= 16) {
+      onToast('Maximum of 16 workspaces reached');
+      return;
+    }
+    const baseSlug = label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    let id = `ws-${baseSlug || Date.now().toString(36)}`;
+    let suffix = 2;
+    while (state.workspaces.some((w) => w.id === id)) {
+      id = `ws-${baseSlug || 'custom'}-${suffix++}`;
+    }
+    const maxOrder = state.workspaces.reduce((max, w) => Math.max(max, w.order), 0);
+    const nextWorkspaces = [...state.workspaces, { id, name: label, icon: 'folder', order: maxOrder + 1 }];
+    onUpdateState({ ...state, workspaces: nextWorkspaces });
+    setNewWorkspaceName('');
+    onToast(`Added "${label}" workspace`);
+  };
+
+  const handleRemoveWorkspace = (wsId: string, wsName: string) => {
+    if (wsId === 'all') return;
+    const nextWorkspaces = state.workspaces.filter((w) => w.id !== wsId);
+    const nextServices = state.services.map((svc) => ({
+      ...svc,
+      workspaceIds: svc.workspaceIds.filter((id) => id !== wsId),
+    }));
+    const nextActiveWs = state.activeWorkspaceId === wsId ? 'all' : state.activeWorkspaceId;
+    onUpdateState({
+      ...state,
+      workspaces: nextWorkspaces,
+      services: nextServices,
+      activeWorkspaceId: nextActiveWs,
+    });
+    onToast(`Removed "${wsName}" workspace`);
+  };
 
   const handleToggleStartOnLogin = async () => {
     const next = !state.startOnLogin;
@@ -422,6 +465,54 @@ export const SettingsModal: React.FC<Props> = ({
                   />
                   <span className="toggle-track" />
                 </label>
+              </div>
+
+              <div className="settings-divider" />
+
+              <div className="workspace-manager-card">
+                <div>
+                  <div className="setting-title">Workspaces</div>
+                  <div className="setting-desc">
+                    Group your apps and email accounts into custom sidebar views (e.g. Clients, Personal, Office 365).
+                  </div>
+                </div>
+                <div className="workspace-chip-list">
+                  {[...state.workspaces]
+                    .sort((a, b) => a.order - b.order)
+                    .map((ws) => (
+                      <span key={ws.id} className="workspace-manage-chip">
+                        <span>{ws.name}</span>
+                        {ws.id !== 'all' && (
+                          <button
+                            type="button"
+                            className="workspace-chip-del"
+                            onClick={() => handleRemoveWorkspace(ws.id, ws.name)}
+                            title={`Remove ${ws.name} workspace`}
+                            aria-label={`Remove ${ws.name} workspace`}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </span>
+                    ))}
+                </div>
+                <form className="workspace-add-form" onSubmit={handleAddWorkspace}>
+                  <input
+                    className="workspace-add-input"
+                    value={newWorkspaceName}
+                    onChange={(e) => setNewWorkspaceName(e.target.value)}
+                    maxLength={24}
+                    placeholder="New workspace name (e.g. Clients, Admin, Personal)…"
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-secondary"
+                    disabled={!newWorkspaceName.trim()}
+                    style={{ height: 34, padding: '0 12px', whiteSpace: 'nowrap' }}
+                  >
+                    + Add Workspace
+                  </button>
+                </form>
               </div>
 
               <div className="settings-divider" />

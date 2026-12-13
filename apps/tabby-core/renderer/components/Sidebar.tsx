@@ -44,6 +44,16 @@ function formatPartitionLabel(partition: string): string | null {
   return null;
 }
 
+function getBadgeTextColor(hex: string | undefined): string {
+  const clean = (hex || '').replace('#', '');
+  if (!/^[0-9a-f]{6}$/i.test(clean)) return '#ffffff';
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.62 ? '#0b0f17' : '#ffffff';
+}
+
 export const Sidebar: React.FC<Props> = ({
   workspaces,
   activeWorkspaceId,
@@ -116,6 +126,7 @@ export const Sidebar: React.FC<Props> = ({
           const isActive = activeServiceId === svc.id;
           const groupLabel = formatPartitionLabel(svc.sessionPartition);
           const shortcutHint = idx < 9 ? ` (Ctrl+${idx + 1})` : '';
+          const tagHint = svc.badgeTag ? ` [${svc.badgeTag}]` : '';
           const isDragOver = dragOverId === svc.id && draggingId !== svc.id;
           return (
             <button
@@ -153,7 +164,7 @@ export const Sidebar: React.FC<Props> = ({
                 e.preventDefault();
                 onServiceContextMenu(svc.id);
               }}
-              title={`${svc.name}${shortcutHint}${groupLabel ? ` · ${groupLabel}` : ''} — Right-click for options, drag to reorder`}
+              title={`${svc.name}${tagHint}${shortcutHint}${groupLabel ? ` · ${groupLabel}` : ' · Isolated'} — Right-click for Admin & options, drag to reorder`}
             >
               <span className="service-icon-wrap">
                 <ServiceIcon
@@ -164,7 +175,19 @@ export const Sidebar: React.FC<Props> = ({
                   name={svc.name}
                   size={collapsed ? 28 : 22}
                 />
-                {!collapsed && rt?.loaded && <span className="loaded-dot" title="Running in background" />}
+                {svc.badgeTag ? (
+                  <span
+                    className="service-tag-badge"
+                    style={{
+                      backgroundColor: svc.accentColor || '#38BDF8',
+                      color: getBadgeTextColor(svc.accentColor || '#38BDF8'),
+                    }}
+                  >
+                    {svc.badgeTag}
+                  </span>
+                ) : (
+                  !collapsed && rt?.loaded && <span className="loaded-dot" title="Running in background" />
+                )}
               </span>
               <span className="service-label">
                 {svc.name}

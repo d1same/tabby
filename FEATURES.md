@@ -8,8 +8,10 @@
 - **Files:** `apps/tabby-core/renderer/components/Sidebar.tsx`, `apps/tabby-core/renderer/styles/app.css`, `apps/tabby-core/renderer/App.tsx`, `apps/tabby-core/renderer/components/QuickSwitcher.tsx`, `apps/tabby-core/renderer/components/TopBar.tsx`
 - **Features:**
   - Compact 56px icon-only rail (default) and expanded sidebar toggle, Dark & Light themes.
-  - Workspace filter pills (`All Apps`, `Chats`, `Mail & Cal`, `Social`, `Home & Sites`).
-  - Drag-and-drop sidebar app reordering; right-click app context menu (Reload, Hard Reload, Fix Stuck App, Reset Login, Zoom, Mute, Sleep, Refresh Icon, Edit, Remove).
+  - Workspace filter pills (`All Apps`, `Chats`, `Mail & Cal`, `Social`, `Home & Sites`, plus user-created custom Workspaces managed in **Settings → General → Workspaces**).
+  - Color-coded 1–3 character **Sidebar Badge Tags** (`badgeTag`) overlaid on icons in both collapsed and expanded sidebar modes + searchable in `Ctrl+K` Quick Switcher.
+  - Drag-and-drop sidebar app reordering; right-click app context menu (1-click **Microsoft 365 Admin & Suite** / **Google Admin & Suite** launchers per isolated account, Reload, Hard Reload, Fix Stuck App, Reset Login, Zoom, Mute, Sleep, Refresh Icon, Edit, Remove).
+  - Optional Top Bar (`Ctrl+Shift+B`) includes 1-click **M365 Admin / Exchange / Entra** and **Google Admin / Drive** chips locked to the active account's session.
   - Unread badge counts, unread dots, background-running indicator dots, and Settings gear icon + amber update dot (must remain visible in BOTH collapsed and expanded sidebar modes).
   - Keyboard shortcuts: `Ctrl+1..9`, `Ctrl+Tab`, `Ctrl+K` (Quick Switcher), `Ctrl+,` (Settings), `Ctrl+F` (Find in Page), `Ctrl++/-/0` (Zoom), `Ctrl+Shift+B` (Top Bar), `Alt+Shift+T` (global toggle).
 - **Adjacent Features to Check:** Overlays hiding `WebContentsView` (`syncBounds`), Find Bar & Download Strip sitting above `stageRef` so they are never occluded by `WebContentsView`, window geometry save/restore.
@@ -18,19 +20,21 @@
 ## 2. Apps, Presets & Automatic Website Icon Discovery
 - **Files:** `packages/shared/src/catalog.ts`, `apps/tabby-core/renderer/components/AddServiceModal.tsx`, `apps/tabby-core/renderer/components/ServiceIcon.tsx`, `apps/tabby-core/electron/securityPolicy.ts` (`matchKnownBrandIconKey`, `detectSafeImageMime`, `scoreFaviconCandidate`), `apps/tabby-core/electron/main.ts` (`discoverAndPersistServiceIcon`)
 - **Features:**
-  - Built-in presets (WhatsApp, Telegram, Android SMS, Discord, Gmail, Calendar, X, Home Assistant, Slack, Outlook, Proton Mail, Bitwarden/Vaultwarden, YouTube, ChatGPT, Claude, Gemini, GitHub, Reddit, Notion, Instagram, LinkedIn, Netflix, Twitch, Proxmox, Unraid, etc.).
+  - Built-in presets (WhatsApp, Telegram, Android SMS, Discord, Gmail, **Microsoft 365 Mail**, **Microsoft 365 Admin**, **Google Admin**, Outlook Personal, Calendar, X, Home Assistant, Slack, Proton Mail, Bitwarden/Vaultwarden, YouTube, ChatGPT, Claude, Gemini, GitHub, Reddit, Notion, Instagram, LinkedIn, Netflix, Twitch, Proxmox, Unraid, etc.).
   - Quick Add Custom Website bar with live 52×52 real-time favicon preview (`tabby:preview-site-icon`), HTML/manifest/DOM icon scraping + DuckDuckGo/Google fallbacks, SVG script rejection, magic-byte validation, and `data:` URI persistence in `service.customIconUrl`.
   - Bulk **Refresh Site Icons** in Settings and per-app **Refresh Site Icon** right-click action.
 - **Adjacent Features to Check:** Server Sync icon preservation (`isSafeCustomIconUrl` in gateway), startup latency (6s deferred backfill).
 
-## 3. Google Sign-In, Passkeys & Bitwarden / Vaultwarden
-- **Files:** `apps/tabby-core/electron/securityPolicy.ts` (`isGoogleSessionPartition`, `isGoogleAuthUrl`, `isVaultService`, `isVaultPartitionOrDomain`, `buildPersistedCookieDetails`), `apps/tabby-core/electron/main.ts`, `apps/tabby-core/electron/servicePreload.ts`, `packages/shared/src/catalog.ts`
+## 3. Multi-Account Google & Microsoft 365 Isolation, Admin Routing, Passkeys & Bitwarden
+- **Files:** `apps/tabby-core/electron/securityPolicy.ts` (`isGoogleSessionPartition`, `shouldUseNativeGoogleUa`, `isGoogleSuiteUrl`, `isMicrosoft365Url`, `isSameAppOrOrigin`, `sanitizeBadgeTag`, `isGoogleAuthUrl`, `isVaultService`, `isVaultPartitionOrDomain`, `buildPersistedCookieDetails`), `apps/tabby-core/electron/main.ts`, `apps/tabby-core/electron/servicePreload.ts`, `apps/tabby-core/renderer/components/AddServiceModal.tsx`, `packages/shared/src/catalog.ts`
 - **Features:**
-  - Shared `persist:group-google` partition keeps Electron's untouched native UA (`NATIVE_ELECTRON_UA`) so Google Sign-In & 2FA pass without `/v3/signin/rejected`; skips notification global patching on `accounts.google.com`.
+  - **Multi-Account Isolation & Custom Named Tenant Profiles:** Each email account can run in its own completely isolated Chromium cookie jar (`persist:service-<id>`) OR share a user-created named tenant profile (`persist:group-<slug>`, e.g. `tenant-acme`, `google-work`) to link Mail + Admin + Teams/Drive icons for the same organization. Adding a 2nd/3rd Gmail or Outlook automatically defaults to `Isolated Account` to prevent cookie collisions.
+  - **Multi-Account Google Sign-In:** `shouldUseNativeGoogleUa` keeps Electron's untouched native UA (`NATIVE_ELECTRON_UA`) on `persist:group-google`, `persist:group-google-*`, AND every isolated Gmail / Google Workspace / Google Admin account so unlimited Google accounts sign in cleanly without `/v3/signin/rejected`; skips notification global patching on `accounts.google.com`.
+  - **In-Tenant Microsoft 365 & Google Admin Routing:** Clicking the 9-dot waffle or 1-click right-click/Top Bar shortcuts opens **M365 Admin (`admin.cloud.microsoft`)**, **Exchange Admin**, **Entra ID**, **Defender Security**, **Purview**, **Intune**, **Teams**, **SharePoint**, or **Google Admin (`admin.google.com`)** in an account-labeled Tabby window (`<Account Name> · <Page Title>`) locked strictly to that account's isolated session — never colliding across tenants or leaking to the external browser.
   - Non-Google partitions use clean `CHROME_UA` + synchronous `window.chrome.{csi,loadTimes,app}` shim for WhatsApp, Cloudflare, and third-party "Sign in with Google".
   - Passkeys / Windows Hello / FIDO2 hardware keys enabled (`publickey-credentials-get`, `publickey-credentials-create`, `hid`, `serial`, `usb`); works with Windows 11 native Bitwarden Passkey Provider.
   - Isolated **Bitwarden / Vaultwarden** preset with 45-second SHA-256-verified clipboard auto-clear (never stores plaintext secret in memory).
-- **Adjacent Features to Check:** Session cookie persistence MUST exclude password vaults (`isVaultPartitionOrDomain`); OAuth popups (`window.opener`) in `setWindowOpenHandler`.
+- **Adjacent Features to Check:** Session cookie persistence MUST exclude password vaults (`isVaultPartitionOrDomain`); OAuth popups (`window.opener`) in `setWindowOpenHandler`; external links clicked inside Gmail/Outlook MUST still open in Default Browser (desktop) or popup (Docker).
 
 ## 4. Windows Notifications, Click-to-Open-Chat & OTP Auto-Copy
 - **Files:** `apps/tabby-core/electron/servicePreload.ts`, `apps/tabby-core/electron/securityPolicy.ts` (`extractOtpCode`), `apps/tabby-core/electron/main.ts` (`tabby:service-notification`, `showAndFocusWindow`), `apps/tabby-core/renderer/App.tsx` (`onFocusService`)

@@ -433,6 +433,8 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
             : null;
       if (customIconUrl === null) return null;
 
+      const badgeTagRaw = typeof s.badgeTag === 'string' ? s.badgeTag.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3) : '';
+
       services.push({
         id,
         presetId: String(s.presetId ?? 'custom').trim().slice(0, 64),
@@ -445,6 +447,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
         accentColor: typeof s.accentColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(s.accentColor) ? s.accentColor : '#38BDF8',
         iconKey: String(s.iconKey ?? 'globe').trim().slice(0, 40),
         ...(customIconUrl ? { customIconUrl } : {}),
+        ...(badgeTagRaw ? { badgeTag: badgeTagRaw } : {}),
         sessionPartition: partition,
         muted: Boolean(s.muted),
         notificationsEnabled: s.notificationsEnabled !== false,

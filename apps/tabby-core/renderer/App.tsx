@@ -547,6 +547,7 @@ export const App: React.FC = () => {
       {(showAddModal || editingService) && (
         <AddServiceModal
           workspaces={state.workspaces}
+          services={state.services}
           editingService={editingService}
           onClose={() => {
             setShowAddModal(false);

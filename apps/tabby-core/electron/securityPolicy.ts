@@ -25,6 +25,7 @@ export const NEVER_AUTO_SLEEP_PRESETS = new Set([
   'discord',
   'gmail',
   'outlook',
+  'microsoft-365',
   'proton-mail',
   'slack',
   'teams',
@@ -33,6 +34,8 @@ export const NEVER_AUTO_SLEEP_PRESETS = new Set([
 
 export const NO_BADGE_PRESETS = new Set([
   'google-calendar',
+  'microsoft-365-admin',
+  'google-admin',
   'home-assistant',
   'youtube',
   'spotify',
@@ -51,6 +54,40 @@ export const NO_BADGE_PRESETS = new Set([
 ]);
 
 const SESSION_PARTITION_REGEX = /^persist:[A-Za-z0-9._-]{1,100}$/;
+
+const GOOGLE_PRESET_IDS = new Set([
+  'gmail',
+  'google-calendar',
+  'google-messages',
+  'google-drive',
+  'google-admin',
+  'youtube',
+  'gemini',
+]);
+
+const MICROSOFT_365_EXACT_HOSTS = new Set([
+  'admin.microsoft.com',
+  'admin.exchange.microsoft.com',
+  'admin.teams.microsoft.com',
+  'entra.microsoft.com',
+  'security.microsoft.com',
+  'defender.microsoft.com',
+  'purview.microsoft.com',
+  'compliance.microsoft.com',
+  'intune.microsoft.com',
+  'endpoint.microsoft.com',
+  'teams.microsoft.com',
+  'outlook.live.com',
+  'onedrive.live.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+  'login.microsoft.com',
+  'account.microsoft.com',
+  'myaccount.microsoft.com',
+  'myapps.microsoft.com',
+  'mysignins.microsoft.com',
+  'portal.azure.com',
+]);
 
 const MULTI_PART_PUBLIC_SUFFIXES = new Set([
   'co.uk',
@@ -77,6 +114,12 @@ const MULTI_PART_PUBLIC_SUFFIXES = new Set([
 
 export function isValidSessionPartition(partition: unknown): partition is string {
   return typeof partition === 'string' && SESSION_PARTITION_REGEX.test(partition);
+}
+
+export function sanitizeBadgeTag(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3);
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 export function isAllowedWebUrl(raw: string): boolean {
@@ -128,7 +171,75 @@ export function isPrivateLanHost(rawUrl: string): boolean {
 }
 
 export function isGoogleSessionPartition(partition: string): boolean {
-  return partition === 'persist:group-google';
+  return (
+    partition === 'persist:group-google' ||
+    partition.startsWith('persist:group-google-') ||
+    partition.startsWith('persist:group-google_')
+  );
+}
+
+export function isGoogleSuiteUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      host === 'google.com' ||
+      host.endsWith('.google.com') ||
+      host.endsWith('.googleusercontent.com') ||
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Recognizes Microsoft 365 / Office 365 webmail, Admin Center, Exchange, Entra ID,
+ * Defender/Security, Purview, Intune, Teams, SharePoint & M365 SSO hosts so every link
+ * inside a tenant stays strictly locked inside that tenant's isolated Tabby cookie jar.
+ */
+export function isMicrosoft365Url(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    if (MICROSOFT_365_EXACT_HOSTS.has(host)) return true;
+    return (
+      host === 'office.com' ||
+      host.endsWith('.office.com') ||
+      host === 'office365.com' ||
+      host.endsWith('.office365.com') ||
+      host === 'microsoft365.com' ||
+      host.endsWith('.microsoft365.com') ||
+      host === 'cloud.microsoft' ||
+      host.endsWith('.cloud.microsoft') ||
+      host === 'sharepoint.com' ||
+      host.endsWith('.sharepoint.com') ||
+      host.endsWith('.admin.microsoft.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Determines whether a partition/service should keep Electron's untouched native UA
+ * (required for Google Sign-In & 2FA without triggering /v3/signin/rejected), covering
+ * both shared Google groups AND any isolated Gmail / Google Workspace / Google Admin account.
+ */
+export function shouldUseNativeGoogleUa(
+  partition: string,
+  serviceUrl?: string,
+  services?: readonly ServiceInstance[]
+): boolean {
+  if (isGoogleSessionPartition(partition)) return true;
+  if (serviceUrl && isGoogleSuiteUrl(serviceUrl)) return true;
+  if (services) {
+    return services.some(
+      (s) =>
+        s.sessionPartition === partition &&
+        (GOOGLE_PRESET_IDS.has(s.presetId) || isGoogleSuiteUrl(s.url))
+    );
+  }
+  return false;
 }
 
 export function isGoogleAuthUrl(rawUrl: string): boolean {
@@ -174,11 +285,12 @@ export function isSameAppOrOrigin(targetUrl: string, serviceUrl: string, partiti
     const tDom = getRegistrableDomain(t.hostname);
     const sDom = getRegistrableDomain(s.hostname);
     if (tDom && tDom === sDom) return true;
-    // Keep Google Workspace / Docs / Drive / Calendar links inside shared Google sessions when navigated from Google
-    if (
-      isGoogleSessionPartition(partition) &&
-      (tDom === 'google.com' || t.hostname.endsWith('.googleusercontent.com'))
-    ) {
+    // Keep Google Workspace / Admin / Docs / Drive / Calendar links inside any isolated or shared Google session
+    if ((isGoogleSessionPartition(partition) || isGoogleSuiteUrl(serviceUrl)) && isGoogleSuiteUrl(targetUrl)) {
+      return true;
+    }
+    // Keep Microsoft 365 / Office 365 / Admin Center / Exchange / Entra / Teams / SharePoint links inside that tenant's isolated session
+    if (isMicrosoft365Url(serviceUrl) && isMicrosoft365Url(targetUrl)) {
       return true;
     }
     return false;
@@ -340,9 +452,29 @@ export function matchKnownBrandIconKey(rawUrl: string): string | null {
     if (host === 'web.telegram.org' || host === 'telegram.org') return 'telegram';
     if (host === 'x.com' || host === 'twitter.com') return 'x';
     if (host === 'mail.google.com') return 'gmail';
+    if (host === 'admin.google.com') return 'admin';
     if (host === 'calendar.google.com') return 'calendar';
     if (host === 'messages.google.com') return 'sms';
     if (host === 'drive.google.com' || host === 'docs.google.com') return 'drive';
+    if (
+      host === 'admin.cloud.microsoft' ||
+      host === 'admin.microsoft.com' ||
+      host === 'admin.exchange.microsoft.com' ||
+      host === 'entra.microsoft.com' ||
+      host === 'security.microsoft.com' ||
+      host === 'purview.microsoft.com' ||
+      host === 'intune.microsoft.com'
+    ) {
+      return 'admin';
+    }
+    if (
+      host === 'outlook.office.com' ||
+      host === 'outlook.office365.com' ||
+      host === 'm365.cloud.microsoft' ||
+      host === 'office.com'
+    ) {
+      return 'microsoft-365';
+    }
     if (host === 'notion.so' || host.endsWith('.notion.so')) return 'notion';
     if (host === 'instagram.com' || host.endsWith('.instagram.com')) return 'instagram';
     if (host === 'linkedin.com' || host.endsWith('.linkedin.com')) return 'linkedin';

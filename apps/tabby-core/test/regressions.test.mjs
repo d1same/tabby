@@ -266,12 +266,93 @@ describe('Tabby Core — URL, Protocol & Link Routing Policy (dist-electron/secu
     assert.equal(securityPolicy.isPrivateLanHost('https://example.com'), false);
   });
 
-  it('identifies Google auth URLs and Google session partitions', () => {
+  it('identifies Google auth URLs, multi-account Google UA rules, and Microsoft 365 tenant suites', () => {
     assert.equal(securityPolicy.isGoogleSessionPartition('persist:group-google'), true);
+    assert.equal(securityPolicy.isGoogleSessionPartition('persist:group-google-work'), true);
+    assert.equal(securityPolicy.isGoogleSessionPartition('persist:group-google_client'), true);
     assert.equal(securityPolicy.isGoogleSessionPartition('persist:service-whatsapp'), false);
     assert.equal(securityPolicy.isGoogleAuthUrl('https://accounts.google.com/v3/signin'), true);
     assert.equal(securityPolicy.isGoogleAuthUrl('https://www.google.com/o/oauth2/v2/auth'), true);
     assert.equal(securityPolicy.isGoogleAuthUrl('https://web.whatsapp.com'), false);
+
+    // Multi-account Google Sign-In: isolated Gmail & custom Google profiles MUST keep native Electron UA
+    const isolatedGmail = makeService({
+      id: 'svc-gmail-2',
+      presetId: 'gmail',
+      name: 'Client Gmail',
+      url: 'https://mail.google.com/',
+      sessionPartition: 'persist:service-gmail-2',
+    });
+    const m365Tenant = makeService({
+      id: 'svc-m365-acme',
+      presetId: 'microsoft-365',
+      name: 'Acme O365',
+      url: 'https://outlook.office.com/mail/',
+      sessionPartition: 'persist:group-tenant-acme',
+    });
+    assert.equal(securityPolicy.shouldUseNativeGoogleUa('persist:group-google'), true);
+    assert.equal(securityPolicy.shouldUseNativeGoogleUa('persist:group-google-work'), true);
+    assert.equal(securityPolicy.shouldUseNativeGoogleUa('persist:service-gmail-2', 'https://mail.google.com/'), true);
+    assert.equal(securityPolicy.shouldUseNativeGoogleUa('persist:service-gmail-2', undefined, [isolatedGmail, m365Tenant]), true);
+    assert.equal(securityPolicy.shouldUseNativeGoogleUa('persist:service-gadmin', 'https://admin.google.com/'), true);
+    assert.equal(securityPolicy.shouldUseNativeGoogleUa('persist:group-tenant-acme', 'https://outlook.office.com/mail/', [isolatedGmail, m365Tenant]), false);
+    assert.equal(securityPolicy.shouldUseNativeGoogleUa('persist:service-whatsapp', 'https://web.whatsapp.com/', [isolatedGmail]), false);
+
+    // Isolated Gmail stays in-session for Google Admin, Drive, Docs, but NOT external links
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://admin.google.com/ac/home', 'https://mail.google.com/', 'persist:service-gmail-2'),
+      true
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://drive.google.com/drive/my-drive', 'https://mail.google.com/', 'persist:service-gmail-2'),
+      true
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://example.com/invoice', 'https://mail.google.com/', 'persist:service-gmail-2'),
+      false
+    );
+
+    // Microsoft 365 / Office 365 stays locked inside the same tenant session across Admin, Exchange, Entra, Security, Purview, Intune, Teams & SharePoint
+    const m365Targets = [
+      'https://admin.cloud.microsoft/',
+      'https://admin.microsoft.com/Adminportal/Home',
+      'https://admin.exchange.microsoft.com/',
+      'https://entra.microsoft.com/',
+      'https://security.microsoft.com/',
+      'https://purview.microsoft.com/',
+      'https://intune.microsoft.com/',
+      'https://teams.microsoft.com/',
+      'https://acme.sharepoint.com/sites/eng',
+      'https://m365.cloud.microsoft/',
+    ];
+    for (const target of m365Targets) {
+      assert.equal(securityPolicy.isMicrosoft365Url(target), true, `Expected M365 URL match for ${target}`);
+      assert.equal(
+        securityPolicy.isSameAppOrOrigin(target, 'https://outlook.office.com/mail/', 'persist:service-m365-acme'),
+        true,
+        `Expected ${target} to stay inside tenant M365 session`
+      );
+      assert.equal(
+        securityPolicy.isSameAppOrOrigin(target, 'https://web.whatsapp.com/', 'persist:service-whatsapp'),
+        false,
+        `Non-M365 app must NOT treat ${target} as same-app`
+      );
+    }
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://example.com/news', 'https://outlook.office.com/mail/', 'persist:service-m365-acme'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://github.com/d1same/tabby', 'https://admin.cloud.microsoft/', 'persist:service-m365-acme'),
+      false
+    );
+
+    // Account badgeTag sanitization (1–3 uppercase alphanumeric chars)
+    assert.equal(securityPolicy.sanitizeBadgeTag(' ac! '), 'AC');
+    assert.equal(securityPolicy.sanitizeBadgeTag('northstar'), 'NOR');
+    assert.equal(securityPolicy.sanitizeBadgeTag('o365'), 'O36');
+    assert.equal(securityPolicy.sanitizeBadgeTag('  ---  '), undefined);
+    assert.equal(securityPolicy.sanitizeBadgeTag(undefined), undefined);
   });
 });
 
@@ -410,6 +491,10 @@ describe('Tabby Core — Vault Isolation, Cookie Persistence & Auto-Sleep (dist-
       securityPolicy.isProtectedFromAutoSleep(makeService({ presetId: 'gmail', category: 'mail-calendar' })),
       true
     );
+    assert.equal(
+      securityPolicy.isProtectedFromAutoSleep(makeService({ presetId: 'microsoft-365', category: 'custom' })),
+      true
+    );
     assert.equal(securityPolicy.isProtectedFromAutoSleep(youtubeSvc), false);
     assert.equal(securityPolicy.isProtectedFromAutoSleep(makeService({ presetId: 'custom', category: 'custom' })), false);
   });
@@ -442,6 +527,7 @@ describe('Tabby Core — OTP Extraction, Title Badges, Safe Icons & Path Contain
   it('validates sessionPartition format and custom icon URLs strictly', () => {
     assert.equal(securityPolicy.isValidSessionPartition('persist:service-whatsapp'), true);
     assert.equal(securityPolicy.isValidSessionPartition('persist:group-google'), true);
+    assert.equal(securityPolicy.isValidSessionPartition('persist:group-tenant-acme'), true);
     assert.equal(securityPolicy.isValidSessionPartition('persist:../escape'), false);
     assert.equal(securityPolicy.isValidSessionPartition('persist:foo/bar'), false);
     assert.equal(securityPolicy.isValidSessionPartition('temp:service-whatsapp'), false);
@@ -461,6 +547,9 @@ describe('Tabby Core — OTP Extraction, Title Badges, Safe Icons & Path Contain
     assert.equal(securityPolicy.matchKnownBrandIconKey('https://my-vaultwarden.example.org'), 'bitwarden');
     assert.equal(securityPolicy.matchKnownBrandIconKey('https://youtu.be/abc'), 'youtube');
     assert.equal(securityPolicy.matchKnownBrandIconKey('https://chatgpt.com'), 'chatgpt');
+    assert.equal(securityPolicy.matchKnownBrandIconKey('https://outlook.office.com/mail/'), 'microsoft-365');
+    assert.equal(securityPolicy.matchKnownBrandIconKey('https://admin.cloud.microsoft/'), 'admin');
+    assert.equal(securityPolicy.matchKnownBrandIconKey('https://admin.google.com/'), 'admin');
     assert.equal(securityPolicy.matchKnownBrandIconKey('https://unknown-personal-site.example.org'), null);
 
     // Valid PNG magic bytes (>= 32 bytes)

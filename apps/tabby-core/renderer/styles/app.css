@@ -1376,3 +1376,140 @@ body,
   white-space: nowrap;
   padding: 0 4px;
 }
+
+/* Color-coded 1–3 char Account Badge Tag on Sidebar Icons & Preview */
+.icon-preview-box {
+  position: relative;
+}
+
+.service-tag-badge {
+  position: absolute;
+  bottom: -3px;
+  right: -5px;
+  min-width: 18px;
+  height: 14px;
+  padding: 0 3.5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--bg-rail);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+
+.sidebar.collapsed .service-tag-badge {
+  bottom: -4px;
+  right: -6px;
+  height: 14.5px;
+  font-size: 8.5px;
+}
+
+.service-tag-badge.preview {
+  bottom: -4px;
+  right: -6px;
+  min-width: 22px;
+  height: 16px;
+  font-size: 9.5px;
+  border-color: var(--bg-elevated);
+}
+
+.form-grid-name-tag {
+  display: grid;
+  grid-template-columns: 1fr 145px;
+  gap: 12px;
+}
+
+.topbar-chip.suite-chip {
+  border-color: rgba(56, 189, 248, 0.34);
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+}
+
+.topbar-chip.suite-chip:hover {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+:root[data-theme='light'] .topbar-chip.suite-chip {
+  color: #0369a1;
+  background: rgba(14, 165, 233, 0.12);
+  border-color: rgba(14, 165, 233, 0.35);
+}
+
+/* Custom Workspaces Manager in Settings */
+.workspace-manager-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.workspace-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.workspace-manage-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.workspace-chip-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.workspace-chip-del:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.workspace-add-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.workspace-add-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  background: var(--bg-rail);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 0 10px;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+  user-select: text;
+}
+
+.workspace-add-input:focus {
+  border-color: var(--accent);
+}
+

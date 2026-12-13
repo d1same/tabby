@@ -26,10 +26,17 @@ export const QuickSwitcher: React.FC<Props> = ({
     const q = query.trim().toLowerCase();
     const matchedServices = [...services]
       .sort((a, b) => a.order - b.order)
-      .filter((s) => !q || s.name.toLowerCase().includes(q) || s.url.toLowerCase().includes(q))
+      .filter(
+        (s) =>
+          !q ||
+          s.name.toLowerCase().includes(q) ||
+          s.url.toLowerCase().includes(q) ||
+          (s.badgeTag ? s.badgeTag.toLowerCase().includes(q) : false)
+      )
       .map((s) => ({
         id: s.id,
         label: s.name,
+        badgeTag: s.badgeTag,
         sub: s.url,
         iconKey: s.iconKey,
         accentColor: s.accentColor,
@@ -41,6 +48,7 @@ export const QuickSwitcher: React.FC<Props> = ({
       {
         id: '__add',
         label: 'Add App or Favorite Website…',
+        badgeTag: undefined as string | undefined,
         sub: 'Pin any app, self-hosted tool, or custom URL',
         iconKey: 'globe',
         accentColor: '#F59E0B',
@@ -50,6 +58,7 @@ export const QuickSwitcher: React.FC<Props> = ({
       {
         id: '__settings',
         label: 'Tabby Settings & Server Sync…',
+        badgeTag: undefined as string | undefined,
         sub: 'Theme, startup, sync, shortcuts & refresh website icons (Ctrl+,)',
         iconKey: 'server',
         accentColor: '#38BDF8',
@@ -59,6 +68,7 @@ export const QuickSwitcher: React.FC<Props> = ({
       {
         id: '__vault',
         label: 'Open Shared File Vault',
+        badgeTag: undefined as string | undefined,
         sub: 'Browse shared files & create expiring share links',
         iconKey: 'cloud',
         accentColor: '#2DD4BF',
@@ -97,7 +107,7 @@ export const QuickSwitcher: React.FC<Props> = ({
           <input
             className="search-input"
             autoFocus
-            placeholder="Jump to WhatsApp, Telegram, Gmail, Discord, Home Assistant…"
+            placeholder="Jump by app name, URL, or 2-letter account tag (e.g. AC, NS, Gmail)…"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -128,6 +138,21 @@ export const QuickSwitcher: React.FC<Props> = ({
                       size={17}
                     />
                     <span>{item.label}</span>
+                    {item.badgeTag && (
+                      <span
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: 10,
+                          fontWeight: 700,
+                          padding: '1px 5px',
+                          borderRadius: 4,
+                          border: `1px solid ${item.accentColor}`,
+                          color: item.accentColor,
+                        }}
+                      >
+                        {item.badgeTag}
+                      </span>
+                    )}
                   </span>
                   <span className="qs-sub">{item.sub}</span>
                 </button>

@@ -269,6 +269,36 @@ export const ServiceIcon: React.FC<Props> = ({
         </svg>
       );
 
+    case 'microsoft-365':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <rect x="5" y="5" width="38" height="38" rx="10" fill={accentColor || '#0078D4'} />
+          <rect x="13" y="13" width="9.5" height="9.5" rx="1.8" fill="#FFFFFF" />
+          <rect x="25.5" y="13" width="9.5" height="9.5" rx="1.8" fill="#FFFFFF" fillOpacity="0.88" />
+          <rect x="13" y="25.5" width="9.5" height="9.5" rx="1.8" fill="#FFFFFF" fillOpacity="0.88" />
+          <rect x="25.5" y="25.5" width="9.5" height="9.5" rx="1.8" fill="#FFFFFF" fillOpacity="0.72" />
+        </svg>
+      );
+
+    case 'admin':
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
+          <rect x="5" y="5" width="38" height="38" rx="10" fill={accentColor || '#2563EB'} />
+          <path
+            d="M24 11 13 15.6v8.2c0 6.8 4.6 12.7 11 14.9 6.4-2.2 11-8.1 11-14.9v-8.2L24 11Z"
+            fill="#FFFFFF"
+            fillOpacity="0.96"
+          />
+          <circle cx="24" cy="23.5" r="4.2" stroke={accentColor || '#2563EB'} strokeWidth="2.4" />
+          <path
+            d="M24 17v2.3M24 27.7V30M17.5 23.5h2.3M28.2 23.5h2.3"
+            stroke={accentColor || '#2563EB'}
+            strokeWidth="2.2"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+
     case 'mail':
       return (
         <svg width={size} height={size} viewBox="0 0 48 48" fill="none">
