@@ -11,7 +11,7 @@ interface Props {
 
 function isSafeImageSrc(src: string | undefined): boolean {
   if (!src) return false;
-  return /^https?:\/\//i.test(src) || /^data:image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,/i.test(src);
+  return /^data:image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,/i.test(src);
 }
 
 export const ServiceIcon: React.FC<Props> = ({

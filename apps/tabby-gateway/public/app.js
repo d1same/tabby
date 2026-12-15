@@ -8,11 +8,15 @@ const state = {
   reconnectTimer: null,
   reconnectAttempt: 0,
   idleTimer: null,
+  idleCheckInterval: null,
+  lastActivityAt: Date.now(),
+  lockInFlight: false,
+  activeOsNotifications: new Set(),
   vaultFolder: 'all',
   vaultEventSource: null,
   notifEventSource: null,
-  autoCopyMfa: localStorage.getItem('tabby_auto_copy_mfa') !== 'false',
-  autoDownloadToPc: localStorage.getItem('tabby_auto_download_pc') !== 'false',
+  autoCopyMfa: localStorage.getItem('tabby_auto_copy_mfa') === 'true',
+  autoDownloadToPc: localStorage.getItem('tabby_auto_download_pc') === 'true',
   activePicker: null,
   shareTargetPath: null,
   lastRemoteClipboard: '',
@@ -345,12 +349,59 @@ async function pullRemoteClipboardToLocal(showNotifications = false) {
         }
       }
       if (showNotifications) showToast('Text pulled from Tabby into Clipboard panel');
-    } else if (showNotifications) {
-      showToast('Tabby clipboard is currently empty');
+    } else {
+      updateClipboardImagePreview(null);
+      state.lastRemoteClipboard = '';
+      $('clipboard-text').value = '';
+      if (showNotifications) {
+        showToast('Tabby clipboard is currently empty');
+      }
     }
   } catch {
     // ignore transient sync failures
   }
+}
+
+function clearPortalClipboardState() {
+  state.lastRemoteClipboard = '';
+  $('clipboard-text').value = '';
+  updateClipboardImagePreview(null);
+}
+
+function stopIdleTracking() {
+  if (state.idleTimer) {
+    clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+  }
+  if (state.idleCheckInterval) {
+    clearInterval(state.idleCheckInterval);
+    state.idleCheckInterval = null;
+  }
+}
+
+function clearSensitivePortalState() {
+  stopIdleTracking();
+  clearPortalClipboardState();
+  $('vault-list').textContent = '';
+  $('alerts-history-list').textContent = '';
+  $('users-list').textContent = '';
+  $('notif-stack').textContent = '';
+  $('share-url-output').textContent = '';
+  $('share-result').classList.add('hidden');
+  $('share-password').value = '';
+  state.shareTargetPath = null;
+  $('sec-current-pw').value = '';
+  $('sec-new-pw').value = '';
+  $('sec-new-pin').value = '';
+  $('new-user-pw').value = '';
+  for (const n of state.activeOsNotifications) {
+    try {
+      n.close();
+    } catch {
+      // ignore
+    }
+  }
+  state.activeOsNotifications.clear();
 }
 
 function setAuthError(msg) {
@@ -396,9 +447,13 @@ function renderAuthState(auth) {
 
   if (auth.needsSetup) {
     closeAllPortalOverlays();
+    clearSensitivePortalState();
     $('auth-heading').textContent = 'Set up your Tabby Admin Account';
-    $('auth-description').textContent =
-      'Create your admin username and master password. You can add additional user logins anytime in Security.';
+    $('auth-description').textContent = auth.setupTokenRequired
+      ? 'Remote first-run setup requires the one-time Setup Token printed in your Tabby container logs (or /data/config/.setup-token).'
+      : 'Create your admin username and master password. You can add additional user logins anytime in Security.';
+    $('setup-token-field').classList.toggle('hidden', !auth.setupTokenRequired);
+    $('setup-token').required = Boolean(auth.setupTokenRequired);
     setupForm.classList.remove('hidden');
     screen.classList.remove('hidden');
     $('dock-anchor').classList.add('hidden');
@@ -409,6 +464,7 @@ function renderAuthState(auth) {
 
   if (!auth.authenticated) {
     closeAllPortalOverlays();
+    clearSensitivePortalState();
     $('auth-heading').textContent = auth.mode === 'pangolin' ? 'Pangolin Authentication Required' : 'Sign in to Tabby';
     $('auth-description').textContent =
       auth.mode === 'pangolin'
@@ -428,6 +484,7 @@ function renderAuthState(auth) {
 
   if (auth.locked) {
     closeAllPortalOverlays();
+    clearSensitivePortalState();
     $('auth-heading').textContent = 'Workspace Locked';
     $('auth-description').textContent =
       'Your apps remain running safely in Docker. Enter your PIN or account password to resume.';
@@ -645,14 +702,28 @@ function connectStream() {
   frame.src = '/stream/';
 }
 
-// Idle Auto-Lock
+// Idle Auto-Lock (wall-clock based so sleep/background-tab throttling cannot bypass auto-lock)
+function checkIdleExpired() {
+  const mins = state.auth?.idleLockMinutes ?? 0;
+  if (!mins || mins <= 0 || !state.auth?.authenticated || state.auth?.locked) return false;
+  if (Date.now() - state.lastActivityAt >= mins * 60_000) {
+    void lockWorkspace();
+    return true;
+  }
+  return false;
+}
+
 function resetIdleTimer() {
-  if (state.idleTimer) clearTimeout(state.idleTimer);
+  stopIdleTracking();
   const mins = state.auth?.idleLockMinutes ?? 0;
   if (!mins || mins <= 0 || !state.auth?.authenticated || state.auth?.locked) return;
+  state.lastActivityAt = Date.now();
   state.idleTimer = setTimeout(() => {
-    lockWorkspace();
+    void checkIdleExpired();
   }, mins * 60_000);
+  state.idleCheckInterval = setInterval(() => {
+    checkIdleExpired();
+  }, 15_000);
 }
 
 ['pointerdown', 'keydown', 'wheel'].forEach((evt) => {
@@ -660,12 +731,18 @@ function resetIdleTimer() {
 });
 
 async function lockWorkspace() {
+  if (!state.auth?.authenticated || state.auth?.locked || state.lockInFlight) return;
+  state.lockInFlight = true;
   try {
     await apiJson('/api/auth/lock', { method: 'POST' });
     const status = await apiJson('/api/auth/status');
     renderAuthState(status);
   } catch (err) {
-    showToast(err.message, 'error');
+    // Fail-closed locally even if the network/gateway is unreachable
+    renderAuthState({ ...(state.auth || {}), authenticated: true, locked: true });
+    showToast(err.message || 'Workspace locked locally', 'error');
+  } finally {
+    state.lockInFlight = false;
   }
 }
 
@@ -825,6 +902,10 @@ async function completeLocalFilePicker(fileList) {
 
 function openLocalFilePicker(evt) {
   if (!state.auth?.authenticated || state.auth?.locked) return;
+  if (state.activePicker && state.activePicker.requestId && state.activePicker.requestId !== evt.requestId) {
+    showToast('Another file attachment dialog is already open — finish or cancel it first', 'error');
+    return;
+  }
   state.activePicker = evt;
 
   const input = $('local-picker-input');
@@ -832,8 +913,10 @@ function openLocalFilePicker(evt) {
   input.accept = evt.accept || '';
   input.value = '';
 
-  $('local-picker-title').textContent = `Attach ${evt.multiple ? 'Files' : 'File'} to ${evt.serviceName || 'Tabby'}`;
-  $('local-picker-desc').textContent = `Choose ${evt.multiple ? 'one or more files' : 'a file'} directly from your computer — it will upload and attach straight into ${evt.serviceName || 'your app'}.`;
+  const serviceLabel = evt.serviceName || 'Tabby';
+  const originSuffix = evt.origin ? ` (${evt.origin})` : '';
+  $('local-picker-title').textContent = `Attach ${evt.multiple ? 'Files' : 'File'} to ${serviceLabel}`;
+  $('local-picker-desc').textContent = `Choose ${evt.multiple ? 'one or more files' : 'a file'} directly from your computer — it will upload and attach straight into ${serviceLabel}${originSuffix}.`;
   $('local-picker-progress-wrap').classList.add('hidden');
   $('local-picker-progress-bar').style.width = '0%';
   $('local-picker-browse-btn').disabled = false;
@@ -906,6 +989,12 @@ function connectFileEvents() {
       triggerLocalDownload(evt);
     } catch {
       // ignore
+    }
+  });
+  es.addEventListener('clipboard-cleared', () => {
+    clearPortalClipboardState();
+    if (navigator.clipboard?.writeText && document.hasFocus()) {
+      void navigator.clipboard.writeText('').catch(() => {});
     }
   });
   es.onerror = () => {
@@ -1163,6 +1252,7 @@ $('setup-form').addEventListener('submit', async (e) => {
   const password = $('setup-password').value;
   const confirmPw = $('setup-confirm').value;
   const pin = $('setup-pin').value;
+  const setupToken = $('setup-token').value.trim();
   if (password !== confirmPw) {
     setAuthError('Passwords do not match.');
     return;
@@ -1170,8 +1260,17 @@ $('setup-form').addEventListener('submit', async (e) => {
   try {
     const data = await apiJson('/api/auth/setup', {
       method: 'POST',
-      body: JSON.stringify({ username, password, pin: pin || undefined }),
+      body: JSON.stringify({
+        username,
+        password,
+        pin: pin || undefined,
+        setupToken: setupToken || undefined,
+      }),
     });
+    $('setup-password').value = '';
+    $('setup-confirm').value = '';
+    $('setup-pin').value = '';
+    $('setup-token').value = '';
     renderAuthState(data.status);
     showToast('Tabby Admin account created!');
   } catch (err) {
@@ -1524,6 +1623,14 @@ window.addEventListener('drop', async (e) => {
   if (!state.auth?.authenticated || state.auth?.locked) return;
   if (e.dataTransfer?.files?.length) {
     e.preventDefault();
+    const drawer = $('vault-drawer');
+    if (drawer && !drawer.classList.contains('hidden')) {
+      await uploadFiles(e.dataTransfer.files);
+      return;
+    }
+    if (!isWorkspaceInteractive()) {
+      return;
+    }
     const { nx, ny } = computeNormalizedDropPoint(e.clientX, e.clientY, false);
     try {
       await dropFilesDirectly(e.dataTransfer.files, nx, ny);
@@ -1556,6 +1663,7 @@ window.addEventListener('beforeunload', (e) => {
 
 // Clear unread badges and instantly return keyboard focus to the stream when Alt-Tabbing back to Tabby
 function handleWindowReturn() {
+  if (checkIdleExpired()) return;
   updateUnreadBadge(0);
   if (isWorkspaceInteractive()) {
     focusStream();
@@ -1791,14 +1899,19 @@ async function handleIncomingNotification(evt) {
         icon: '/icons/tabby-192.png',
         tag: evt.id,
       });
+      state.activeOsNotifications.add(osNotif);
+      osNotif.onclose = () => {
+        state.activeOsNotifications.delete(osNotif);
+      };
       osNotif.onclick = async () => {
+        osNotif.close();
+        if (!state.auth?.authenticated || state.auth?.locked) return;
         window.focus();
         if (evt.otpCode) {
           await copyMfaCodeEverywhere(evt.otpCode);
           showToast(`Copied MFA code ${evt.otpCode}`);
         }
         await focusRemoteNotification(evt);
-        osNotif.close();
       };
     } catch {
       // ignore OS notification error

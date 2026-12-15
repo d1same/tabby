@@ -59,12 +59,15 @@ export class NotificationHub extends EventEmitter {
     title?: string;
     body?: string;
     otpCode?: string | null;
+    otpEligible?: boolean;
   }): IncomingNotificationEvent {
     const title = String(input.title || '').slice(0, 180);
     const body = String(input.body || '').slice(0, 500);
     const notifId = typeof input.notifId === 'string' && input.notifId.trim() ? input.notifId.trim().slice(0, 64) : undefined;
-    const otpCode =
-      typeof input.otpCode === 'string' && /^\d{4,8}$/.test(input.otpCode)
+    const otpEligible = input.otpEligible !== false;
+    const otpCode = !otpEligible
+      ? null
+      : typeof input.otpCode === 'string' && /^\d{4,8}$/.test(input.otpCode)
         ? input.otpCode
         : extractOtpCode(title, body);
 

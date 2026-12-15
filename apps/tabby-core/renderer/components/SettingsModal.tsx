@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
-import type { AppUpdateStatus, ServerSyncStatus, TabbyWorkspaceState } from '@tabby/shared';
-import { MAIL_STACK_ID, isMailboxService } from '../stackUtils';
+import React, { useEffect, useRef, useState } from 'react';
+import type { AppUpdateStatus, ServerSyncStatus, ServiceStack, TabbyWorkspaceState } from '@tabby/shared';
+import { MAIL_STACK_ID, isMailboxService, listAvailableStacks, slugifyStackId } from '../stackUtils';
+import { ServiceIcon } from './ServiceIcon';
 import {
   CloseIcon,
   CloudCheckIcon,
@@ -21,14 +22,30 @@ interface Props {
   updateStatus: AppUpdateStatus;
   onClose: () => void;
   onUpdateState: (next: TabbyWorkspaceState) => void;
+  onPatchState: (patch: Partial<TabbyWorkspaceState>) => Promise<void> | void;
   onSyncStateReplaced: (next: TabbyWorkspaceState) => void;
   onSyncStatusUpdated: (status: ServerSyncStatus) => void;
   onUpdateStatusChanged: (status: AppUpdateStatus) => void;
   onToast: (msg: string) => void;
 }
 
+const STACK_ICON_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'mail', label: 'Mail' },
+  { value: 'microsoft-365', label: 'Microsoft 365' },
+  { value: 'admin', label: 'Admin Shield' },
+  { value: 'gmail', label: 'Gmail' },
+  { value: 'globe', label: 'Web / Group' },
+  { value: 'server', label: 'Server / Homelab' },
+];
+
+const STACK_ACCENTS = ['#38BDF8', '#F59E0B', '#22C55E', '#A855F7', '#EF4444', '#EC4899', '#14B8A6', '#6366F1'];
+
+function sanitizeStackTagInput(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3);
+}
+
 const SHORTCUT_ITEMS: Array<{ keys: string; desc: string }> = [
-  { keys: 'Ctrl + 1 … 9', desc: 'Jump directly to sidebar slot #1 – #9 (including Mail stack)' },
+  { keys: 'Ctrl + 1 … 9', desc: 'Jump directly to sidebar slot #1 – #9 (including Mail stacks)' },
   { keys: 'Alt + 1 … 9', desc: 'Switch between account tabs #1 – #9 inside the active Mail stack' },
   { keys: 'Ctrl + Tab', desc: 'Cycle to next app (Shift for previous)' },
   { keys: 'Ctrl + F', desc: 'Find text inside current chat, email, or Admin page' },
@@ -38,7 +55,7 @@ const SHORTCUT_ITEMS: Array<{ keys: string; desc: string }> = [
   { keys: 'Ctrl + Shift + B', desc: 'Show or hide top address bar' },
   { keys: 'Ctrl + R / F5', desc: 'Reload current app or Admin view (Shift = hard reload)' },
   { keys: 'Alt + Shift + T', desc: 'Show or hide Tabby window globally (Windows)' },
-  { keys: 'Right-click app / tab', desc: 'Open M365/Google Admin, Group into Mail Stack, Zoom, Mute, Reset Login' },
+  { keys: 'Right-click app / tab', desc: 'Move between Mail Stacks, open M365/Google Admin, Notifications, Zoom, Reset Login' },
 ];
 
 export const SettingsModal: React.FC<Props> = ({
@@ -48,6 +65,7 @@ export const SettingsModal: React.FC<Props> = ({
   updateStatus,
   onClose,
   onUpdateState,
+  onPatchState,
   onSyncStateReplaced,
   onSyncStatusUpdated,
   onUpdateStatusChanged,
@@ -60,6 +78,17 @@ export const SettingsModal: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(syncStatus.lastError);
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
+  const [newStackName, setNewStackName] = useState('');
+  const [newStackTag, setNewStackTag] = useState('');
+  const [newStackIcon, setNewStackIcon] = useState('mail');
+  const [newStackColor, setNewStackColor] = useState('#38BDF8');
+  const [editingStackId, setEditingStackId] = useState<string | null>(null);
+  const [editStackName, setEditStackName] = useState('');
+  const [editStackTag, setEditStackTag] = useState('');
+  const [editStackIcon, setEditStackIcon] = useState('mail');
+  const [editStackColor, setEditStackColor] = useState('#38BDF8');
+  const [pendingImportMode, setPendingImportMode] = useState<'merge' | 'replace'>('merge');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setSyncError(syncStatus.lastError);
@@ -85,7 +114,7 @@ export const SettingsModal: React.FC<Props> = ({
     }
     const maxOrder = state.workspaces.reduce((max, w) => Math.max(max, w.order), 0);
     const nextWorkspaces = [...state.workspaces, { id, name: label, icon: 'folder', order: maxOrder + 1 }];
-    onUpdateState({ ...state, workspaces: nextWorkspaces });
+    void onPatchState({ workspaces: nextWorkspaces });
     setNewWorkspaceName('');
     onToast(`Added "${label}" workspace`);
   };
@@ -105,6 +134,173 @@ export const SettingsModal: React.FC<Props> = ({
       activeWorkspaceId: nextActiveWs,
     });
     onToast(`Removed "${wsName}" workspace`);
+  };
+
+  const definedStacks = listAvailableStacks(state.services, state.stacks);
+  const hasPersonalStack = definedStacks.some((st) => st.id === 'stack-personal-mail');
+  const hasClientO365Stack = definedStacks.some((st) => st.id === 'stack-client-o365');
+
+  const handleCreateTwoMailStacksPreset = () => {
+    const existing = [...(state.stacks || [])];
+    const addIfMissing = (st: ServiceStack) => {
+      if (!existing.some((x) => x.id === st.id)) existing.push(st);
+    };
+    addIfMissing({
+      id: 'stack-personal-mail',
+      name: 'Personal Mail',
+      iconKey: 'mail',
+      accentColor: '#38BDF8',
+      badgeTag: 'PER',
+      order: 1,
+    });
+    addIfMissing({
+      id: 'stack-client-o365',
+      name: 'Client O365',
+      iconKey: 'microsoft-365',
+      accentColor: '#F59E0B',
+      badgeTag: 'CLI',
+      order: 2,
+    });
+    void onPatchState({ stacks: existing });
+    onToast('Created "Personal Mail [PER]" and "Client O365 [CLI]" stacks — right-click any mailbox to move it!');
+  };
+
+  const handleCreateStack = (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = newStackName.trim().slice(0, 32);
+    const slug = slugifyStackId(label);
+    if (!label || !slug) return;
+    const existing = [...(state.stacks || [])];
+    if (existing.some((st) => st.id === slug)) {
+      onToast(`A stack named "${label}" already exists`);
+      return;
+    }
+    const cleanTag = sanitizeStackTagInput(newStackTag);
+    existing.push({
+      id: slug,
+      name: label,
+      iconKey: newStackIcon,
+      accentColor: newStackColor,
+      ...(cleanTag ? { badgeTag: cleanTag } : {}),
+      order: existing.length + 1,
+    });
+    void onPatchState({ stacks: existing });
+    setNewStackName('');
+    setNewStackTag('');
+    onToast(`Created "${label}" sidebar stack`);
+  };
+
+  const handleStartEditStack = (st: ServiceStack) => {
+    setEditingStackId(st.id);
+    setEditStackName(st.name);
+    setEditStackTag(st.badgeTag || '');
+    setEditStackIcon(st.iconKey || 'mail');
+    setEditStackColor(st.accentColor || '#38BDF8');
+  };
+
+  const handleSaveEditStack = (stackId: string) => {
+    const label = editStackName.trim().slice(0, 32);
+    if (!label) return;
+    const cleanTag = sanitizeStackTagInput(editStackTag);
+    const baseList = [...(state.stacks || [])];
+    const idx = baseList.findIndex((st) => st.id === stackId);
+    const updated: ServiceStack = {
+      id: stackId,
+      name: label,
+      iconKey: editStackIcon,
+      accentColor: editStackColor,
+      ...(cleanTag ? { badgeTag: cleanTag } : {}),
+      order: idx >= 0 ? baseList[idx].order : baseList.length,
+    };
+    if (idx >= 0) baseList[idx] = updated;
+    else baseList.push(updated);
+    void onPatchState({ stacks: baseList });
+    setEditingStackId(null);
+    onToast(`Updated "${label}" stack`);
+  };
+
+  const handleDeleteStack = (st: ServiceStack) => {
+    const nextStacks = (state.stacks || []).filter((x) => x.id !== st.id);
+    const hasMembers = state.services.some((s) => s.stackId === st.id);
+    if (hasMembers) {
+      const nextServices = state.services.map((s) => (s.stackId === st.id ? { ...s, stackId: undefined } : s));
+      onUpdateState({ ...state, stacks: nextStacks.length > 0 ? nextStacks : undefined, services: nextServices });
+    } else {
+      void onPatchState({ stacks: nextStacks.length > 0 ? nextStacks : undefined });
+    }
+    if (editingStackId === st.id) setEditingStackId(null);
+    onToast(`Removed "${st.name}" stack (accounts kept as standalone icons)`);
+  };
+
+  const handleExportBackup = async () => {
+    setBusy(true);
+    try {
+      const res = await window.tabbyAPI.exportWorkspaceBackup();
+      if (res.canceled) return;
+      if (res.json && res.fileName) {
+        // Docker / browser download fallback
+        const blob = new Blob([res.json], { type: 'application/json' });
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = res.fileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+      }
+      onToast(`Exported workspace backup (${res.fileName || 'JSON'})`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to export backup');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportBackup = async (mode: 'merge' | 'replace') => {
+    if (updateStatus.isDocker) {
+      setPendingImportMode(mode);
+      fileInputRef.current?.click();
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await window.tabbyAPI.importWorkspaceBackup({ mode });
+      if (res.canceled) return;
+      if (res.state) onSyncStateReplaced(res.state);
+      onToast(
+        mode === 'merge'
+          ? `Merged backup (${res.addedCount ?? 0} accounts added · ${res.totalCount ?? state.services.length} total)`
+          : `Restored backup (${res.totalCount ?? state.services.length} accounts)`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to import backup');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDockerBackupFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      onToast('Backup file is too large (max 2 MB)');
+      return;
+    }
+    setBusy(true);
+    try {
+      const text = await file.text();
+      const res = await window.tabbyAPI.importWorkspaceBackup({ json: text, mode: pendingImportMode });
+      if (res.state) onSyncStateReplaced(res.state);
+      onToast(
+        pendingImportMode === 'merge'
+          ? `Merged backup (${res.addedCount ?? 0} accounts added · ${res.totalCount ?? state.services.length} total)`
+          : `Restored backup (${res.totalCount ?? state.services.length} accounts)`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to import backup');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleToggleStartOnLogin = async () => {
@@ -187,7 +383,7 @@ export const SettingsModal: React.FC<Props> = ({
       setPassword('');
       onSyncStatusUpdated(res.status);
       onSyncStateReplaced(res.state);
-      onToast('Connected & synced workspace with your Tabby server');
+      onToast('Connected & merged workspace with your Tabby server');
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : 'Failed to connect to Tabby server');
     } finally {
@@ -282,7 +478,7 @@ export const SettingsModal: React.FC<Props> = ({
 
         <div className="settings-tabs">
           <button className={`settings-tab ${tab === 'general' ? 'active' : ''}`} onClick={() => setTab('general')}>
-            General &amp; Appearance
+            General &amp; Stacks
           </button>
           <button className={`settings-tab ${tab === 'sync' ? 'active' : ''}`} onClick={() => setTab('sync')}>
             {syncStatus.connected ? <CloudCheckIcon size={15} /> : <CloudIcon size={15} />}
@@ -305,13 +501,13 @@ export const SettingsModal: React.FC<Props> = ({
                 <div className="segmented-control">
                   <button
                     className={state.theme !== 'light' ? 'active' : ''}
-                    onClick={() => onUpdateState({ ...state, theme: 'dark' })}
+                    onClick={() => void onPatchState({ theme: 'dark' })}
                   >
                     Dark
                   </button>
                   <button
                     className={state.theme === 'light' ? 'active' : ''}
-                    onClick={() => onUpdateState({ ...state, theme: 'light' })}
+                    onClick={() => void onPatchState({ theme: 'light' })}
                   >
                     Light
                   </button>
@@ -327,7 +523,7 @@ export const SettingsModal: React.FC<Props> = ({
                   <input
                     type="checkbox"
                     checked={state.sidebarCollapsed}
-                    onChange={() => onUpdateState({ ...state, sidebarCollapsed: !state.sidebarCollapsed })}
+                    onChange={() => void onPatchState({ sidebarCollapsed: !state.sidebarCollapsed })}
                   />
                   <span className="toggle-track" />
                 </label>
@@ -342,7 +538,7 @@ export const SettingsModal: React.FC<Props> = ({
                   <input
                     type="checkbox"
                     checked={Boolean(state.showTopBar)}
-                    onChange={() => onUpdateState({ ...state, showTopBar: !state.showTopBar })}
+                    onChange={() => void onPatchState({ showTopBar: !state.showTopBar })}
                   />
                   <span className="toggle-track" />
                 </label>
@@ -357,7 +553,26 @@ export const SettingsModal: React.FC<Props> = ({
                   <input
                     type="checkbox"
                     checked={state.dndEnabled}
-                    onChange={() => onUpdateState({ ...state, dndEnabled: !state.dndEnabled })}
+                    onChange={() => void onPatchState({ dndEnabled: !state.dndEnabled })}
+                  />
+                  <span className="toggle-track" />
+                </label>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div className="setting-title">Auto-Start Mail &amp; Chats in Background</div>
+                  <div className="setting-desc">
+                    Automatically loads all Gmail, Office 365 &amp; chat accounts staggered on startup so Windows notifications &amp; unread badges fire immediately after reboot.
+                  </div>
+                </div>
+                <label className="toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={state.autoStartMailAndChats !== false}
+                    onChange={() =>
+                      void onPatchState({ autoStartMailAndChats: state.autoStartMailAndChats === false })
+                    }
                   />
                   <span className="toggle-track" />
                 </label>
@@ -389,13 +604,13 @@ export const SettingsModal: React.FC<Props> = ({
                   <div className="segmented-control">
                     <button
                       className={state.externalLinkMode !== 'popup' ? 'active' : ''}
-                      onClick={() => onUpdateState({ ...state, externalLinkMode: 'browser' })}
+                      onClick={() => void onPatchState({ externalLinkMode: 'browser' })}
                     >
                       Default Browser
                     </button>
                     <button
                       className={state.externalLinkMode === 'popup' ? 'active' : ''}
-                      onClick={() => onUpdateState({ ...state, externalLinkMode: 'popup' })}
+                      onClick={() => void onPatchState({ externalLinkMode: 'popup' })}
                     >
                       Tabby Popup
                     </button>
@@ -407,7 +622,7 @@ export const SettingsModal: React.FC<Props> = ({
                 <div>
                   <div className="setting-title">Keep Session Cookies Across Restarts</div>
                   <div className="setting-desc">
-                    Prevents apps &amp; portals from signing out on reboot. Password vaults (Bitwarden) stay excluded for security.
+                    Promotes session-only cookies to 30-day persistent cookies so Gmail &amp; Microsoft 365 stay signed in across reboots. Password vaults (Bitwarden) stay excluded.
                   </div>
                 </div>
                 <label className="toggle-switch">
@@ -415,7 +630,7 @@ export const SettingsModal: React.FC<Props> = ({
                     type="checkbox"
                     checked={state.keepSessionCookies !== false}
                     onChange={() =>
-                      onUpdateState({ ...state, keepSessionCookies: state.keepSessionCookies === false })
+                      void onPatchState({ keepSessionCookies: state.keepSessionCookies === false })
                     }
                   />
                   <span className="toggle-track" />
@@ -439,7 +654,7 @@ export const SettingsModal: React.FC<Props> = ({
                     <button
                       key={opt.value}
                       className={(state.autoSleepMinutes ?? 60) === opt.value ? 'active' : ''}
-                      onClick={() => onUpdateState({ ...state, autoSleepMinutes: opt.value })}
+                      onClick={() => void onPatchState({ autoSleepMinutes: opt.value })}
                     >
                       {opt.label}
                     </button>
@@ -459,8 +674,7 @@ export const SettingsModal: React.FC<Props> = ({
                     type="checkbox"
                     checked={(state.clipboardAutoClearSeconds ?? 45) > 0}
                     onChange={() =>
-                      onUpdateState({
-                        ...state,
+                      void onPatchState({
                         clipboardAutoClearSeconds: (state.clipboardAutoClearSeconds ?? 45) > 0 ? 0 : 45,
                       })
                     }
@@ -471,55 +685,214 @@ export const SettingsModal: React.FC<Props> = ({
 
               <div className="settings-divider" />
 
-              {(() => {
-                const mailboxes = state.services.filter((s) => isMailboxService(s));
-                const stackedMailCount = mailboxes.filter((s) => s.stackId === MAIL_STACK_ID).length;
-                const unstackedMailCount = mailboxes.length - stackedMailCount;
-                return (
-                  <div className="setting-row">
-                    <div>
-                      <div className="setting-title">Single Mail Icon (Container Tabs)</div>
-                      <div className="setting-desc">
-                        {mailboxes.length === 0
-                          ? 'Add Gmail or Microsoft 365 accounts and group them under 1 sidebar icon with top account tabs.'
-                          : stackedMailCount > 0 && unstackedMailCount === 0
-                            ? `${stackedMailCount} mailbox${stackedMailCount === 1 ? '' : 'es'} grouped cleanly under 1 Mail sidebar icon.`
-                            : `Collapse all ${mailboxes.length} mailboxes into 1 Mail sidebar icon with top isolated tabs & 1-click Admin.`}
-                      </div>
-                    </div>
-                    <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-                      {unstackedMailCount > 0 && (
-                        <button
-                          className="btn btn-primary"
-                          onClick={() => {
-                            const nextServices = state.services.map((s) =>
-                              isMailboxService(s) ? { ...s, stackId: MAIL_STACK_ID } : s
-                            );
-                            onUpdateState({ ...state, services: nextServices });
-                            onToast(`Grouped ${mailboxes.length} mailboxes into 1 Mail icon`);
-                          }}
-                        >
-                          Group All ({mailboxes.length})
-                        </button>
-                      )}
-                      {stackedMailCount > 0 && (
-                        <button
-                          className="btn btn-secondary"
-                          onClick={() => {
-                            const nextServices = state.services.map((s) =>
-                              s.stackId === MAIL_STACK_ID ? { ...s, stackId: undefined } : s
-                            );
-                            onUpdateState({ ...state, services: nextServices });
-                            onToast('Restored mailboxes to separate sidebar icons');
-                          }}
-                        >
-                          Ungroup
-                        </button>
-                      )}
+              {/* Sidebar Stacks Manager (supports 2+ mail stacks like Personal Mail [PER] & Client O365 [CLI]) */}
+              <div className="workspace-manager-card">
+                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div>
+                    <div className="setting-title">Sidebar Stacks (Mail Groups &amp; Container Tabs)</div>
+                    <div className="setting-desc">
+                      Organize isolated mailboxes into separate sidebar icons (e.g., <strong>Personal Mail [PER]</strong> and <strong>Client O365 [CLI]</strong>) — each icon opens its own top tab bar with 1-click Admin portals.
                     </div>
                   </div>
-                );
-              })()}
+                  {(!hasPersonalStack || !hasClientO365Stack) && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ whiteSpace: 'nowrap', fontSize: 12 }}
+                      onClick={handleCreateTwoMailStacksPreset}
+                    >
+                      + Personal Mail &amp; Client O365 Preset
+                    </button>
+                  )}
+                </div>
+
+                <div className="stack-manager-list">
+                  {definedStacks.map((st) => {
+                    const count = state.services.filter((s) => s.stackId === st.id).length;
+                    const isEditing = editingStackId === st.id;
+                    return (
+                      <div key={st.id} className="stack-manage-row">
+                        {isEditing ? (
+                          <div className="stack-edit-inline">
+                            <input
+                              className="workspace-add-input"
+                              value={editStackName}
+                              maxLength={32}
+                              onChange={(e) => setEditStackName(e.target.value)}
+                              placeholder="Stack name"
+                              style={{ flex: 2 }}
+                            />
+                            <input
+                              className="workspace-add-input"
+                              value={editStackTag}
+                              maxLength={3}
+                              onChange={(e) => setEditStackTag(sanitizeStackTagInput(e.target.value))}
+                              placeholder="TAG"
+                              style={{ width: 64, flex: 'none', textTransform: 'uppercase', fontFamily: 'var(--font-mono)' }}
+                            />
+                            <select
+                              className="workspace-add-input"
+                              value={editStackIcon}
+                              onChange={(e) => setEditStackIcon(e.target.value)}
+                              style={{ width: 120, flex: 'none' }}
+                            >
+                              {STACK_ICON_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                            <div style={{ display: 'flex', gap: 4 }}>
+                              {STACK_ACCENTS.slice(0, 6).map((c) => (
+                                <button
+                                  key={c}
+                                  type="button"
+                                  className={`color-swatch ${editStackColor === c ? 'active' : ''}`}
+                                  style={{ background: c, width: 18, height: 18 }}
+                                  onClick={() => setEditStackColor(c)}
+                                />
+                              ))}
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+                              onClick={() => handleSaveEditStack(st.id)}
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+                              onClick={() => setEditingStackId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                              <ServiceIcon iconKey={st.iconKey} accentColor={st.accentColor} name={st.name} size={20} />
+                              <span style={{ fontWeight: 650, fontSize: 13 }}>{st.name}</span>
+                              {st.badgeTag && (
+                                <span
+                                  className="stack-tab-tag"
+                                  style={{ backgroundColor: st.accentColor, color: '#0b0f17' }}
+                                >
+                                  {st.badgeTag}
+                                </span>
+                              )}
+                              <span className="setting-desc" style={{ margin: 0 }}>
+                                {count} {count === 1 ? 'account' : 'accounts'}
+                              </span>
+                            </div>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button
+                                type="button"
+                                className="utility-mini-btn"
+                                onClick={() => handleStartEditStack(st)}
+                              >
+                                Edit
+                              </button>
+                              {st.id !== MAIL_STACK_ID && (
+                                <button
+                                  type="button"
+                                  className="utility-mini-btn"
+                                  onClick={() => handleDeleteStack(st)}
+                                  title="Remove stack (accounts remain as standalone icons)"
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <form className="stack-create-grid" onSubmit={handleCreateStack}>
+                  <input
+                    className="workspace-add-input"
+                    value={newStackName}
+                    onChange={(e) => setNewStackName(e.target.value)}
+                    maxLength={32}
+                    placeholder="New stack name (e.g., Personal Mail, Client O365)…"
+                  />
+                  <input
+                    className="workspace-add-input"
+                    value={newStackTag}
+                    onChange={(e) => setNewStackTag(sanitizeStackTagInput(e.target.value))}
+                    maxLength={3}
+                    placeholder="Tag (CLI)"
+                    style={{ width: 82, flex: 'none', textTransform: 'uppercase', fontFamily: 'var(--font-mono)' }}
+                  />
+                  <select
+                    className="workspace-add-input"
+                    value={newStackIcon}
+                    onChange={(e) => setNewStackIcon(e.target.value)}
+                    style={{ width: 126, flex: 'none' }}
+                  >
+                    {STACK_ICON_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="submit"
+                    className="btn btn-secondary"
+                    disabled={!newStackName.trim()}
+                    style={{ height: 34, padding: '0 12px', whiteSpace: 'nowrap' }}
+                  >
+                    + Add Stack
+                  </button>
+                </form>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span className="setting-desc" style={{ margin: 0 }}>New stack color:</span>
+                  {STACK_ACCENTS.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`color-swatch ${newStackColor === c ? 'active' : ''}`}
+                      style={{ background: c, width: 18, height: 18 }}
+                      onClick={() => setNewStackColor(c)}
+                    />
+                  ))}
+                </div>
+
+                {(() => {
+                  const unstackedMailboxes = state.services.filter((s) => isMailboxService(s) && !s.stackId);
+                  if (unstackedMailboxes.length === 0) return null;
+                  return (
+                    <div className="setting-row" style={{ marginTop: 4 }}>
+                      <div>
+                        <div className="setting-title" style={{ fontSize: 12.5 }}>
+                          {unstackedMailboxes.length} Unstacked Mailbox{unstackedMailboxes.length === 1 ? '' : 'es'}
+                        </div>
+                        <div className="setting-desc">
+                          Group unstacked mailboxes into the default Mail stack without touching your custom stacks.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => {
+                          const nextServices = state.services.map((s) =>
+                            isMailboxService(s) && !s.stackId ? { ...s, stackId: MAIL_STACK_ID } : s
+                          );
+                          onUpdateState({ ...state, services: nextServices });
+                          onToast(`Grouped ${unstackedMailboxes.length} unstacked mailbox${unstackedMailboxes.length === 1 ? '' : 'es'} into Mail stack`);
+                        }}
+                      >
+                        Group Unstacked ({unstackedMailboxes.length})
+                      </button>
+                    </div>
+                  );
+                })()}
+              </div>
 
               <div className="settings-divider" />
 
@@ -567,6 +940,49 @@ export const SettingsModal: React.FC<Props> = ({
                     + Add Workspace
                   </button>
                 </form>
+              </div>
+
+              <div className="settings-divider" />
+
+              {/* Workspace Backup & Restore (Export / Import JSON) */}
+              <div className="setting-row">
+                <div>
+                  <div className="setting-title">Workspace Backup &amp; Restore</div>
+                  <div className="setting-desc">
+                    Export all {state.services.length} accounts, mail stacks, tags &amp; workspaces to JSON (no cookies or passwords), or restore/merge anytime so you never re-add accounts.
+                  </div>
+                </div>
+                <div className="backup-card-actions">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    style={{ display: 'none' }}
+                    onChange={handleDockerBackupFilePicked}
+                  />
+                  <button type="button" className="btn btn-secondary" disabled={busy} onClick={handleExportBackup}>
+                    <DownloadIcon size={14} />
+                    <span>Export JSON</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busy}
+                    onClick={() => void handleImportBackup('merge')}
+                    title="Adds missing accounts & stacks from a backup without removing current ones"
+                  >
+                    Merge Backup
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busy}
+                    onClick={() => void handleImportBackup('replace')}
+                    title="Replaces current app list with the backup (saves an automatic pre-import snapshot first)"
+                  >
+                    Replace…
+                  </button>
+                </div>
               </div>
 
               <div className="settings-divider" />

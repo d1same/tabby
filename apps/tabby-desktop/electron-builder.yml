@@ -3,6 +3,7 @@ productName: Tabby
 electronVersion: "45.5.0"
 npmRebuild: false
 buildDependenciesFromSource: false
+afterPack: ../../scripts/apply-electron-fuses.cjs
 directories:
   output: release
 files:

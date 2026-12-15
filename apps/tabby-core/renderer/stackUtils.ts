@@ -23,12 +23,36 @@ export function isMailboxService(svc: ServiceInstance): boolean {
       host === 'mail.google.com' ||
       host === 'outlook.office.com' ||
       host === 'outlook.office365.com' ||
+      host === 'outlook.cloud.microsoft' ||
       host === 'outlook.live.com' ||
       host === 'mail.proton.me'
     );
   } catch {
     return false;
   }
+}
+
+export function isMailStack(
+  stackId: string | null | undefined,
+  customStacks?: ServiceStack[],
+  services?: ServiceInstance[]
+): boolean {
+  if (!stackId) return false;
+  if (stackId === MAIL_STACK_ID) return true;
+  const meta = customStacks?.find((st) => st.id === stackId);
+  if (meta) {
+    if (['mail', 'gmail', 'microsoft-365', 'outlook', 'admin'].includes(meta.iconKey)) return true;
+    if (/\b(mail|o365|365|outlook|gmail|inbox|client|tenant|admin)\b/i.test(meta.name)) return true;
+  }
+  if (/\b(mail|o365|365|outlook|gmail|client)\b/i.test(stackId)) return true;
+  if (services && services.length > 0) {
+    const members = services.filter((s) => s.stackId === stackId);
+    if (members.length > 0) {
+      const mailCount = members.filter((s) => isMailboxService(s)).length;
+      return mailCount * 2 >= members.length;
+    }
+  }
+  return false;
 }
 
 export function slugifyStackId(raw: string): string {

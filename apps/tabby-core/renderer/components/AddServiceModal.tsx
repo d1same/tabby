@@ -12,6 +12,7 @@ import { CloseIcon, GlobeIcon, PlusIcon, RefreshIcon } from './UiIcons';
 import {
   MAIL_STACK_ID,
   MAILBOX_PRESET_IDS,
+  isMailStack,
   isMailboxService,
   listAvailableStacks,
   slugifyStackId,
@@ -34,8 +35,9 @@ function slugifyProfileName(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
+    .replace(/\.{2,}/g, '-')
     .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+    .replace(/^[-.]+|[-.]+$/g, '')
     .slice(0, 48);
 }
 
@@ -99,7 +101,7 @@ export const AddServiceModal: React.FC<Props> = ({
   const [step, setStep] = useState<'catalog' | 'form'>(editingService ? 'form' : 'catalog');
   const [query, setQuery] = useState('');
   const [activeCat, setActiveCat] = useState<'all' | ServiceCategory>(
-    !editingService && defaultStackId === MAIL_STACK_ID ? 'mail-calendar' : 'all'
+    !editingService && isMailStack(defaultStackId, stacks, services) ? 'mail-calendar' : 'all'
   );
   const [quickUrl, setQuickUrl] = useState('');
 
@@ -115,6 +117,9 @@ export const AddServiceModal: React.FC<Props> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [category, setCategory] = useState<ServiceInstance['category']>(editingService?.category ?? 'custom');
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(
+    editingService?.notificationsEnabled !== false
+  );
   const [selectedWorkspaces, setSelectedWorkspaces] = useState<string[]>(
     editingService?.workspaceIds ?? ['all', 'home']
   );
@@ -130,6 +135,7 @@ export const AddServiceModal: React.FC<Props> = ({
     editingService?.stackId ?? defaultStackId ?? 'none'
   );
   const [newStackName, setNewStackName] = useState('');
+  const [newStackTag, setNewStackTag] = useState('');
 
   const availableStacks = useMemo(() => listAvailableStacks(services, stacks), [services, stacks]);
 
@@ -244,15 +250,19 @@ export const AddServiceModal: React.FC<Props> = ({
     setIconHint(null);
     setCategory(preset.category);
     setCustomProfileName('');
-    // If adding into a stack or the user already has a Gmail/Outlook account, default to Isolated
+    // If adding into a stack or the user already has a Gmail/Outlook/Proton/M365 account, default to Isolated
     // so adding a 2nd/3rd/7th email account never collides with the first account's login cookies!
     const alreadyHasMailPreset =
       Boolean(defaultStackId) ||
-      ((preset.id === 'gmail' || preset.id === 'outlook') &&
+      ((preset.id === 'gmail' ||
+        preset.id === 'outlook' ||
+        preset.id === 'microsoft-365' ||
+        preset.id === 'proton-mail') &&
         services.some(
           (s) => s.presetId === preset.id && s.sessionPartition === `persist:group-${preset.defaultSessionGroup}`
         ));
     setSessionMode(alreadyHasMailPreset ? 'isolated' : (preset.defaultSessionGroup ?? 'isolated'));
+    setNotificationsEnabled(true);
 
     // Auto-default mailboxes into the single Mail icon stack if opened from a stack OR if user already has another mailbox
     if (defaultStackId) {
@@ -266,6 +276,7 @@ export const AddServiceModal: React.FC<Props> = ({
       setStackSelection('none');
     }
     setNewStackName('');
+    setNewStackTag('');
 
     const ws =
       preset.category === 'messaging'
@@ -295,8 +306,10 @@ export const AddServiceModal: React.FC<Props> = ({
     setCategory('custom');
     setSessionMode('isolated');
     setCustomProfileName('');
+    setNotificationsEnabled(true);
     setStackSelection(defaultStackId ?? 'none');
     setNewStackName('');
+    setNewStackTag('');
     setSelectedWorkspaces(['all', ...(workspaces.some((w) => w.id === 'home') ? ['home'] : [])]);
     setStep('form');
     if (raw) {
@@ -340,16 +353,18 @@ export const AddServiceModal: React.FC<Props> = ({
       const label = newStackName.trim().slice(0, 32);
       const slug = slugifyStackId(label);
       if (!label || !slug) {
-        setFormError('Enter a name for the new sidebar stack (e.g. Mail, Work Mail, AI Tools).');
+        setFormError('Enter a name for the new sidebar stack (e.g. Personal Mail, Client O365, AI Tools).');
         return;
       }
       resolvedStackId = slug;
       if (!availableStacks.some((st) => st.id === slug)) {
+        const cleanStackTag = sanitizeBadgeTagInput(newStackTag);
         createdStack = {
           id: slug,
           name: label,
           iconKey: category === 'mail-calendar' ? 'mail' : iconKey || 'globe',
           accentColor,
+          ...(cleanStackTag ? { badgeTag: cleanStackTag } : {}),
           order: (stacks?.length ?? 0) + 1,
         };
       }
@@ -377,7 +392,7 @@ export const AddServiceModal: React.FC<Props> = ({
       customIconUrl,
       sessionPartition,
       muted: editingService?.muted ?? false,
-      notificationsEnabled: editingService?.notificationsEnabled ?? true,
+      notificationsEnabled,
       pinned: true,
       zoomFactor: editingService?.zoomFactor ?? 1,
       order: editingService?.order ?? Date.now(),
@@ -634,13 +649,13 @@ export const AddServiceModal: React.FC<Props> = ({
                   <option value="none">Separate Sidebar Icon (standalone)</option>
                   {availableStacks.map((st) => (
                     <option key={st.id} value={st.id}>
-                      Group inside &ldquo;{st.name}&rdquo; (1 sidebar icon + top tabs)
+                      Group inside &ldquo;{st.badgeTag ? `[${st.badgeTag}] ` : ''}{st.name}&rdquo; (1 sidebar icon + top tabs)
                     </option>
                   ))}
-                  <option value="__new_stack__">+ Create New Sidebar Stack (e.g. Work Mail, AI Tools)…</option>
+                  <option value="__new_stack__">+ Create New Sidebar Stack (e.g. Personal Mail, Client O365)…</option>
                 </select>
                 {stackSelection === '__new_stack__' && (
-                  <div style={{ marginTop: 8 }}>
+                  <div className="form-grid-name-tag" style={{ marginTop: 8 }}>
                     <input
                       id="svc-new-stack-name"
                       value={newStackName}
@@ -649,23 +664,42 @@ export const AddServiceModal: React.FC<Props> = ({
                         setNewStackName(e.target.value);
                         if (formError) setFormError(null);
                       }}
-                      placeholder="e.g., Work Mail, Clients, AI Tools"
+                      placeholder="e.g., Personal Mail, Client O365"
                       autoFocus
                     />
-                    <p className="form-hint">
-                      Every app placed in this stack collapses into 1 sidebar icon with top account tabs and combined unread count.
-                    </p>
+                    <input
+                      id="svc-new-stack-tag"
+                      value={newStackTag}
+                      maxLength={3}
+                      onChange={(e) => setNewStackTag(sanitizeBadgeTagInput(e.target.value))}
+                      placeholder="Tag (CLI)"
+                      style={{ textTransform: 'uppercase', fontFamily: 'var(--font-mono)', fontWeight: 700 }}
+                    />
                   </div>
                 )}
-                {stackSelection !== '__new_stack__' && (
+                {stackSelection === '__new_stack__' ? (
                   <p className="form-hint">
-                    Put all your Gmail &amp; Office 365 accounts into <strong>Mail</strong> so your sidebar stays clean with 1 Mail icon and a top account switcher bar.
+                    Every app placed in this stack collapses into 1 sidebar icon with top account tabs and combined unread count.
+                  </p>
+                ) : (
+                  <p className="form-hint">
+                    Keep your sidebar ultra-clean with separate stacks like <strong>Personal Mail [PER]</strong> and <strong>Client O365 [CLI]</strong> — manage stacks anytime in Settings.
                   </p>
                 )}
               </div>
 
               <div className="form-field">
-                <label>Workspaces</label>
+                <label>Desktop Notifications &amp; Workspaces</label>
+                <div className="checkbox-row" style={{ marginBottom: 8 }}>
+                  <label className="ws-check">
+                    <input
+                      type="checkbox"
+                      checked={notificationsEnabled}
+                      onChange={(e) => setNotificationsEnabled(e.target.checked)}
+                    />
+                    Enable Desktop Notifications (Windows / macOS / Browser alerts for this account)
+                  </label>
+                </div>
                 <div className="checkbox-row">
                   {workspaces
                     .filter((w) => w.id !== 'all')

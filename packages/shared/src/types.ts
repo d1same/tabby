@@ -56,6 +56,8 @@ export interface ServiceStack {
   name: string;
   iconKey: string;
   accentColor: string;
+  /** Optional 1-3 character badge overlaid on the collapsed sidebar stack icon (e.g., "PER", "CLI") */
+  badgeTag?: string;
   order: number;
 }
 
@@ -70,7 +72,7 @@ export interface TabbyWorkspaceState {
   version: number;
   workspaces: Workspace[];
   services: ServiceInstance[];
-  /** Optional named sidebar stacks (e.g. "Mail") that group multiple accounts under one sidebar icon */
+  /** Optional named sidebar stacks (e.g. "Mail", "Client O365") that group multiple accounts under one sidebar icon */
   stacks?: ServiceStack[];
   activeWorkspaceId: string;
   activeServiceId: string | null;
@@ -83,6 +85,8 @@ export interface TabbyWorkspaceState {
   startOnLogin?: boolean;
   /** Keep session-only cookies across app restarts (password vaults excluded for security) */
   keepSessionCookies?: boolean;
+  /** Gradually warm up mail & messaging tabs in the background after launch so desktop notifications fire without clicking each tab */
+  autoStartMailAndChats?: boolean;
   /** Auto-sleep idle non-chat/non-mail tabs after N minutes (0 = disabled) */
   autoSleepMinutes?: number;
   /** Auto-clear clipboard after N seconds when copying from Bitwarden/Vaultwarden (0 = disabled) */
@@ -91,6 +95,8 @@ export interface TabbyWorkspaceState {
   externalLinkMode?: 'browser' | 'popup';
   /** Base URL of local tabby-gateway inside container (or remote gateway) */
   gatewayUrl?: string;
+  /** Optional tombstone map of deleted service IDs -> ISO deletion timestamp to prevent sync resurrection */
+  deletedServiceIds?: Record<string, string>;
   /** ISO timestamp of last workspace modification (used for server sync) */
   updatedAt?: string;
 }
@@ -183,6 +189,7 @@ export interface UserAccountPublic {
 export interface AuthStatus {
   mode: AuthMode;
   needsSetup: boolean;
+  setupTokenRequired?: boolean;
   authenticated: boolean;
   locked: boolean;
   username?: string | null;

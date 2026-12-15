@@ -3,6 +3,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import {
   app,
   BrowserWindow,
@@ -11,6 +13,7 @@ import {
   Tray,
   clipboard,
   desktopCapturer,
+  dialog,
   globalShortcut,
   ipcMain,
   nativeImage,
@@ -39,20 +42,27 @@ import {
   detectSafeImageMime,
   extractOtpCode,
   isAllowedWebUrl,
+  isAutoStartService,
+  isCookieInsertCause,
   isGoogleAuthUrl,
   isGoogleSessionPartition,
   isGoogleSuiteUrl,
   isInViewCompanionTarget,
+  isLoopbackUrl,
   isMicrosoft365Url,
+  isOtpAutoCopyEligible,
   isPathContainedIn,
   isPrivateLanHost,
   isProtectedFromAutoSleep,
   isSafeCustomIconUrl,
   isSafeExternalProtocol,
   isSameAppOrOrigin,
+  isTrustedOAuthHost,
   isValidSessionPartition,
+  isVaultPartitionOrDomain,
   isVaultService,
   matchKnownBrandIconKey,
+  mergeWorkspaceStates,
   sanitizeBadgeTag,
   sanitizeStackId,
   scoreFaviconCandidate,
@@ -85,6 +95,7 @@ const CONFIG_DIR = path.join(DATA_DIR, 'config');
 const FILES_DIR = path.join(DATA_DIR, 'shared-files');
 const DOWNLOADS_DIR = IS_DOCKER ? path.join(FILES_DIR, 'Downloads') : app.getPath('downloads');
 const WORKSPACE_FILE = path.join(CONFIG_DIR, 'workspace.json');
+const WORKSPACE_BACKUP_FILE = `${WORKSPACE_FILE}.bak`;
 const WINDOW_STATE_FILE = path.join(CONFIG_DIR, 'window-state.json');
 const SYNC_CONFIG_FILE = path.join(CONFIG_DIR, 'sync.json');
 const INTERNAL_TOKEN_FILE = path.join(CONFIG_DIR, '.internal-token');
@@ -106,12 +117,14 @@ if (process.platform === 'win32') {
 if (!IS_DOCKER) {
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
-    app.quit();
+    // Exit synchronously so a second instance NEVER races on workspace.json or profiles
+    app.exit(0);
   }
 }
 
 if (IS_DOCKER) {
   app.commandLine.appendSwitch('no-sandbox');
+  app.commandLine.appendSwitch('password-store', 'basic');
   app.commandLine.appendSwitch('disable-dev-shm-usage');
   app.commandLine.appendSwitch('disable-gpu-sandbox');
   app.commandLine.appendSwitch('disable-smooth-scrolling');
@@ -305,6 +318,7 @@ function createStarterState(): TabbyWorkspaceState {
     dndEnabled: false,
     theme: 'dark',
     keepSessionCookies: true,
+    autoStartMailAndChats: true,
     autoSleepMinutes: 60,
     clipboardAutoClearSeconds: 45,
     externalLinkMode: 'browser',
@@ -316,11 +330,138 @@ let mainWindow: BrowserWindow | null = null;
 let contentBounds: Rectangle = { x: 56, y: 0, width: 1200, height: 800 };
 let contentVisible = true;
 let activeViewServiceId: string | null = null;
+let workspaceRecoveryBlockedSync = false;
+let hasUnpushedWorkspaceChanges = false;
+let lastSyncedServerUpdatedAt = '';
+
+const EXTERNAL_LINKS_PARTITION = 'external-links';
+const MAX_OPEN_POPUPS = 10;
+const DANGEROUS_DOWNLOAD_EXTENSIONS = new Set([
+  '.exe',
+  '.msi',
+  '.msp',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.vbs',
+  '.js',
+  '.jse',
+  '.hta',
+  '.scr',
+  '.lnk',
+  '.reg',
+  '.jar',
+  '.sh',
+  '.com',
+  '.pif',
+  '.wsf',
+  '.cpl',
+]);
 
 const serviceViews = new Map<string, WebContentsView>();
 const runtimeStatuses = new Map<string, ServiceRuntimeStatus>();
 const configuredPartitions = new Set<string>();
 const webContentsToServiceId = new Map<number, string>();
+const companionWebContentsToServiceId = new Map<number, string>();
+const popupWebContentsToServiceId = new Map<number, string>();
+const popupWebContentsToPartition = new Map<number, string>();
+const partitionPopups = new Map<string, Set<BrowserWindow>>();
+const authoritativeBadgeAtByService = new Map<string, number>();
+const promotedCookieKeysByPartition = new Map<string, Map<string, { url: string; name: string }>>();
+const tofuApprovedCerts = new Map<string, string>();
+const tofuPromptInFlight = new Map<string, Promise<boolean>>();
+const permissionGrantCache = new Map<string, boolean>();
+const permissionPromptInFlight = new Map<string, Promise<boolean>>();
+const externalLinkTimestamps: number[] = [];
+const downloadTimestampsByPartition = new Map<string, number[]>();
+const serviceIpcRateMap = new Map<string, number[]>();
+
+function isRateLimited(bucketKey: string, maxPerWindow: number, windowMs: number): boolean {
+  const now = Date.now();
+  const prev = serviceIpcRateMap.get(bucketKey) ?? [];
+  const recent = prev.filter((t) => now - t < windowMs);
+  if (recent.length >= maxPerWindow) {
+    serviceIpcRateMap.set(bucketKey, recent);
+    return true;
+  }
+  recent.push(now);
+  serviceIpcRateMap.set(bucketKey, recent);
+  if (serviceIpcRateMap.size > 500) {
+    for (const [k, v] of serviceIpcRateMap.entries()) {
+      if (v.length === 0 || now - v[v.length - 1] > 60_000) serviceIpcRateMap.delete(k);
+    }
+  }
+  return false;
+}
+
+function checkExternalOpenRateLimit(): boolean {
+  const now = Date.now();
+  while (externalLinkTimestamps.length > 0 && now - externalLinkTimestamps[0] >= 10_000) {
+    externalLinkTimestamps.shift();
+  }
+  if (externalLinkTimestamps.length >= 5) return false;
+  externalLinkTimestamps.push(now);
+  return true;
+}
+
+function checkDownloadRateLimit(partition: string): boolean {
+  const now = Date.now();
+  const prev = downloadTimestampsByPartition.get(partition) ?? [];
+  const recent = prev.filter((t) => now - t < 10_000);
+  if (recent.length >= 10) {
+    downloadTimestampsByPartition.set(partition, recent);
+    return false;
+  }
+  recent.push(now);
+  downloadTimestampsByPartition.set(partition, recent);
+  return true;
+}
+
+function countOpenPopups(): number {
+  let count = 0;
+  for (const set of partitionPopups.values()) {
+    for (const win of Array.from(set)) {
+      if (win.isDestroyed()) set.delete(win);
+      else count += 1;
+    }
+  }
+  return count;
+}
+
+function trackPopupWindow(win: BrowserWindow, partition: string, ownerServiceId?: string): void {
+  let set = partitionPopups.get(partition);
+  if (!set) {
+    set = new Set<BrowserWindow>();
+    partitionPopups.set(partition, set);
+  }
+  set.add(win);
+  const wcId = win.webContents.id;
+  popupWebContentsToPartition.set(wcId, partition);
+  if (ownerServiceId && partition !== EXTERNAL_LINKS_PARTITION) {
+    popupWebContentsToServiceId.set(wcId, ownerServiceId);
+  }
+  const cleanup = () => {
+    set?.delete(win);
+    if (set && set.size === 0) partitionPopups.delete(partition);
+    popupWebContentsToPartition.delete(wcId);
+    popupWebContentsToServiceId.delete(wcId);
+  };
+  win.once('closed', cleanup);
+  win.webContents.once('destroyed', cleanup);
+}
+
+function closePopupsForPartition(partition: string): void {
+  const set = partitionPopups.get(partition);
+  if (!set) return;
+  for (const win of Array.from(set)) {
+    try {
+      if (!win.isDestroyed()) win.close();
+    } catch {
+      // ignore close error
+    }
+  }
+  partitionPopups.delete(partition);
+}
 
 interface CompanionEntry {
   view: WebContentsView;
@@ -377,12 +518,56 @@ function getActiveDisplayView(serviceId: string | null): WebContentsView | undef
   return serviceViews.get(serviceId);
 }
 
+function sleepSyncBrief(ms: number): void {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback brief spin if SharedArrayBuffer is unavailable
+    }
+  }
+}
+
+function isRetryableFsLockError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES';
+}
+
 function writeFileAtomic(filePath: string, data: string, mode?: number): void {
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  let fd: number | null = null;
   try {
-    fs.writeFileSync(tmp, data, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8');
-    fs.renameSync(tmp, filePath);
+    fd = fs.openSync(tmp, 'w', mode ?? 0o600);
+    fs.writeFileSync(fd, data, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.renameSync(tmp, filePath);
+        lastErr = null;
+        break;
+      } catch (renameErr) {
+        lastErr = renameErr;
+        if (!isRetryableFsLockError(renameErr) || attempt === 4) {
+          throw renameErr;
+        }
+        sleepSyncBrief(35 * (attempt + 1));
+      }
+    }
+    if (lastErr) throw lastErr;
   } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
     try {
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
     } catch {
@@ -392,11 +577,40 @@ function writeFileAtomic(filePath: string, data: string, mode?: number): void {
   }
 }
 
-function writeWorkspaceFile(next: TabbyWorkspaceState): void {
+function readFileWithRetry(filePath: string): string {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      return fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableFsLockError(err) || attempt === 4) {
+        throw err;
+      }
+      sleepSyncBrief(40 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+function writeWorkspaceFile(next: TabbyWorkspaceState): boolean {
   try {
-    writeFileAtomic(WORKSPACE_FILE, JSON.stringify(next, null, 2));
-  } catch {
-    // ignore transient disk/AV lock error
+    if (fs.existsSync(WORKSPACE_FILE)) {
+      try {
+        const existingRaw = readFileWithRetry(WORKSPACE_FILE);
+        if (existingRaw.trim().length > 2) {
+          JSON.parse(existingRaw);
+          writeFileAtomic(WORKSPACE_BACKUP_FILE, existingRaw, 0o600);
+        }
+      } catch {
+        // do not overwrite a valid .bak with a corrupted primary
+      }
+    }
+    writeFileAtomic(WORKSPACE_FILE, JSON.stringify(next, null, 2), 0o600);
+    return true;
+  } catch (err) {
+    console.error('[tabby] Failed to persist workspace.json:', err instanceof Error ? err.message : err);
+    return false;
   }
 }
 
@@ -411,6 +625,7 @@ function sanitizeIncomingStacks(rawStacks: unknown): ServiceStack[] | undefined 
     const name = typeof item.name === 'string' ? item.name.trim().slice(0, 32) : '';
     if (!id || !name || seen.has(id)) continue;
     seen.add(id);
+    const badgeTag = sanitizeBadgeTag(item.badgeTag);
     safe.push({
       id,
       name,
@@ -419,53 +634,216 @@ function sanitizeIncomingStacks(rawStacks: unknown): ServiceStack[] | undefined 
         typeof item.accentColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(item.accentColor)
           ? item.accentColor
           : '#38BDF8',
+      ...(badgeTag ? { badgeTag } : {}),
       order: Number.isFinite(Number(item.order)) ? Number(item.order) : i,
     });
   }
   return safe.length > 0 ? safe : undefined;
 }
 
+const VALID_SERVICE_CATEGORIES = new Set<ServiceInstance['category']>([
+  'messaging',
+  'mail-calendar',
+  'social',
+  'home-tools',
+  'ai',
+  'media',
+  'custom',
+]);
+
+function sanitizeIncomingWorkspaces(rawWorkspaces: unknown): TabbyWorkspaceState['workspaces'] {
+  if (!Array.isArray(rawWorkspaces)) return [];
+  const seen = new Set<string>();
+  const out: TabbyWorkspaceState['workspaces'] = [];
+  for (let i = 0; i < Math.min(rawWorkspaces.length, 30); i += 1) {
+    const w = rawWorkspaces[i] as { id?: unknown; name?: unknown; icon?: unknown; order?: unknown } | null;
+    if (!w || typeof w !== 'object' || typeof w.id !== 'string' || typeof w.name !== 'string') continue;
+    const id = w.id.trim().slice(0, 64);
+    const name = w.name.trim().slice(0, 48);
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name,
+      icon: typeof w.icon === 'string' && w.icon.trim() ? w.icon.trim().slice(0, 40) : 'folder',
+      order: Number.isFinite(Number(w.order)) ? Number(w.order) : i,
+    });
+  }
+  return out;
+}
+
+function sanitizeDeletedServiceIds(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 500) break;
+    const id = k.trim().slice(0, 96);
+    if (!id || id === '__proto__' || id === 'constructor' || id === 'prototype') continue;
+    if (typeof v === 'string' && Number.isFinite(Date.parse(v))) {
+      out[id] = v;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
 function sanitizeIncomingService(svc: ServiceInstance): ServiceInstance | null {
   if (!svc || typeof svc !== 'object') return null;
-  if (!svc.id || typeof svc.id !== 'string') return null;
-  if (!isAllowedWebUrl(svc.url)) return null;
+  if (typeof svc.id !== 'string' || !svc.id.trim()) return null;
+  if (typeof svc.url !== 'string' || !isAllowedWebUrl(svc.url)) return null;
   if (!isValidSessionPartition(svc.sessionPartition)) return null;
+  const id = svc.id.trim().slice(0, 96);
+  const presetId = typeof svc.presetId === 'string' && svc.presetId.trim() ? svc.presetId.trim().slice(0, 64) : 'custom';
+  const name = typeof svc.name === 'string' && svc.name.trim() ? svc.name.trim().slice(0, 80) : 'App';
+  const category = VALID_SERVICE_CATEGORIES.has(svc.category) ? svc.category : 'custom';
+  const workspaceIds = Array.isArray(svc.workspaceIds)
+    ? Array.from(
+        new Set(
+          svc.workspaceIds
+            .filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+            .slice(0, 30)
+            .map((w) => w.trim().slice(0, 64))
+        )
+      )
+    : ['all'];
+  if (!workspaceIds.includes('all')) workspaceIds.unshift('all');
+  const accentColor =
+    typeof svc.accentColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(svc.accentColor)
+      ? svc.accentColor
+      : '#38BDF8';
+  const iconKey = typeof svc.iconKey === 'string' && svc.iconKey.trim() ? svc.iconKey.trim().slice(0, 48) : 'globe';
   const customIconUrl =
-    svc.customIconUrl && isSafeCustomIconUrl(svc.customIconUrl) ? svc.customIconUrl : undefined;
+    typeof svc.customIconUrl === 'string' && svc.customIconUrl && isSafeCustomIconUrl(svc.customIconUrl)
+      ? svc.customIconUrl
+      : undefined;
   const badgeTag = sanitizeBadgeTag(svc.badgeTag);
   const stackId = sanitizeStackId(svc.stackId);
+  const createdAt =
+    typeof svc.createdAt === 'string' && Number.isFinite(Date.parse(svc.createdAt))
+      ? svc.createdAt
+      : new Date().toISOString();
+
   return {
-    ...svc,
-    customIconUrl,
-    ...(badgeTag ? { badgeTag } : { badgeTag: undefined }),
-    ...(stackId ? { stackId } : { stackId: undefined }),
+    id,
+    presetId,
+    name,
+    url: svc.url,
+    category,
+    workspaceIds,
+    accentColor,
+    iconKey,
+    ...(customIconUrl ? { customIconUrl } : {}),
+    ...(badgeTag ? { badgeTag } : {}),
+    ...(stackId ? { stackId } : {}),
+    sessionPartition: svc.sessionPartition,
+    muted: Boolean(svc.muted),
+    notificationsEnabled: svc.notificationsEnabled !== false,
+    pinned: Boolean(svc.pinned),
     zoomFactor: Number.isFinite(Number(svc.zoomFactor)) ? Math.min(2, Math.max(0.5, Number(svc.zoomFactor))) : 1,
+    order: Number.isFinite(Number(svc.order)) ? Number(svc.order) : 0,
+    createdAt,
+  };
+}
+
+function parseWorkspaceFileSafe(filePath: string): TabbyWorkspaceState | null {
+  if (!fs.existsSync(filePath)) return null;
+  const raw = readFileWithRetry(filePath);
+  const parsed = JSON.parse(raw) as TabbyWorkspaceState;
+  if (!parsed || !Array.isArray(parsed.services) || !Array.isArray(parsed.workspaces)) {
+    return null;
+  }
+  const safeServices = parsed.services
+    .slice(0, 200)
+    .map((s) => sanitizeIncomingService(s))
+    .filter((s): s is ServiceInstance => s !== null);
+  const safeWorkspaces = sanitizeIncomingWorkspaces(parsed.workspaces);
+  const safeStacks = sanitizeIncomingStacks(parsed.stacks);
+  const safeDeleted = sanitizeDeletedServiceIds(parsed.deletedServiceIds);
+  const starterWorkspaces = createStarterState().workspaces;
+  return {
+    version: 1,
+    workspaces: safeWorkspaces.length > 0 ? safeWorkspaces : starterWorkspaces,
+    ...(safeStacks ? { stacks: safeStacks } : {}),
+    services: safeServices,
+    activeWorkspaceId:
+      typeof parsed.activeWorkspaceId === 'string' && parsed.activeWorkspaceId.trim()
+        ? parsed.activeWorkspaceId.trim().slice(0, 64)
+        : 'all',
+    activeServiceId:
+      parsed.activeServiceId && safeServices.some((s) => s.id === parsed.activeServiceId)
+        ? parsed.activeServiceId
+        : safeServices[0]?.id ?? null,
+    sidebarCollapsed: parsed.sidebarCollapsed !== false,
+    showTopBar: Boolean(parsed.showTopBar),
+    dndEnabled: Boolean(parsed.dndEnabled),
+    theme: parsed.theme === 'light' ? 'light' : 'dark',
+    keepSessionCookies: parsed.keepSessionCookies !== false,
+    autoStartMailAndChats: parsed.autoStartMailAndChats !== false,
+    autoSleepMinutes:
+      typeof parsed.autoSleepMinutes === 'number' && Number.isFinite(parsed.autoSleepMinutes)
+        ? Math.max(0, Math.min(1440, Math.round(parsed.autoSleepMinutes)))
+        : 60,
+    clipboardAutoClearSeconds:
+      typeof parsed.clipboardAutoClearSeconds === 'number' && Number.isFinite(parsed.clipboardAutoClearSeconds)
+        ? Math.max(0, Math.min(600, Math.round(parsed.clipboardAutoClearSeconds)))
+        : 45,
+    externalLinkMode: parsed.externalLinkMode === 'popup' ? 'popup' : 'browser',
+    ...(typeof parsed.startOnLogin === 'boolean' ? { startOnLogin: parsed.startOnLogin } : {}),
+    ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
+    ...(safeDeleted ? { deletedServiceIds: safeDeleted } : {}),
   };
 }
 
 function loadWorkspaceState(): TabbyWorkspaceState {
-  if (fs.existsSync(WORKSPACE_FILE)) {
+  const primaryExists = fs.existsSync(WORKSPACE_FILE);
+  if (primaryExists) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf8')) as TabbyWorkspaceState;
-      if (Array.isArray(parsed.services) && Array.isArray(parsed.workspaces)) {
-        const safeServices = parsed.services
-          .map((s) => sanitizeIncomingService(s))
-          .filter((s): s is ServiceInstance => s !== null);
-        const safeStacks = sanitizeIncomingStacks(parsed.stacks);
-        return {
-          ...parsed,
-          ...(safeStacks ? { stacks: safeStacks } : { stacks: undefined }),
-          services: safeServices,
-          activeServiceId:
-            parsed.activeServiceId && safeServices.some((s) => s.id === parsed.activeServiceId)
-              ? parsed.activeServiceId
-              : safeServices[0]?.id ?? null,
-        };
+      const loaded = parseWorkspaceFileSafe(WORKSPACE_FILE);
+      if (loaded) return loaded;
+    } catch (err) {
+      console.error('[tabby] Failed to read primary workspace.json, trying backup:', err instanceof Error ? err.message : err);
+    }
+
+    // Automatic fallback to verified .bak copy so transient AV locks / power loss NEVER wipe accounts
+    if (fs.existsSync(WORKSPACE_BACKUP_FILE)) {
+      try {
+        const recovered = parseWorkspaceFileSafe(WORKSPACE_BACKUP_FILE);
+        if (recovered) {
+          writeFileAtomic(WORKSPACE_FILE, JSON.stringify(recovered, null, 2), 0o600);
+          return recovered;
+        }
+      } catch (bakErr) {
+        console.error('[tabby] Backup workspace.json.bak also failed:', bakErr instanceof Error ? bakErr.message : bakErr);
+      }
+    }
+
+    // Quarantine unrecoverable primary file instead of silently overwriting it with starter defaults,
+    // and block auto-sync push so defaults can never clobber the remote server!
+    try {
+      const quarantine = `${WORKSPACE_FILE}.corrupt.${Date.now()}`;
+      fs.renameSync(WORKSPACE_FILE, quarantine);
+      console.error(`[tabby] Quarantined corrupted workspace file to ${quarantine}`);
+    } catch {
+      // ignore quarantine failure
+    }
+    workspaceRecoveryBlockedSync = true;
+    return createStarterState();
+  }
+
+  // First-ever launch (no workspace.json yet): check if .bak exists before creating starter state
+  if (fs.existsSync(WORKSPACE_BACKUP_FILE)) {
+    try {
+      const recovered = parseWorkspaceFileSafe(WORKSPACE_BACKUP_FILE);
+      if (recovered) {
+        writeFileAtomic(WORKSPACE_FILE, JSON.stringify(recovered, null, 2), 0o600);
+        return recovered;
       }
     } catch {
       // fall through to starter state
     }
   }
+
   const initial = createStarterState();
   writeWorkspaceFile(initial);
   return initial;
@@ -493,6 +871,10 @@ function saveWorkspaceState(
     : { ...next, updatedAt: new Date().toISOString() };
   workspaceState = stamped;
   lastWrittenWorkspaceUpdatedAt = stamped.updatedAt || '';
+  if (!options?.skipSyncPush) {
+    workspaceRecoveryBlockedSync = false;
+    hasUnpushedWorkspaceChanges = true;
+  }
   if (refreshTrayMenuHook) {
     refreshTrayMenuHook();
   }
@@ -509,7 +891,7 @@ function saveWorkspaceState(
     }
     writeWorkspaceFile(stamped);
   }
-  if (!options?.skipSyncPush && scheduleSyncPushHook) {
+  if (!options?.skipSyncPush && !workspaceRecoveryBlockedSync && scheduleSyncPushHook) {
     scheduleSyncPushHook();
   }
 }
@@ -518,13 +900,131 @@ workspaceState = loadWorkspaceState();
 lastWrittenWorkspaceUpdatedAt = workspaceState.updatedAt || '';
 
 const serviceLastActiveAt = new Map<string, number>();
-const persistingCookieKeys = new Set<string>();
+const pendingCookiePromotions = new Map<string, NodeJS.Timeout>();
+const pendingPartitionFlushes = new Map<string, NodeJS.Timeout>();
 
-async function flushAllSessionStores(timeoutMs = 1800): Promise<void> {
-  const partitions = Array.from(configuredPartitions);
-  if (partitions.length === 0) return;
-  const tasks = partitions.map(async (partition) => {
+function cancelPendingCookieOpsForPartition(partition: string): void {
+  const prefix = `${partition}|`;
+  for (const [key, timer] of Array.from(pendingCookiePromotions.entries())) {
+    if (key.startsWith(prefix)) {
+      clearTimeout(timer);
+      pendingCookiePromotions.delete(key);
+    }
+  }
+  const flushTimer = pendingPartitionFlushes.get(partition);
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    pendingPartitionFlushes.delete(partition);
+  }
+}
+
+function recordPromotedCookie(partition: string, dedupeKey: string, url: string, name: string): void {
+  let map = promotedCookieKeysByPartition.get(partition);
+  if (!map) {
+    map = new Map<string, { url: string; name: string }>();
+    promotedCookieKeysByPartition.set(partition, map);
+  }
+  map.set(dedupeKey, { url, name });
+}
+
+async function demotePromotedSessionCookies(): Promise<void> {
+  for (const timer of pendingCookiePromotions.values()) clearTimeout(timer);
+  pendingCookiePromotions.clear();
+  for (const [partition, promoted] of Array.from(promotedCookieKeysByPartition.entries())) {
     try {
+      const ses = session.fromPartition(partition);
+      for (const entry of promoted.values()) {
+        await ses.cookies.remove(entry.url, entry.name).catch(() => {});
+      }
+      await ses.cookies.flushStore().catch(() => {});
+    } catch {
+      // ignore demotion error
+    }
+  }
+  promotedCookieKeysByPartition.clear();
+}
+
+function cleanupOrphanedPartitionIfUnused(partition: string): void {
+  if (!partition || !partition.startsWith('persist:service-')) return;
+  const stillUsed = workspaceState.services.some((s) => s.sessionPartition === partition);
+  if (stillUsed) return;
+  cancelPendingCookieOpsForPartition(partition);
+  closePopupsForPartition(partition);
+  promotedCookieKeysByPartition.delete(partition);
+  configuredPartitions.delete(partition);
+  void (async () => {
+    try {
+      const ses = session.fromPartition(partition);
+      await ses.clearStorageData();
+      await ses.clearCache();
+      await ses.clearAuthCache();
+      await ses.cookies.flushStore().catch(() => {});
+    } catch {
+      // ignore orphaned partition cleanup failure
+    }
+  })();
+}
+
+function schedulePartitionFlush(partition: string): void {
+  if (isQuitting) return;
+  const existing = pendingPartitionFlushes.get(partition);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    pendingPartitionFlushes.delete(partition);
+    try {
+      const ses = session.fromPartition(partition);
+      ses.flushStorageData();
+      void ses.cookies.flushStore().catch(() => {});
+    } catch {
+      // ignore flush error
+    }
+  }, 5000);
+  pendingPartitionFlushes.set(partition, timer);
+}
+
+async function promoteSessionCookiesForPartition(partition: string): Promise<void> {
+  if (workspaceState.keepSessionCookies === false) return;
+  if (partition === EXTERNAL_LINKS_PARTITION) return;
+  try {
+    const ses = session.fromPartition(partition);
+    const cookies = await ses.cookies.get({});
+    for (const cookie of cookies) {
+      const plan = buildPersistedCookieDetails(cookie, partition, workspaceState.services);
+      if (!plan) continue;
+      try {
+        await ses.cookies.set(plan.details);
+        const cleanDomain = (cookie.domain || '').replace(/^\./, '');
+        const dedupeKey = `${partition}|${cleanDomain}|${cookie.path || '/'}|${cookie.name}`;
+        recordPromotedCookie(partition, dedupeKey, plan.details.url, cookie.name);
+      } catch {
+        // ignore cookies rejected by browser prefix/SameSite rules
+      }
+    }
+  } catch {
+    // ignore partition enumeration error
+  }
+}
+
+async function flushAllSessionStores(timeoutMs = 5000, sweepSessionCookies = false): Promise<void> {
+  const partitions = new Set<string>(configuredPartitions);
+  for (const svc of workspaceState.services) {
+    if (isValidSessionPartition(svc.sessionPartition) && serviceViews.has(svc.id)) {
+      partitions.add(svc.sessionPartition);
+    }
+  }
+  partitions.delete(EXTERNAL_LINKS_PARTITION);
+  if (partitions.size === 0) return;
+
+  for (const timer of pendingCookiePromotions.values()) clearTimeout(timer);
+  pendingCookiePromotions.clear();
+  for (const timer of pendingPartitionFlushes.values()) clearTimeout(timer);
+  pendingPartitionFlushes.clear();
+
+  const tasks = Array.from(partitions).map(async (partition) => {
+    try {
+      if (sweepSessionCookies) {
+        await promoteSessionCookiesForPartition(partition);
+      }
       const ses = session.fromPartition(partition);
       ses.flushStorageData();
       await ses.cookies.flushStore();
@@ -533,14 +1033,32 @@ async function flushAllSessionStores(timeoutMs = 1800): Promise<void> {
     }
   });
   await Promise.race([
-    Promise.allSettled(tasks),
+    Promise.allSettled(tasks).then(() => new Promise<void>((resolve) => setTimeout(resolve, 120))),
     new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
   ]);
 }
 
-// Vault clipboard auto-clear: stores ONLY SHA-256 digest of copied secret (never plaintext in RAM)
+// Vault & OTP clipboard auto-clear: stores ONLY SHA-256 digest of copied secret (never plaintext in RAM)
 let vaultClipboardTimer: NodeJS.Timeout | null = null;
 let vaultClipboardHash: string | null = null;
+
+async function notifyGatewayClipboardCleared(): Promise<void> {
+  if (!IS_DOCKER) return;
+  try {
+    const token = readInternalToken();
+    await fetch(`${GATEWAY_INTERNAL_URL}/api/internal/clipboard-cleared`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'x-tabby-internal-token': token } : {}),
+      },
+      body: '{}',
+      signal: AbortSignal.timeout(3000),
+    });
+  } catch {
+    // ignore transient gateway disconnect
+  }
+}
 
 async function clearVaultClipboardIfUnchanged(): Promise<void> {
   if (vaultClipboardTimer) {
@@ -556,11 +1074,22 @@ async function clearVaultClipboardIfUnchanged(): Promise<void> {
       const currentHash = crypto.createHash('sha256').update(current).digest('hex');
       if (currentHash === expected) {
         clipboard.clear();
+        await notifyGatewayClipboardCleared();
       }
     }
   } catch {
     // ignore clipboard read errors
   }
+}
+
+function scheduleVaultClipboardClearForText(text: string): void {
+  const clearSec = workspaceState.clipboardAutoClearSeconds ?? 45;
+  if (clearSec <= 0 || !text) return;
+  if (vaultClipboardTimer) clearTimeout(vaultClipboardTimer);
+  vaultClipboardHash = crypto.createHash('sha256').update(text).digest('hex');
+  vaultClipboardTimer = setTimeout(() => {
+    void clearVaultClipboardIfUnchanged();
+  }, clearSec * 1000);
 }
 
 function scheduleVaultClipboardClear(): void {
@@ -571,11 +1100,7 @@ function scheduleVaultClipboardClear(): void {
       try {
         const text = await Promise.resolve(clipboard.readText());
         if (!text) return;
-        if (vaultClipboardTimer) clearTimeout(vaultClipboardTimer);
-        vaultClipboardHash = crypto.createHash('sha256').update(text).digest('hex');
-        vaultClipboardTimer = setTimeout(() => {
-          void clearVaultClipboardIfUnchanged();
-        }, clearSec * 1000);
+        scheduleVaultClipboardClearForText(text);
       } catch {
         // ignore clipboard read errors
       }
@@ -584,16 +1109,114 @@ function scheduleVaultClipboardClear(): void {
 }
 
 function uniqueDownloadPath(fileName: string): string {
-  const safe = path.basename(fileName || 'download.bin').replace(/[\x00-\x1f<>:"/\\|?*]/g, '_');
+  const rawBase = path.basename(String(fileName || 'download.bin')).trim();
+  const sanitized = rawBase
+    .replace(/[\x00-\x1f<>:"/\\|?*]/g, '_')
+    .trim()
+    .replace(/^\.+/, '');
+  const safe = (sanitized || 'download.bin').slice(0, 180);
   const ext = path.extname(safe);
   const stem = ext ? safe.slice(0, -ext.length) : safe;
-  let candidate = safe;
-  let i = 1;
-  while (fs.existsSync(path.join(DOWNLOADS_DIR, candidate))) {
-    candidate = `${stem} (${i})${ext}`;
-    i += 1;
+
+  for (let i = 0; i < 1000; i += 1) {
+    const candidate = i === 0 ? safe : `${stem} (${i})${ext}`;
+    const fullPath = path.join(DOWNLOADS_DIR, candidate);
+    try {
+      const fd = fs.openSync(fullPath, 'wx', 0o600);
+      fs.closeSync(fd);
+      return fullPath;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') continue;
+      throw err;
+    }
   }
-  return path.join(DOWNLOADS_DIR, candidate);
+  const fallback = `${stem}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+  const fullFallback = path.join(DOWNLOADS_DIR, fallback);
+  const fd = fs.openSync(fullFallback, 'wx', 0o600);
+  fs.closeSync(fd);
+  return fullFallback;
+}
+
+function resolveServiceForPartitionOrigin(partition: string, origin: string): ServiceInstance | undefined {
+  const candidates = workspaceState.services.filter((s) => s.sessionPartition === partition);
+  if (candidates.length === 0) return undefined;
+  if (candidates.length === 1) {
+    if (!origin) return candidates[0];
+    return isSameAppOrOrigin(origin, candidates[0].url, partition) ? candidates[0] : undefined;
+  }
+  if (!origin) return undefined;
+  const exactOrigin = candidates.find((s) => {
+    try {
+      return new URL(s.url).origin === origin;
+    } catch {
+      return false;
+    }
+  });
+  if (exactOrigin) return exactOrigin;
+  const sameApp = candidates.find((s) => isSameAppOrOrigin(origin, s.url, partition));
+  return sameApp;
+}
+
+function promptUserForPermission(
+  svc: ServiceInstance,
+  origin: string,
+  permission: 'media' | 'clipboard-read'
+): Promise<boolean> {
+  const cacheKey = `${svc.id}|${origin}|${permission}`;
+  const cached = permissionGrantCache.get(cacheKey);
+  if (cached !== undefined) return Promise.resolve(cached);
+
+  const inFlight = permissionPromptInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const label = permission === 'media' ? 'camera and microphone' : 'clipboard contents';
+  const task = (async () => {
+    try {
+      const parentWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const res = parentWin
+        ? await dialog.showMessageBox(parentWin, {
+            type: 'question',
+            buttons: ['Allow', 'Deny'],
+            defaultId: 1,
+            cancelId: 1,
+            noLink: true,
+            title: 'Permission Request',
+            message: `Allow ${svc.name} to access your ${label}?`,
+            detail: `Origin: ${origin}\n\nThis choice will be remembered for this session.`,
+          })
+        : await dialog.showMessageBox({
+            type: 'question',
+            buttons: ['Allow', 'Deny'],
+            defaultId: 1,
+            cancelId: 1,
+            noLink: true,
+            title: 'Permission Request',
+            message: `Allow ${svc.name} to access your ${label}?`,
+            detail: `Origin: ${origin}\n\nThis choice will be remembered for this session.`,
+          });
+      const granted = res.response === 0;
+      permissionGrantCache.set(cacheKey, granted);
+      return granted;
+    } catch {
+      return false;
+    } finally {
+      permissionPromptInFlight.delete(cacheKey);
+    }
+  })();
+
+  permissionPromptInFlight.set(cacheKey, task);
+  return task;
+}
+
+function installDockerLoopbackBlocker(ses: Electron.Session): void {
+  if (!IS_DOCKER) return;
+  ses.webRequest.onBeforeRequest({ urls: ['*://*/*'] }, (details, callback) => {
+    if (isLoopbackUrl(details.url)) {
+      callback({ cancel: true });
+      return;
+    }
+    callback({});
+  });
 }
 
 function configurePartitionSession(partition: string, serviceUrl?: string): Electron.Session {
@@ -603,87 +1226,323 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
   if (configuredPartitions.has(partition)) return ses;
   configuredPartitions.add(partition);
 
-  // Optional "Keep Session Cookies Across Restarts": promotes session-only cookies to 30-day persistent cookies
-  // while strictly preserving Secure/HttpOnly/SameSite/HostOnly invariants and excluding password vaults.
-  ses.cookies.on('changed', (_event, cookie, cause, removed) => {
-    if (workspaceState.keepSessionCookies === false) return;
-    if (removed || cause !== 'explicit') return;
+  const isExternalPartition = partition === EXTERNAL_LINKS_PARTITION;
+  installDockerLoopbackBlocker(ses);
 
-    const plan = buildPersistedCookieDetails(cookie, partition, workspaceState.services);
-    if (!plan) return;
-    if (persistingCookieKeys.has(plan.dedupeKey)) return;
-    persistingCookieKeys.add(plan.dedupeKey);
+  // "Keep Session Cookies Across Restarts" (Electron 45 compatible):
+  // Promotes newly inserted session-only cookies to 30-day persistent cookies via a race-free 200ms debounce
+  // that re-reads the live cookie before setting (prevents stale OAuth overwrites or resurrecting deleted cookies)
+  // while strictly preserving Secure/HttpOnly/SameSite/HostOnly invariants and excluding password vaults,
+  // high-privilege admin portals, CHIPS partitioned cookies, & OIDC nonces.
+  if (!isExternalPartition) {
+    ses.cookies.on('changed', (_event, cookie, cause, removed) => {
+      const cleanDomain = (cookie.domain || '').replace(/^\./, '');
+      const cookiePath = cookie.path || '/';
+      const dedupeKey = `${partition}|${cleanDomain}|${cookiePath}|${cookie.name}`;
 
-    ses.cookies
-      .set(plan.details)
-      .catch(() => {
-        // ignore cookies rejected by browser prefix/SameSite rules
-      })
-      .finally(() => {
-        setTimeout(() => persistingCookieKeys.delete(plan.dedupeKey), 2000);
+      if (removed) {
+        const pending = pendingCookiePromotions.get(dedupeKey);
+        if (pending) {
+          clearTimeout(pending);
+          pendingCookiePromotions.delete(dedupeKey);
+        }
+        promotedCookieKeysByPartition.get(partition)?.delete(dedupeKey);
+        schedulePartitionFlush(partition);
+        return;
+      }
+
+      schedulePartitionFlush(partition);
+
+      if (workspaceState.keepSessionCookies === false) return;
+      if (!isCookieInsertCause(cause)) return;
+
+      const initialPlan = buildPersistedCookieDetails(cookie, partition, workspaceState.services);
+      if (!initialPlan) return;
+
+      const prevTimer = pendingCookiePromotions.get(dedupeKey);
+      if (prevTimer) clearTimeout(prevTimer);
+
+      const expectedValue = cookie.value;
+      const timer = setTimeout(() => {
+        pendingCookiePromotions.delete(dedupeKey);
+        if (workspaceState.keepSessionCookies === false) return;
+        void (async () => {
+          try {
+            const liveMatches = await ses.cookies.get({
+              domain: cookie.domain,
+              name: cookie.name,
+              path: cookiePath,
+            });
+            const live = liveMatches.find(
+              (c) =>
+                c.name === cookie.name &&
+                (c.path || '/') === cookiePath &&
+                c.domain === cookie.domain &&
+                c.session === true &&
+                !c.expirationDate &&
+                c.value === expectedValue
+            );
+            if (!live) return;
+            const livePlan = buildPersistedCookieDetails(live, partition, workspaceState.services);
+            if (!livePlan) return;
+            await ses.cookies.set(livePlan.details);
+            recordPromotedCookie(partition, dedupeKey, livePlan.details.url, cookie.name);
+          } catch {
+            // ignore cookies rejected by browser prefix/SameSite rules
+          }
+        })();
+      }, 200);
+      pendingCookiePromotions.set(dedupeKey, timer);
+    });
+  }
+
+  // Intercept ServiceWorker notifications & Badging API (Google Messages/SMS, Telegram, Outlook, WhatsApp push)
+  // while strictly excluding Google Sign-In origins and ephemeral external links.
+  if (!isExternalPartition) {
+    try {
+      if (typeof ses.registerPreloadScript === 'function') {
+        ses.registerPreloadScript({
+          id: `tabby-sw-${partition}`,
+          type: 'service-worker',
+          filePath: path.join(__dirname, 'swPreload.js'),
+          excludeMatches: [
+            'https://accounts.google.com/*',
+            'https://accounts.youtube.com/*',
+            'https://oauth2.googleapis.com/*',
+          ],
+        });
+      }
+      const attachedSwIds = new Set<number>();
+      const bindWorker = (versionId: number) => {
+        if (attachedSwIds.has(versionId)) return;
+        const worker = ses.serviceWorkers?.getWorkerFromVersionID?.(versionId);
+        if (!worker || worker.isDestroyed()) return;
+        attachedSwIds.add(versionId);
+
+        let trustedSwOrigin = '';
+        try {
+          const info = ses.serviceWorkers?.getInfoFromVersionID?.(versionId);
+          if (info?.scope && isAllowedWebUrl(info.scope)) {
+            trustedSwOrigin = new URL(info.scope).origin;
+          }
+        } catch {
+          trustedSwOrigin = '';
+        }
+
+        const resolveOrigin = (payload: Record<string, unknown>): string => {
+          if (trustedSwOrigin) return trustedSwOrigin;
+          const claimed = typeof payload?.origin === 'string' ? payload.origin : '';
+          return isAllowedWebUrl(claimed) ? new URL(claimed).origin : '';
+        };
+
+        worker.ipc.on('tabby:sw-notification', (_ev, payload: Record<string, unknown>) => {
+          const origin = resolveOrigin(payload);
+          if (!origin) return;
+          const matched = resolveServiceForPartitionOrigin(partition, origin);
+          if (!matched) return;
+          let targetUrl: string | undefined;
+          if (typeof payload?.targetUrl === 'string' && isAllowedWebUrl(payload.targetUrl)) {
+            try {
+              if (new URL(payload.targetUrl).origin === origin) {
+                targetUrl = payload.targetUrl;
+              }
+            } catch {
+              targetUrl = undefined;
+            }
+          }
+          handleIncomingServiceNotification(matched, {
+            notifId: typeof payload?.notifId === 'string' ? payload.notifId : undefined,
+            title: typeof payload?.title === 'string' ? payload.title : undefined,
+            body: typeof payload?.body === 'string' ? payload.body : undefined,
+            tag: typeof payload?.tag === 'string' ? payload.tag : undefined,
+            silent: Boolean(payload?.silent),
+            targetUrl,
+          });
+        });
+        worker.ipc.on('tabby:sw-badge-update', (_ev, payload: Record<string, unknown>) => {
+          const origin = resolveOrigin(payload);
+          if (!origin) return;
+          const matched = resolveServiceForPartitionOrigin(partition, origin);
+          if (!matched) return;
+          if (isRateLimited(`sw-badge:${matched.id}`, 10, 2000)) return;
+          handleServiceBadgeUpdate(matched.id, {
+            unreadCount: Number(payload?.unreadCount) || 0,
+            hasUnreadDot: Boolean(payload?.hasUnreadDot),
+            source: 'badging-api',
+          });
+        });
+      };
+      ses.serviceWorkers?.on('running-status-changed', (details) => {
+        if (details.runningStatus === 'running') {
+          bindWorker(details.versionId);
+        } else if (details.runningStatus === 'stopped') {
+          attachedSwIds.delete(details.versionId);
+        }
       });
-  });
+    } catch {
+      // non-fatal if runtime lacks service-worker preload hooks
+    }
+  }
 
-  ses.setPermissionRequestHandler((wc, permission, callback) => {
+  const resolveServiceForWc = (wc: Electron.WebContents | null): ServiceInstance | undefined => {
+    if (!wc) return undefined;
+    const svcId =
+      webContentsToServiceId.get(wc.id) ??
+      companionWebContentsToServiceId.get(wc.id) ??
+      popupWebContentsToServiceId.get(wc.id);
+    return svcId ? workspaceState.services.find((s) => s.id === svcId) : undefined;
+  };
+
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const isMainFrame = details?.isMainFrame !== false;
+    const requestingUrl = details?.requestingUrl || wc.getURL() || '';
+    const origin = (() => {
+      try {
+        return requestingUrl ? new URL(requestingUrl).origin : '';
+      } catch {
+        return '';
+      }
+    })();
+    const reqHost = (() => {
+      try {
+        return requestingUrl ? new URL(requestingUrl).hostname : '';
+      } catch {
+        return '';
+      }
+    })();
+    const svc = isExternalPartition ? undefined : resolveServiceForWc(wc);
+    const isSameApp = Boolean(svc && origin && isSameAppOrOrigin(origin, svc.url, partition));
+    const isOAuthHost = Boolean(requestingUrl && isTrustedOAuthHost(requestingUrl));
+
+    // Always grant 'notifications' to registered web apps so DND never poisons Gmail/Outlook's own notification setting;
+    // Tabby enforces DND + per-account mute inside handleIncomingServiceNotification().
     if (permission === 'notifications') {
-      callback(!workspaceState.dndEnabled);
+      callback(!isExternalPartition && Boolean(svc) && (isMainFrame || isSameApp));
       return;
     }
     if (permission === 'clipboard-sanitized-write') {
-      const svcId = webContentsToServiceId.get(wc.id);
-      const svc = svcId ? workspaceState.services.find((s) => s.id === svcId) : undefined;
-      if (isVaultService(svc)) {
+      if (isVaultService(svc) || isVaultPartitionOrDomain(partition, workspaceState.services, reqHost)) {
         scheduleVaultClipboardClear();
       }
-      callback(true);
+      callback(isMainFrame && (!svc || isSameApp || isOAuthHost));
       return;
     }
-    const allowed = new Set([
-      'media',
-      'mediaKeySystem',
-      'clipboard-read',
-      'clipboard-sanitized-write',
-      'fullscreen',
-      'display-capture',
-      'pointerLock',
-      'idle-detection',
-      'speaker-selection',
-      'openExternal',
-      'publickey-credentials-get',
-      'publickey-credentials-create',
-    ]);
-    callback(allowed.has(permission));
+    if (permission === 'clipboard-read' || permission === 'media') {
+      if (isExternalPartition || !svc || !isMainFrame || !isSameApp || !origin) {
+        callback(false);
+        return;
+      }
+      void promptUserForPermission(svc, origin, permission).then((granted) => callback(granted));
+      return;
+    }
+    if (permission === 'openExternal') {
+      const extUrl = (details as Electron.OpenExternalPermissionRequest | undefined)?.externalURL || '';
+      callback(isMainFrame && isSafeExternalProtocol(extUrl) && checkExternalOpenRateLimit());
+      return;
+    }
+    // Passkeys / Windows Hello / Bitwarden WebAuthn: allow on main-frame same-app OR trusted OAuth IdP (never external-links)
+    const permName = String(permission);
+    if (permName === 'publickey-credentials-get' || permName === 'publickey-credentials-create') {
+      callback(!isExternalPartition && isMainFrame && (isSameApp || isOAuthHost));
+      return;
+    }
+    // Storage access (M365 silent token refresh) & background sync
+    if (permission === 'storage-access' || permission === 'top-level-storage-access') {
+      const allowM365Refresh = Boolean(svc && isMicrosoft365Url(svc.url) && isOAuthHost);
+      callback(!isExternalPartition && Boolean(svc) && (isSameApp || allowM365Refresh));
+      return;
+    }
+    if (
+      permission === 'display-capture' ||
+      permission === 'background-sync' ||
+      permission === 'periodic-background-sync' ||
+      permission === 'persistent-storage' ||
+      permission === 'idle-detection'
+    ) {
+      callback(!isExternalPartition && Boolean(svc) && isMainFrame && isSameApp);
+      return;
+    }
+    const basicAllowed = new Set(['mediaKeySystem', 'fullscreen', 'pointerLock', 'speaker-selection']);
+    callback(basicAllowed.has(permission) && (isMainFrame || isSameApp));
   });
 
-  // Enable feature detection for Passkeys / Windows Hello / hardware FIDO2 security keys (hid/serial/usb)
-  ses.setPermissionCheckHandler((_wc, permission) => {
+  // Feature detection for Passkeys / Windows Hello, Persistent Storage, Storage Access (M365 silent refresh), & Media
+  ses.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
+    const isMainFrame = details?.isMainFrame !== false;
+    const svc = isExternalPartition ? undefined : resolveServiceForWc(wc);
+    const origin = requestingOrigin || '';
+    const isSameApp = Boolean(svc && origin && isSameAppOrOrigin(origin, svc.url, partition));
+    const isOAuthHost = Boolean(origin && isTrustedOAuthHost(origin));
+
     if (permission === 'notifications') {
-      return !workspaceState.dndEnabled;
+      return !isExternalPartition && Boolean(svc) && (isMainFrame || isSameApp);
     }
-    const allowedChecks = new Set([
-      'media',
+    if (permission === 'clipboard-read' || permission === 'media') {
+      if (isExternalPartition || !svc || !isMainFrame || !isSameApp) return false;
+      const cached = permissionGrantCache.get(`${svc.id}|${origin}|${permission}`);
+      return cached === true;
+    }
+    const permName = String(permission);
+    if (permName === 'publickey-credentials-get' || permName === 'publickey-credentials-create') {
+      return !isExternalPartition && isMainFrame && (isSameApp || isOAuthHost);
+    }
+    if (permission === 'storage-access' || permission === 'top-level-storage-access') {
+      const allowM365Refresh = Boolean(svc && isMicrosoft365Url(svc.url) && isOAuthHost);
+      return !isExternalPartition && Boolean(svc) && (isSameApp || allowM365Refresh);
+    }
+    if (
+      permission === 'display-capture' ||
+      permission === 'background-sync' ||
+      permission === 'periodic-background-sync' ||
+      permission === 'persistent-storage' ||
+      permission === 'idle-detection'
+    ) {
+      return !isExternalPartition && Boolean(svc) && isMainFrame && isSameApp;
+    }
+    const basicChecks = new Set([
       'mediaKeySystem',
-      'clipboard-read',
       'clipboard-sanitized-write',
       'fullscreen',
-      'display-capture',
       'pointerLock',
-      'idle-detection',
       'speaker-selection',
-      'hid',
-      'serial',
-      'usb',
-      'publickey-credentials-get',
-      'publickey-credentials-create',
     ]);
-    return allowedChecks.has(permission);
+    return basicChecks.has(permission) && (isMainFrame || isSameApp);
   });
 
   // Enable screen sharing in Discord, Google Meet, WhatsApp, Slack, and Teams via explicit user picker (never silent!)
   if (typeof ses.setDisplayMediaRequestHandler === 'function') {
-    ses.setDisplayMediaRequestHandler((_request, callback) => {
+    ses.setDisplayMediaRequestHandler((request, callback) => {
       void (async () => {
         try {
+          if (isExternalPartition) {
+            callback({});
+            return;
+          }
+          const reqFrame = request?.frame;
+          const secOrigin = request?.securityOrigin || '';
+          if (!reqFrame || reqFrame !== reqFrame.top || !secOrigin || !isAllowedWebUrl(secOrigin)) {
+            callback({});
+            return;
+          }
+          if (!contentVisible && fullscreenServiceId === null) {
+            callback({});
+            return;
+          }
+          const activeId = fullscreenServiceId || activeViewServiceId;
+          const activeView = getActiveDisplayView(activeId);
+          const svc = activeId ? workspaceState.services.find((s) => s.id === activeId) : undefined;
+          if (
+            !svc ||
+            svc.sessionPartition !== partition ||
+            !activeView ||
+            activeView.webContents.isDestroyed() ||
+            activeView.webContents.mainFrame !== reqFrame ||
+            !isSameAppOrOrigin(secOrigin, svc.url, partition)
+          ) {
+            callback({});
+            return;
+          }
+
           const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
           if (!sources || sources.length === 0) {
             callback({});
@@ -698,7 +1557,7 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
           const screens = sources.filter((s) => s.id.startsWith('screen:'));
           const windows = sources.filter((s) => !s.id.startsWith('screen:')).slice(0, 14);
           const items: Electron.MenuItemConstructorOptions[] = [
-            { label: 'Share Screen — Pick Source', enabled: false },
+            { label: `${svc.name} (${secOrigin}) — Share Screen`, enabled: false },
             { type: 'separator' },
             ...screens.map((src) => ({
               label: `Screen: ${src.name}`,
@@ -727,31 +1586,100 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
     });
   }
 
-  ses.on('will-download', (_event, item) => {
-    const dest = uniqueDownloadPath(item.getFilename());
+  ses.on('will-download', (_event, item, wc) => {
+    if (!checkDownloadRateLimit(partition)) {
+      item.cancel();
+      return;
+    }
+
+    const rawName = item.getFilename() || 'download.bin';
+    const ext = path.extname(rawName.trim()).toLowerCase();
+    let dest: string;
+    try {
+      dest = uniqueDownloadPath(rawName);
+    } catch {
+      item.cancel();
+      return;
+    }
     item.setSavePath(dest);
+
+    const cleanupIncompleteReservation = () => {
+      try {
+        if (fs.existsSync(dest)) {
+          const st = fs.lstatSync(dest);
+          if (st.isFile() && st.size === 0) {
+            fs.unlinkSync(dest);
+          }
+        }
+      } catch {
+        // ignore cleanup error
+      }
+    };
+
+    if (DANGEROUS_DOWNLOAD_EXTENSIONS.has(ext)) {
+      item.pause();
+      const sourceOrigin = (() => {
+        try {
+          const u = item.getURL() || wc?.getURL() || '';
+          return u ? new URL(u).origin : 'unknown origin';
+        } catch {
+          return 'unknown origin';
+        }
+      })();
+      void (async () => {
+        try {
+          const parentWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+          const promptOpts: Electron.MessageBoxOptions = {
+            type: 'warning',
+            buttons: ['Cancel Download', 'Keep File'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            title: 'Potentially Dangerous File Download',
+            message: `Allow downloading "${path.basename(dest)}"?`,
+            detail: `Source: ${sourceOrigin}\n\nExecutable or script files (${ext}) can harm your computer if opened.`,
+          };
+          const res = parentWin
+            ? await dialog.showMessageBox(parentWin, promptOpts)
+            : await dialog.showMessageBox(promptOpts);
+          if (res.response === 1) {
+            if (!item.isPaused()) return;
+            item.resume();
+          } else {
+            item.cancel();
+            cleanupIncompleteReservation();
+          }
+        } catch {
+          item.cancel();
+          cleanupIncompleteReservation();
+        }
+      })();
+    }
+
     item.once('done', (_doneEvt, state) => {
-      if (state === 'completed') {
-        const rel = path.relative(FILES_DIR, dest).replace(/\\/g, '/');
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('tabby:download-complete', {
-            fileName: path.basename(dest),
-            path: rel,
-            ...(!IS_DOCKER ? { absPath: dest } : {}),
-          });
-        }
-        if (process.env.TABBY_DOCKER === '1') {
-          const token = readInternalToken();
-          fetch(`${GATEWAY_INTERNAL_URL}/api/file-picker/download-ready`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(token ? { 'x-tabby-internal-token': token } : {}),
-            },
-            body: JSON.stringify({ path: rel }),
-            signal: AbortSignal.timeout(5_000),
-          }).catch(() => {});
-        }
+      if (state !== 'completed') {
+        cleanupIncompleteReservation();
+        return;
+      }
+      const rel = path.relative(FILES_DIR, dest).replace(/\\/g, '/');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tabby:download-complete', {
+          fileName: path.basename(dest),
+          path: rel,
+          ...(!IS_DOCKER ? { absPath: dest } : {}),
+        });
+      }
+      if (process.env.TABBY_DOCKER === '1') {
+        const token = readInternalToken();
+        fetch(`${GATEWAY_INTERNAL_URL}/api/file-picker/download-ready`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { 'x-tabby-internal-token': token } : {}),
+          },
+          body: JSON.stringify({ path: rel }),
+          signal: AbortSignal.timeout(5_000),
+        }).catch(() => {});
       }
     });
   });
@@ -785,13 +1713,23 @@ function getOrCreateRuntimeStatus(service: ServiceInstance): ServiceRuntimeStatu
   return existing;
 }
 
+const EXPECTED_SHELL_INDEX_URL = pathToFileURL(path.resolve(__dirname, '../dist-renderer/index.html'));
+
 function isAllowedShellUrl(rawUrl: string): boolean {
   if (!rawUrl) return false;
-  if (rawUrl.startsWith('file://')) return true;
-  const devUrl = process.env.TABBY_DEV_URL;
-  if (!devUrl) return false;
   try {
-    return new URL(rawUrl).origin === new URL(devUrl).origin;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'file:') {
+      const normActual = process.platform === 'win32' ? parsed.pathname.toLowerCase() : parsed.pathname;
+      const normExpected =
+        process.platform === 'win32'
+          ? EXPECTED_SHELL_INDEX_URL.pathname.toLowerCase()
+          : EXPECTED_SHELL_INDEX_URL.pathname;
+      return normActual === normExpected;
+    }
+    const devUrl = process.env.TABBY_DEV_URL;
+    if (!devUrl) return false;
+    return parsed.origin === new URL(devUrl).origin;
   } catch {
     return false;
   }
@@ -867,20 +1805,75 @@ async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<
 }
 
 const iconFetchInFlight = new Set<string>();
+let ephemeralIconSessionConfigured = false;
 
-async function fetchIconAsDataUrl(ses: Electron.Session, iconUrl: string): Promise<string | null> {
-  if (!isAllowedWebUrl(iconUrl)) return null;
+function getEphemeralIconSession(): Electron.Session {
+  const ses = session.fromPartition('ephemeral-icon-fetch');
+  if (!ephemeralIconSessionConfigured) {
+    ephemeralIconSessionConfigured = true;
+    installDockerLoopbackBlocker(ses);
+  }
+  return ses;
+}
+
+function isIconUrlAllowed(url: string, allowPrivateLan: boolean): boolean {
+  if (!isAllowedWebUrl(url)) return false;
+  if (IS_DOCKER && isLoopbackUrl(url)) return false;
+  if (!allowPrivateLan && isPrivateLanHost(url)) return false;
+  return true;
+}
+
+async function fetchWithSafeRedirects(
+  ses: Electron.Session,
+  startUrl: string,
+  opts: { signal: AbortSignal; headers: Record<string, string> },
+  allowPrivateLan: boolean
+): Promise<{ res: Response; finalUrl: string } | null> {
+  let currentUrl = startUrl;
+  for (let hop = 0; hop <= 5; hop += 1) {
+    if (!isIconUrlAllowed(currentUrl, allowPrivateLan)) return null;
+    const res = await ses.fetch(currentUrl, {
+      signal: opts.signal,
+      headers: opts.headers,
+      redirect: 'manual',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc || hop === 5) return null;
+      try {
+        currentUrl = new URL(loc, currentUrl).toString();
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    return { res, finalUrl: currentUrl };
+  }
+  return null;
+}
+
+async function fetchIconAsDataUrl(
+  ses: Electron.Session,
+  iconUrl: string,
+  allowPrivateLan: boolean
+): Promise<string | null> {
+  if (!isIconUrlAllowed(iconUrl, allowPrivateLan)) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    const res = await ses.fetch(iconUrl, {
-      signal: controller.signal,
-      headers: { Accept: 'image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5' },
-    });
-    if (!res.ok) return null;
-    const buf = await readResponseBufferLimited(res, MAX_ICON_BYTES);
+    const fetched = await fetchWithSafeRedirects(
+      ses,
+      iconUrl,
+      {
+        signal: controller.signal,
+        headers: { Accept: 'image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5' },
+      },
+      allowPrivateLan
+    );
+    if (!fetched || !fetched.res.ok) return null;
+    const buf = await readResponseBufferLimited(fetched.res, MAX_ICON_BYTES);
     if (!buf || buf.length < 32) return null;
-    const mime = detectSafeImageMime(buf, res.headers.get('content-type') || '');
+    const mime = detectSafeImageMime(buf, fetched.res.headers.get('content-type') || '');
     if (!mime) return null;
     return `data:${mime};base64,${buf.toString('base64')}`;
   } catch {
@@ -890,25 +1883,34 @@ async function fetchIconAsDataUrl(ses: Electron.Session, iconUrl: string): Promi
   }
 }
 
-async function extractManifestIcons(ses: Electron.Session, manifestUrl: string): Promise<Array<{ url: string; score: number }>> {
-  if (!isAllowedWebUrl(manifestUrl)) return [];
+async function extractManifestIcons(
+  ses: Electron.Session,
+  manifestUrl: string,
+  allowPrivateLan: boolean
+): Promise<Array<{ url: string; score: number }>> {
+  if (!isIconUrlAllowed(manifestUrl, allowPrivateLan)) return [];
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const res = await ses.fetch(manifestUrl, {
-      signal: controller.signal,
-      headers: { Accept: 'application/manifest+json,application/json;q=0.9,*/*;q=0.5' },
-    });
-    if (!res.ok) return [];
-    const text = await readResponseTextPrefix(res, 32 * 1024);
+    const fetched = await fetchWithSafeRedirects(
+      ses,
+      manifestUrl,
+      {
+        signal: controller.signal,
+        headers: { Accept: 'application/manifest+json,application/json;q=0.9,*/*;q=0.5' },
+      },
+      allowPrivateLan
+    );
+    if (!fetched || !fetched.res.ok) return [];
+    const text = await readResponseTextPrefix(fetched.res, 32 * 1024);
     const json = JSON.parse(text) as { icons?: Array<{ src?: string; sizes?: string }> };
     if (!Array.isArray(json.icons)) return [];
     const out: Array<{ url: string; score: number }> = [];
     for (const ic of json.icons.slice(0, 10)) {
       if (typeof ic?.src !== 'string' || !ic.src || ic.src.startsWith('data:')) continue;
       try {
-        const resolved = new URL(ic.src, res.url || manifestUrl).toString();
-        if (isAllowedWebUrl(resolved)) {
+        const resolved = new URL(ic.src, fetched.finalUrl).toString();
+        if (isIconUrlAllowed(resolved, allowPrivateLan)) {
           out.push({ url: resolved, score: scoreFaviconCandidate(resolved, 'manifest', String(ic.sizes || '')) });
         }
       } catch {
@@ -923,20 +1925,29 @@ async function extractManifestIcons(ses: Electron.Session, manifestUrl: string):
   }
 }
 
-async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string): Promise<Array<{ url: string; score: number }>> {
-  if (!isAllowedWebUrl(pageUrl)) return [];
+async function extractHtmlIconCandidates(
+  ses: Electron.Session,
+  pageUrl: string,
+  allowPrivateLan: boolean
+): Promise<Array<{ url: string; score: number }>> {
+  if (!isIconUrlAllowed(pageUrl, allowPrivateLan)) return [];
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4500);
   try {
-    const res = await ses.fetch(pageUrl, {
-      signal: controller.signal,
-      headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' },
-    });
-    if (!res.ok) return [];
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const fetched = await fetchWithSafeRedirects(
+      ses,
+      pageUrl,
+      {
+        signal: controller.signal,
+        headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' },
+      },
+      allowPrivateLan
+    );
+    if (!fetched || !fetched.res.ok) return [];
+    const ct = (fetched.res.headers.get('content-type') || '').toLowerCase();
     if (ct && !ct.includes('html') && !ct.includes('xml')) return [];
-    const html = await readResponseTextPrefix(res, 96 * 1024);
-    const baseUrl = res.url || pageUrl;
+    const html = await readResponseTextPrefix(fetched.res, 96 * 1024);
+    const baseUrl = fetched.finalUrl;
     const results: Array<{ url: string; score: number }> = [];
     let manifestHref: string | null = null;
     const linkRe = /<link\b[^>]*>/gi;
@@ -957,7 +1968,7 @@ async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string)
       const sizes = sizesMatch?.[1] || sizesMatch?.[2] || '';
       try {
         const resolved = new URL(href, baseUrl).toString();
-        if (isAllowedWebUrl(resolved)) {
+        if (isIconUrlAllowed(resolved, allowPrivateLan)) {
           results.push({ url: resolved, score: scoreFaviconCandidate(resolved, rel, sizes) });
         }
       } catch {
@@ -967,7 +1978,7 @@ async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string)
     if (manifestHref) {
       try {
         const manifestUrl = new URL(manifestHref, baseUrl).toString();
-        const manifestIcons = await extractManifestIcons(ses, manifestUrl);
+        const manifestIcons = await extractManifestIcons(ses, manifestUrl, allowPrivateLan);
         results.push(...manifestIcons);
       } catch {
         // ignore invalid manifest href
@@ -982,22 +1993,25 @@ async function extractHtmlIconCandidates(ses: Electron.Session, pageUrl: string)
 }
 
 async function resolveBestSiteIconDataUrl(
-  ses: Electron.Session,
   targetUrl: string,
   extraCandidates: Array<{ url: string; rel?: string; sizes?: string }> = [],
   includeHtmlScan = true
 ): Promise<string | null> {
   if (!isAllowedWebUrl(targetUrl)) return null;
+  const allowPrivateLan = isPrivateLanHost(targetUrl) && !(IS_DOCKER && isLoopbackUrl(targetUrl));
+  if (!isIconUrlAllowed(targetUrl, allowPrivateLan)) return null;
+
+  const ses = getEphemeralIconSession();
   const scored: Array<{ url: string; score: number }> = [];
 
   for (const c of extraCandidates) {
-    if (isAllowedWebUrl(c.url)) {
+    if (isIconUrlAllowed(c.url, allowPrivateLan)) {
       scored.push({ url: c.url, score: scoreFaviconCandidate(c.url, c.rel, c.sizes) + 20 });
     }
   }
 
   if (includeHtmlScan || scored.length === 0) {
-    const fromHtml = await extractHtmlIconCandidates(ses, targetUrl);
+    const fromHtml = await extractHtmlIconCandidates(ses, targetUrl, allowPrivateLan);
     scored.push(...fromHtml);
   }
 
@@ -1035,7 +2049,7 @@ async function resolveBestSiteIconDataUrl(
     });
 
   for (const candidate of ordered.slice(0, 10)) {
-    const dataUrl = await fetchIconAsDataUrl(ses, candidate.url);
+    const dataUrl = await fetchIconAsDataUrl(ses, candidate.url, allowPrivateLan);
     if (dataUrl) return dataUrl;
   }
   return null;
@@ -1068,9 +2082,7 @@ async function discoverAndPersistServiceIcon(
   iconFetchInFlight.add(serviceId);
 
   try {
-    const ses = configurePartitionSession(svc.sessionPartition);
     const dataUrl = await resolveBestSiteIconDataUrl(
-      ses,
       svc.url,
       extraCandidates,
       extraCandidates.length === 0 || forceRefresh
@@ -1093,7 +2105,108 @@ async function discoverAndPersistServiceIcon(
 
 let fullscreenServiceId: string | null = null;
 
-function openExternalLink(url: string, partition: string, accountLabel?: string): void {
+function isOutboundRedirectorUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if ((host === 'www.google.com' || host === 'google.com') && parsed.pathname === '/url') return true;
+    if (host === 'l.facebook.com' || host === 'lm.facebook.com' || host === 't.co') return true;
+    if (host.endsWith('.safelinks.protection.outlook.com')) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isUrlAllowedInPartition(targetUrl: string, ownerUrl: string, partition: string): boolean {
+  if (!isAllowedWebUrl(targetUrl)) return false;
+  if (IS_DOCKER && isLoopbackUrl(targetUrl)) return false;
+  if (partition === EXTERNAL_LINKS_PARTITION) return true;
+  return (
+    isSameAppOrOrigin(targetUrl, ownerUrl, partition) ||
+    isTrustedOAuthHost(targetUrl) ||
+    isGoogleAuthUrl(targetUrl)
+  );
+}
+
+function attachChildWindowGuards(
+  childWin: BrowserWindow,
+  partition: string,
+  ownerUrl: string,
+  accountLabel?: string,
+  ownerServiceId?: string,
+  startedBlank = false
+): void {
+  const cwc = childWin.webContents;
+  trackPopupWindow(childWin, partition, ownerServiceId);
+  cwc.setUserAgent(getUserAgentForPartition(partition, ownerUrl));
+  attachRemoteFilePicker(cwc, {
+    id: ownerServiceId || 'popup-child',
+    name: accountLabel || 'Popup',
+    url: ownerUrl,
+    isPopup: true,
+    popupWindow: childWin,
+  });
+
+  const guardNavigation = (event: Electron.Event, targetUrl: string) => {
+    if (targetUrl === 'about:blank') return;
+    if (!isAllowedWebUrl(targetUrl) || (IS_DOCKER && isLoopbackUrl(targetUrl))) {
+      event.preventDefault();
+      return;
+    }
+    if (partition !== EXTERNAL_LINKS_PARTITION && !isUrlAllowedInPartition(targetUrl, ownerUrl, partition)) {
+      // Allow corporate SAML/ADFS SSO hops ONLY when already inside a trusted IdP redirect chain (never from about:blank!)
+      const currentUrl = cwc.getURL() || '';
+      const fromTrustedIdp = Boolean(currentUrl && currentUrl !== 'about:blank' && isTrustedOAuthHost(currentUrl));
+      if (!fromTrustedIdp || startedBlank) {
+        event.preventDefault();
+        openExternalLink(targetUrl, partition, accountLabel);
+        if (startedBlank && !childWin.isDestroyed()) {
+          childWin.close();
+        }
+      }
+    }
+  };
+
+  cwc.on('will-navigate', guardNavigation);
+  cwc.on('will-redirect', guardNavigation);
+  cwc.setWindowOpenHandler(({ url: nestedUrl }) => {
+    if (nestedUrl === 'about:blank' || nestedUrl === '') return { action: 'deny' };
+    if (isSafeExternalProtocol(nestedUrl)) {
+      openExternalLink(nestedUrl, partition, accountLabel);
+      return { action: 'deny' };
+    }
+    if (!isAllowedWebUrl(nestedUrl) || (IS_DOCKER && isLoopbackUrl(nestedUrl))) {
+      return { action: 'deny' };
+    }
+    if (isUrlAllowedInPartition(nestedUrl, ownerUrl, partition)) {
+      cwc.loadURL(nestedUrl).catch(() => {});
+    } else {
+      openExternalLink(nestedUrl, partition, accountLabel);
+    }
+    return { action: 'deny' };
+  });
+  cwc.on('before-input-event', (_e, input) => {
+    if (input.type !== 'keyDown') return;
+    const mod = input.control || input.meta;
+    const key = input.key.toLowerCase();
+    if (mod && !input.alt && !input.shift && (key === 'c' || key === 'x')) {
+      const currentHost = (() => {
+        try {
+          return new URL(cwc.getURL() || ownerUrl).hostname;
+        } catch {
+          return '';
+        }
+      })();
+      if (isVaultPartitionOrDomain(partition, workspaceState.services, currentHost)) {
+        scheduleVaultClipboardClear();
+      }
+    }
+  });
+}
+
+function openExternalLink(url: string, _partition: string, accountLabel?: string): void {
+  if (!checkExternalOpenRateLimit()) return;
   if (isSafeExternalProtocol(url)) {
     if (!IS_DOCKER) {
       void shell.openExternal(url).catch(() => {});
@@ -1101,15 +2214,25 @@ function openExternalLink(url: string, partition: string, accountLabel?: string)
     return;
   }
   if (!isAllowedWebUrl(url)) return;
+  if (IS_DOCKER && isLoopbackUrl(url)) return;
   if (!IS_DOCKER && workspaceState.externalLinkMode !== 'popup') {
     void shell.openExternal(url).catch(() => {});
     return;
   }
-  openPopupWindow(url, partition, accountLabel);
+  // Use an ephemeral (non-persist:) partition for cross-origin external links so cookies never persist or promote
+  openPopupWindow(url, EXTERNAL_LINKS_PARTITION, accountLabel ? `${accountLabel} (External)` : 'External Link');
 }
 
-function openPopupWindow(url: string, partition: string, accountLabel?: string): void {
+function openPopupWindow(
+  url: string,
+  partition: string,
+  accountLabel?: string,
+  ownerServiceId?: string
+): void {
   if (!isAllowedWebUrl(url)) return;
+  if (IS_DOCKER && isLoopbackUrl(url)) return;
+  if (countOpenPopups() >= MAX_OPEN_POPUPS) return;
+
   configurePartitionSession(partition, url);
   const initialTitle = accountLabel ? `${accountLabel} — Tabby` : 'Tabby';
   const popup = new BrowserWindow({
@@ -1128,8 +2251,17 @@ function openPopupWindow(url: string, partition: string, accountLabel?: string):
       spellcheck: true,
     },
   });
+  trackPopupWindow(popup, partition, ownerServiceId);
   const pwc = popup.webContents;
   pwc.setUserAgent(getUserAgentForPartition(partition, url));
+  attachRemoteFilePicker(pwc, {
+    id: ownerServiceId || 'popup',
+    name: accountLabel || 'Popup',
+    url,
+    isPopup: true,
+    popupWindow: popup,
+  });
+
   if (accountLabel) {
     pwc.on('page-title-updated', (event, pageTitle) => {
       event.preventDefault();
@@ -1138,35 +2270,40 @@ function openPopupWindow(url: string, partition: string, accountLabel?: string):
       }
     });
   }
-  pwc.on('will-navigate', (event, targetUrl) => {
-    if (!isAllowedWebUrl(targetUrl)) {
+
+  const guardPopupNav = (event: Electron.Event, targetUrl: string) => {
+    if (!isAllowedWebUrl(targetUrl) || (IS_DOCKER && isLoopbackUrl(targetUrl))) {
       event.preventDefault();
+      return;
     }
-  });
-  pwc.setWindowOpenHandler(({ url: childUrl, disposition, features }) => {
+    if (partition !== EXTERNAL_LINKS_PARTITION && !isUrlAllowedInPartition(targetUrl, url, partition)) {
+      const currentUrl = pwc.getURL() || '';
+      const fromTrustedIdp = Boolean(currentUrl && isTrustedOAuthHost(currentUrl));
+      if (!fromTrustedIdp || isOutboundRedirectorUrl(currentUrl)) {
+        event.preventDefault();
+        openExternalLink(targetUrl, partition, accountLabel);
+      }
+    }
+  };
+  pwc.on('will-navigate', guardPopupNav);
+  pwc.on('will-redirect', guardPopupNav);
+
+  let lastChildWasBlank = false;
+  pwc.setWindowOpenHandler(({ url: childUrl, disposition }) => {
     const isBlankPopup = childUrl === 'about:blank' || childUrl === '';
     if (!isBlankPopup && isSafeExternalProtocol(childUrl)) {
       openExternalLink(childUrl, partition, accountLabel);
       return { action: 'deny' };
     }
-    if (!isBlankPopup && !isAllowedWebUrl(childUrl)) {
+    if (!isBlankPopup && (!isAllowedWebUrl(childUrl) || (IS_DOCKER && isLoopbackUrl(childUrl)))) {
       return { action: 'deny' };
     }
-    const isExplicitPopup =
-      isBlankPopup ||
-      disposition === 'new-window' ||
-      /width=|height=|popup/i.test(features || '');
-    const isInTenantTab =
-      !isBlankPopup &&
-      !isExplicitPopup &&
-      isSameAppOrOrigin(childUrl, url, partition);
-    const looksLikeOAuth =
-      !isInTenantTab &&
-      (isExplicitPopup ||
-        /\/oauth|\/authorize|accounts\.google\.com|\/gsi\/|login\.microsoftonline\.com|appleid\.apple\.com/i.test(
-          childUrl
-        ));
-    if (looksLikeOAuth) {
+    const canSpawnOAuthChild =
+      partition !== EXTERNAL_LINKS_PARTITION &&
+      countOpenPopups() < MAX_OPEN_POPUPS &&
+      (isBlankPopup || isTrustedOAuthHost(childUrl));
+    if (canSpawnOAuthChild) {
+      lastChildWasBlank = isBlankPopup;
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -1187,35 +2324,41 @@ function openPopupWindow(url: string, partition: string, accountLabel?: string):
         },
       };
     }
-    if (isSameAppOrOrigin(childUrl, url, partition)) {
+    if (!isBlankPopup && isSameAppOrOrigin(childUrl, url, partition)) {
       if (disposition === 'foreground-tab' || disposition === 'background-tab') {
-        openPopupWindow(childUrl, partition, accountLabel);
+        openPopupWindow(childUrl, partition, accountLabel, ownerServiceId);
       } else {
         pwc.loadURL(childUrl).catch(() => {});
       }
       return { action: 'deny' };
     }
-    openExternalLink(childUrl, partition, accountLabel);
+    if (!isBlankPopup) {
+      openExternalLink(childUrl, partition, accountLabel);
+    }
     return { action: 'deny' };
   });
   pwc.on('did-create-window', (childWin) => {
-    childWin.webContents.setUserAgent(getUserAgentForPartition(partition, url));
-    childWin.webContents.on('will-navigate', (event, targetUrl) => {
-      if (targetUrl !== 'about:blank' && !isAllowedWebUrl(targetUrl)) {
-        event.preventDefault();
-      }
-    });
-    childWin.webContents.setWindowOpenHandler(({ url: nestedUrl }) => {
-      if (isAllowedWebUrl(nestedUrl)) {
-        childWin.webContents.loadURL(nestedUrl).catch(() => {});
-      }
-      return { action: 'deny' };
-    });
+    const startedBlank = lastChildWasBlank;
+    lastChildWasBlank = false;
+    attachChildWindowGuards(childWin, partition, url, accountLabel, ownerServiceId, startedBlank);
   });
   pwc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
     const mod = input.control || input.meta;
     const key = input.key.toLowerCase();
+    if (mod && !input.alt && !input.shift && (key === 'c' || key === 'x')) {
+      const currentHost = (() => {
+        try {
+          return new URL(pwc.getURL() || url).hostname;
+        } catch {
+          return '';
+        }
+      })();
+      if (isVaultPartitionOrDomain(partition, workspaceState.services, currentHost)) {
+        scheduleVaultClipboardClear();
+      }
+      return;
+    }
     if (mod && !input.alt && key === 'w') {
       event.preventDefault();
       popup.close();
@@ -1227,11 +2370,13 @@ function openPopupWindow(url: string, partition: string, accountLabel?: string):
   });
   pwc.on('context-menu', (_e, params) => {
     const items: Electron.MenuItemConstructorOptions[] = [];
-    if (params.linkURL && isAllowedWebUrl(params.linkURL)) {
+    if (params.linkURL && isAllowedWebUrl(params.linkURL) && !(IS_DOCKER && isLoopbackUrl(params.linkURL))) {
       if (!IS_DOCKER) {
         items.push({
           label: 'Open Link in Default Browser',
-          click: () => void shell.openExternal(params.linkURL).catch(() => {}),
+          click: () => {
+            if (checkExternalOpenRateLimit()) void shell.openExternal(params.linkURL).catch(() => {});
+          },
         });
       }
       items.push({ label: 'Copy Link Address', click: () => clipboard.writeText(params.linkURL) });
@@ -1251,7 +2396,7 @@ function openPopupWindow(url: string, partition: string, accountLabel?: string):
               label: 'Open Page in Default Browser',
               click: () => {
                 const cur = pwc.getURL();
-                if (isAllowedWebUrl(cur)) void shell.openExternal(cur).catch(() => {});
+                if (isAllowedWebUrl(cur) && checkExternalOpenRateLimit()) void shell.openExternal(cur).catch(() => {});
               },
             },
           ]
@@ -1299,6 +2444,7 @@ function resolveVerifiedSharedFilePaths(relPaths: string[]): string[] {
  */
 async function dispatchNativeFileDrop(relPaths: string[], nx: number, ny: number): Promise<boolean> {
   if (!IS_DOCKER || !mainWindow || mainWindow.isDestroyed()) return false;
+  if (!contentVisible && fullscreenServiceId === null) return false;
   const targetServiceId = fullscreenServiceId || activeViewServiceId;
   if (!targetServiceId) return false;
   const view = getActiveDisplayView(targetServiceId);
@@ -1462,6 +2608,15 @@ function startCoreEventsBridge(): void {
                   payload.serviceId,
                   typeof payload.notifId === 'string' ? payload.notifId : undefined
                 );
+              } else if (currentEvent === 'workspace-updated') {
+                try {
+                  const parsed = parseWorkspaceFileSafe(WORKSPACE_FILE);
+                  if (parsed && parsed.updatedAt && parsed.updatedAt !== lastWrittenWorkspaceUpdatedAt) {
+                    applyRemoteWorkspace(parsed);
+                  }
+                } catch {
+                  // ignore transient file read during atomic rename
+                }
               }
             } catch {
               // ignore malformed SSE payload
@@ -1489,18 +2644,74 @@ function startCoreEventsBridge(): void {
   void connect();
 }
 
+interface RemoteFilePickerOwner {
+  id: string;
+  name: string;
+  url: string;
+  isPopup?: boolean;
+  popupWindow?: BrowserWindow;
+}
+
+function findFrameUrlInTree(
+  node: { frame?: { id?: string; url?: string }; childFrames?: unknown[] } | undefined,
+  frameId: string
+): string | null {
+  if (!node) return null;
+  if (node.frame?.id === frameId && typeof node.frame.url === 'string') {
+    return node.frame.url;
+  }
+  if (Array.isArray(node.childFrames)) {
+    for (const child of node.childFrames) {
+      const found = findFrameUrlInTree(
+        child as { frame?: { id?: string; url?: string }; childFrames?: unknown[] },
+        frameId
+      );
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 /**
  * Intercepts <input type="file"> dialogs inside Docker via Chromium DevTools Protocol
  * so clicking Attach/Upload in WhatsApp, Telegram, Discord, Gmail, or SMS opens the
- * user's OWN computer's File Explorer instead of a Linux VM dialog.
+ * user's OWN computer's File Explorer instead of a Linux VM dialog (and prevents Linux GTK3 file chooser exposure).
  * Never attaches CDP while on Google Sign-In pages so accounts.google.com never sees a debugger.
  */
-function attachRemoteFilePicker(wc: Electron.WebContents, initialService: ServiceInstance): void {
+function attachRemoteFilePicker(wc: Electron.WebContents, owner: RemoteFilePickerOwner): void {
   if (process.env.TABBY_DOCKER !== '1') return;
-  const serviceId = initialService.id;
-  const getLiveService = () => workspaceState.services.find((s) => s.id === serviceId) ?? initialService;
+  const serviceId = owner.id;
+  const getLiveOwner = () => {
+    const live = workspaceState.services.find((s) => s.id === serviceId);
+    return live ? { id: live.id, name: live.name, url: live.url } : owner;
+  };
+
+  const isViewCurrentlyActive = (): boolean => {
+    if (wc.isDestroyed()) return false;
+    if (owner.isPopup) {
+      return Boolean(
+        owner.popupWindow &&
+          !owner.popupWindow.isDestroyed() &&
+          owner.popupWindow.isVisible() &&
+          owner.popupWindow.isFocused()
+      );
+    }
+    if (!contentVisible && fullscreenServiceId === null) return false;
+    const activeId = fullscreenServiceId || activeViewServiceId;
+    const activeView = getActiveDisplayView(activeId);
+    return Boolean(activeView && !activeView.webContents.isDestroyed() && activeView.webContents.id === wc.id);
+  };
+
+  let activePickerAbort: AbortController | null = null;
+  const abortActivePicker = () => {
+    if (activePickerAbort) {
+      activePickerAbort.abort();
+      activePickerAbort = null;
+    }
+  };
 
   const detachIfAttached = () => {
+    abortActivePicker();
     if (wc.isDestroyed()) return;
     try {
       if (wc.debugger.isAttached()) {
@@ -1513,8 +2724,8 @@ function attachRemoteFilePicker(wc: Electron.WebContents, initialService: Servic
 
   const enableInterception = async () => {
     if (wc.isDestroyed()) return;
-    const liveSvc = getLiveService();
-    const currentUrl = wc.getURL() || liveSvc.url;
+    const liveOwner = getLiveOwner();
+    const currentUrl = wc.getURL() || liveOwner.url;
     if (isGoogleAuthUrl(currentUrl)) {
       detachIfAttached();
       return;
@@ -1530,12 +2741,39 @@ function attachRemoteFilePicker(wc: Electron.WebContents, initialService: Servic
     }
   };
 
+  const resolveOriginForFrame = async (frameId?: string): Promise<string> => {
+    let rawUrl = wc.getURL() || '';
+    if (frameId && wc.debugger.isAttached()) {
+      try {
+        const tree = (await wc.debugger.sendCommand('Page.getFrameTree')) as {
+          frameTree?: { frame?: { id?: string; url?: string }; childFrames?: unknown[] };
+        };
+        const found = findFrameUrlInTree(tree?.frameTree, frameId);
+        if (found) rawUrl = found;
+      } catch {
+        // fallback to main URL
+      }
+    }
+    if (!rawUrl || !isAllowedWebUrl(rawUrl) || isGoogleAuthUrl(rawUrl)) return '';
+    try {
+      return new URL(rawUrl).origin;
+    } catch {
+      return '';
+    }
+  };
+
   wc.debugger.on('message', async (_event, method, params) => {
     if (method !== 'Page.fileChooserOpened') return;
     const backendNodeId = typeof params?.backendNodeId === 'number' ? params.backendNodeId : undefined;
     if (backendNodeId === undefined) return;
+    if (!isViewCurrentlyActive()) return;
+
+    const frameId = typeof params?.frameId === 'string' ? params.frameId : undefined;
+    const initialOrigin = await resolveOriginForFrame(frameId);
+    if (!initialOrigin) return;
+
     const multiple = params?.mode === 'selectMultiple';
-    const liveSvc = getLiveService();
+    const liveOwner = getLiveOwner();
 
     // Best-effort read of the <input accept="..."> attribute for native OS file filters
     let accept = '';
@@ -1556,7 +2794,9 @@ function attachRemoteFilePicker(wc: Electron.WebContents, initialService: Servic
       // accept filter is optional
     }
 
+    abortActivePicker();
     const pickerAbort = new AbortController();
+    activePickerAbort = pickerAbort;
     const pickerTimeout = setTimeout(() => pickerAbort.abort(), 305_000);
     const onWcDestroyed = () => pickerAbort.abort();
     wc.once('destroyed', onWcDestroyed);
@@ -1569,8 +2809,9 @@ function attachRemoteFilePicker(wc: Electron.WebContents, initialService: Servic
           ...(token ? { 'x-tabby-internal-token': token } : {}),
         },
         body: JSON.stringify({
-          serviceId: liveSvc.id,
-          serviceName: liveSvc.name,
+          serviceId: liveOwner.id,
+          serviceName: liveOwner.name,
+          origin: initialOrigin,
           multiple,
           accept,
         }),
@@ -1579,6 +2820,11 @@ function attachRemoteFilePicker(wc: Electron.WebContents, initialService: Servic
       if (!res.ok) return;
       const data = (await res.json()) as { cancelled?: boolean; paths?: string[] };
       if (data.cancelled || !Array.isArray(data.paths) || data.paths.length === 0) return;
+      if (pickerAbort.signal.aborted || !isViewCurrentlyActive()) return;
+
+      // Re-verify frame origin did not navigate while the remote picker dialog was open
+      const currentOrigin = await resolveOriginForFrame(frameId);
+      if (!currentOrigin || currentOrigin !== initialOrigin) return;
 
       const absPaths = resolveVerifiedSharedFilePaths(data.paths);
       if (absPaths.length > 0 && !wc.isDestroyed() && wc.debugger.isAttached()) {
@@ -1591,13 +2837,25 @@ function attachRemoteFilePicker(wc: Electron.WebContents, initialService: Servic
       // ignore cancelled/disconnected requests
     } finally {
       clearTimeout(pickerTimeout);
+      if (activePickerAbort === pickerAbort) activePickerAbort = null;
       if (!wc.isDestroyed()) wc.removeListener('destroyed', onWcDestroyed);
     }
   });
 
   wc.on('did-start-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
-    if (isMainFrame && isGoogleAuthUrl(targetUrl)) {
-      detachIfAttached();
+    if (isMainFrame) {
+      abortActivePicker();
+      if (isGoogleAuthUrl(targetUrl)) {
+        detachIfAttached();
+      }
+    }
+  });
+  wc.on('did-redirect-navigation', (_e, targetUrl, _inPlace, isMainFrame) => {
+    if (isMainFrame) {
+      abortActivePicker();
+      if (isGoogleAuthUrl(targetUrl)) {
+        detachIfAttached();
+      }
     }
   });
   wc.on('did-finish-load', () => {
@@ -1684,20 +2942,35 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
     }
   });
 
-  // Block dangerous schemes (file://, javascript:, chrome://)
-  wc.on('will-navigate', (event, targetUrl) => {
-    if (!isAllowedWebUrl(targetUrl)) {
+  // Block dangerous schemes (file://, javascript:, chrome://), Docker loopback, and outbound redirector escapes
+  const guardServiceNav = (event: Electron.Event, targetUrl: string) => {
+    if (!isAllowedWebUrl(targetUrl) || (IS_DOCKER && isLoopbackUrl(targetUrl))) {
       event.preventDefault();
+      return;
     }
-  });
+    const svc = getLiveService();
+    const cur = wc.getURL() || '';
+    if (
+      cur &&
+      isOutboundRedirectorUrl(cur) &&
+      !isSameAppOrOrigin(targetUrl, svc.url, svc.sessionPartition) &&
+      !isTrustedOAuthHost(targetUrl)
+    ) {
+      event.preventDefault();
+      openExternalLink(targetUrl, svc.sessionPartition, svc.name);
+    }
+  };
+  wc.on('will-navigate', guardServiceNav);
+  wc.on('will-redirect', guardServiceNav);
 
   // Smart link routing:
-  // - OAuth / about:blank popups stay in an Electron child popup so window.opener sign-in works seamlessly.
+  // - Trusted OAuth / about:blank popups stay in an Electron child popup so window.opener sign-in works seamlessly.
   // - Safe mailto:/tel: links hand off to the OS on desktop.
   // - Same-origin / same-suite links (e.g. Gmail ↔ Google Admin/Drive, M365 Mail ↔ M365 Admin/Exchange/Entra/Teams)
   //   stay locked inside THAT account's isolated Tabby session!
   // - External links from WhatsApp, Telegram, Discord, Gmail, Outlook NEVER hijack your tab — they open in
-  //   your Default Browser (or a standalone Tabby Popup window if configured / in Docker).
+  //   your Default Browser (or a standalone ephemeral Tabby Popup window if configured / in Docker).
+  let lastServiceChildWasBlank = false;
   wc.setWindowOpenHandler(({ url, disposition, features }) => {
     const svc = getLiveService();
     const isBlankPopup = url === 'about:blank' || url === '';
@@ -1705,7 +2978,7 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
       openExternalLink(url, svc.sessionPartition, svc.name);
       return { action: 'deny' };
     }
-    if (!isBlankPopup && !isAllowedWebUrl(url)) {
+    if (!isBlankPopup && (!isAllowedWebUrl(url) || (IS_DOCKER && isLoopbackUrl(url)))) {
       return { action: 'deny' };
     }
 
@@ -1725,13 +2998,16 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
       isMicrosoft365Url(svc.url) &&
       isMicrosoft365Url(url);
 
-    const looksLikeThirdPartyOAuthPopup =
+    const isSameApp = !isBlankPopup && isSameAppOrOrigin(url, svc.url, svc.sessionPartition);
+
+    const canSpawnOAuthOrSameAppPopup =
       !isSameGoogleFlow &&
       !isSameM365TabFlow &&
-      (isExplicitPopup ||
-        /\/oauth|\/authorize|accounts\.google\.com|\/gsi\/|login\.microsoftonline\.com|appleid\.apple\.com/i.test(url));
+      countOpenPopups() < MAX_OPEN_POPUPS &&
+      (isBlankPopup || isTrustedOAuthHost(url) || (isExplicitPopup && isSameApp));
 
-    if (looksLikeThirdPartyOAuthPopup) {
+    if (canSpawnOAuthOrSameAppPopup) {
+      lastServiceChildWasBlank = isBlankPopup;
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -1755,7 +3031,7 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
     }
 
     // Same-app / same-suite links (e.g. Gmail ↔ Google Admin/Drive, M365 ↔ Admin/Exchange/Entra/Teams, Discord sub-views)
-    if (isSameAppOrOrigin(url, svc.url, svc.sessionPartition)) {
+    if (isSameApp) {
       // If a site explicitly opens a new tab inside the same suite (like Outlook 9-dot waffle opening M365 Admin,
       // Exchange, Entra, or Gmail opening Google Admin/Drive), open it right inside that account's in-view Companion
       // switcher so your Inbox stays 1 click away!
@@ -1763,7 +3039,7 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
         if (isInViewCompanionTarget(url, svc.url, svc.sessionPartition)) {
           openCompanionView(svc.id, url);
         } else {
-          openPopupWindow(url, svc.sessionPartition, svc.name);
+          openPopupWindow(url, svc.sessionPartition, svc.name, svc.id);
         }
       } else {
         wc.loadURL(url).catch(() => {});
@@ -1771,25 +3047,18 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
       return { action: 'deny' };
     }
 
-    // External link clicked in chat/email/SMS: open in Default Browser (or Tabby Popup) — NEVER hijack the chat tab!
-    openExternalLink(url, svc.sessionPartition, svc.name);
+    // External link clicked in chat/email/SMS: open in Default Browser (or ephemeral Tabby Popup) — NEVER hijack the chat tab!
+    if (!isBlankPopup) {
+      openExternalLink(url, svc.sessionPartition, svc.name);
+    }
     return { action: 'deny' };
   });
 
   wc.on('did-create-window', (childWin) => {
     const svc = getLiveService();
-    childWin.webContents.setUserAgent(getUserAgentForPartition(svc.sessionPartition, svc.url));
-    childWin.webContents.on('will-navigate', (event, targetUrl) => {
-      if (targetUrl !== 'about:blank' && !isAllowedWebUrl(targetUrl)) {
-        event.preventDefault();
-      }
-    });
-    childWin.webContents.setWindowOpenHandler(({ url: nestedUrl }) => {
-      if (isAllowedWebUrl(nestedUrl)) {
-        childWin.webContents.loadURL(nestedUrl).catch(() => {});
-      }
-      return { action: 'deny' };
-    });
+    const startedBlank = lastServiceChildWasBlank;
+    lastServiceChildWasBlank = false;
+    attachChildWindowGuards(childWin, svc.sessionPartition, svc.url, svc.name, svc.id, startedBlank);
   });
 
   // True fullscreen video support (WhatsApp, Telegram, YouTube, Discord, X, Netflix, Twitch)
@@ -1876,8 +3145,17 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
       reloadServiceView(svc, wc, input.shift);
       return;
     }
-    if (mod && !input.alt && !input.shift && key === 'c' && isVaultService(svc)) {
-      scheduleVaultClipboardClear();
+    if (mod && !input.alt && !input.shift && (key === 'c' || key === 'x')) {
+      const currentHost = (() => {
+        try {
+          return new URL(wc.getURL() || svc.url).hostname;
+        } catch {
+          return '';
+        }
+      })();
+      if (isVaultService(svc) || isVaultPartitionOrDomain(svc.sessionPartition, workspaceState.services, currentHost)) {
+        scheduleVaultClipboardClear();
+      }
     }
   });
 
@@ -1978,8 +3256,11 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
     if (favicons.length > 0) {
       const currentSvc = getLiveService();
       const s = getOrCreateRuntimeStatus(currentSvc);
-      s.faviconUrl = favicons[0];
-      emitRuntimeStatus(serviceId);
+      // Never pass raw HTTP(S) favicon URLs to the renderer (would trigger unisolated defaultSession network fetches)
+      if (isSafeCustomIconUrl(favicons[0])) {
+        s.faviconUrl = favicons[0];
+        emitRuntimeStatus(serviceId);
+      }
       if ((currentSvc.iconKey === 'globe' || currentSvc.presetId === 'custom') && !currentSvc.customIconUrl) {
         void discoverAndPersistServiceIcon(
           serviceId,
@@ -2071,16 +3352,26 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
       menuItems.push({ type: 'separator' });
     }
     if (params.linkURL) {
-      if (!IS_DOCKER && (isAllowedWebUrl(params.linkURL) || isSafeExternalProtocol(params.linkURL))) {
+      const allowedLink = isAllowedWebUrl(params.linkURL) && !(IS_DOCKER && isLoopbackUrl(params.linkURL));
+      if (!IS_DOCKER && (allowedLink || isSafeExternalProtocol(params.linkURL))) {
         menuItems.push({
           label: 'Open Link in Default Browser',
-          click: () => void shell.openExternal(params.linkURL).catch(() => {}),
+          click: () => {
+            if (checkExternalOpenRateLimit()) void shell.openExternal(params.linkURL).catch(() => {});
+          },
         });
       }
-      if (isAllowedWebUrl(params.linkURL)) {
+      if (allowedLink) {
+        const isSameBoundary = isSameAppOrOrigin(params.linkURL, svc.url, svc.sessionPartition);
         menuItems.push({
           label: 'Open Link in Tabby Popup',
-          click: () => openPopupWindow(params.linkURL, svc.sessionPartition),
+          click: () =>
+            openPopupWindow(
+              params.linkURL,
+              isSameBoundary ? svc.sessionPartition : EXTERNAL_LINKS_PARTITION,
+              isSameBoundary ? svc.name : `${svc.name} (External)`,
+              isSameBoundary ? svc.id : undefined
+            ),
         });
         menuItems.push({
           label: 'Save Link to My PC',
@@ -2099,7 +3390,16 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
         accelerator: 'CmdOrCtrl+C',
         click: () => {
           wc.copy();
-          if (isVaultService(svc)) scheduleVaultClipboardClear();
+          const currentHost = (() => {
+            try {
+              return new URL(wc.getURL() || svc.url).hostname;
+            } catch {
+              return '';
+            }
+          })();
+          if (isVaultService(svc) || isVaultPartitionOrDomain(svc.sessionPartition, workspaceState.services, currentHost)) {
+            scheduleVaultClipboardClear();
+          }
         },
       });
     }
@@ -2194,6 +3494,10 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
   cwc.setAudioMuted(svc.muted);
   cwc.setZoomFactor(svc.zoomFactor || 1);
   attachRemoteFilePicker(cwc, svc);
+  companionWebContentsToServiceId.set(cwc.id, serviceId);
+  cwc.once('destroyed', () => {
+    companionWebContentsToServiceId.delete(cwc.id);
+  });
 
   const entry: CompanionEntry = {
     view,
@@ -2218,12 +3522,27 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
     }
   });
 
-  cwc.on('will-navigate', (event, navUrl) => {
-    if (!isAllowedWebUrl(navUrl)) {
+  const guardCompanionNav = (event: Electron.Event, navUrl: string) => {
+    if (!isAllowedWebUrl(navUrl) || (IS_DOCKER && isLoopbackUrl(navUrl))) {
       event.preventDefault();
+      return;
     }
-  });
+    const live = getLiveSvc();
+    const cur = cwc.getURL() || '';
+    if (
+      cur &&
+      isOutboundRedirectorUrl(cur) &&
+      !isSameAppOrOrigin(navUrl, live.url, live.sessionPartition) &&
+      !isTrustedOAuthHost(navUrl)
+    ) {
+      event.preventDefault();
+      openExternalLink(navUrl, live.sessionPartition, live.name);
+    }
+  };
+  cwc.on('will-navigate', guardCompanionNav);
+  cwc.on('will-redirect', guardCompanionNav);
 
+  let lastCompChildWasBlank = false;
   cwc.setWindowOpenHandler(({ url: childUrl, disposition, features }) => {
     const live = getLiveSvc();
     const isBlankPopup = childUrl === 'about:blank' || childUrl === '';
@@ -2231,24 +3550,19 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
       openExternalLink(childUrl, live.sessionPartition, live.name);
       return { action: 'deny' };
     }
-    if (!isBlankPopup && !isAllowedWebUrl(childUrl)) {
+    if (!isBlankPopup && (!isAllowedWebUrl(childUrl) || (IS_DOCKER && isLoopbackUrl(childUrl)))) {
       return { action: 'deny' };
     }
     const isExplicitPopup =
       isBlankPopup ||
       disposition === 'new-window' ||
       /width=|height=|popup/i.test(features || '');
-    const isSameSuiteTab =
-      !isBlankPopup &&
-      !isExplicitPopup &&
-      isSameAppOrOrigin(childUrl, entry.url || live.url, live.sessionPartition);
-    const looksLikeOAuth =
-      !isSameSuiteTab &&
-      (isExplicitPopup ||
-        /\/oauth|\/authorize|accounts\.google\.com|\/gsi\/|login\.microsoftonline\.com|appleid\.apple\.com/i.test(
-          childUrl
-        ));
-    if (looksLikeOAuth) {
+    const isSameApp = !isBlankPopup && isSameAppOrOrigin(childUrl, entry.url || live.url, live.sessionPartition);
+    const canSpawnChild =
+      countOpenPopups() < MAX_OPEN_POPUPS &&
+      (isBlankPopup || isTrustedOAuthHost(childUrl) || (isExplicitPopup && isSameApp));
+    if (canSpawnChild) {
+      lastCompChildWasBlank = isBlankPopup;
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -2270,31 +3584,31 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
         },
       };
     }
-    if (isSameAppOrOrigin(childUrl, entry.url || live.url, live.sessionPartition)) {
+    if (isSameApp) {
       entry.url = childUrl;
       entry.kind = detectCompanionKind(childUrl);
       cwc.loadURL(childUrl).catch(() => {});
       emitCompanionStatus(serviceId);
       return { action: 'deny' };
     }
-    openExternalLink(childUrl, live.sessionPartition, live.name);
+    if (!isBlankPopup) {
+      openExternalLink(childUrl, live.sessionPartition, live.name);
+    }
     return { action: 'deny' };
   });
 
   cwc.on('did-create-window', (childWin) => {
     const live = getLiveSvc();
-    childWin.webContents.setUserAgent(getUserAgentForPartition(live.sessionPartition, entry.url || live.url));
-    childWin.webContents.on('will-navigate', (event, navUrl) => {
-      if (navUrl !== 'about:blank' && !isAllowedWebUrl(navUrl)) {
-        event.preventDefault();
-      }
-    });
-    childWin.webContents.setWindowOpenHandler(({ url: nestedUrl }) => {
-      if (isAllowedWebUrl(nestedUrl)) {
-        childWin.webContents.loadURL(nestedUrl).catch(() => {});
-      }
-      return { action: 'deny' };
-    });
+    const startedBlank = lastCompChildWasBlank;
+    lastCompChildWasBlank = false;
+    attachChildWindowGuards(
+      childWin,
+      live.sessionPartition,
+      entry.url || live.url,
+      live.name,
+      live.id,
+      startedBlank
+    );
   });
 
   cwc.on('before-input-event', (event, input) => {
@@ -2302,6 +3616,19 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
     const live = getLiveSvc();
     const mod = input.control || input.meta;
     const key = input.key.toLowerCase();
+    if (mod && !input.alt && !input.shift && (key === 'c' || key === 'x')) {
+      const currentHost = (() => {
+        try {
+          return new URL(cwc.getURL() || entry.url).hostname;
+        } catch {
+          return '';
+        }
+      })();
+      if (isVaultService(live) || isVaultPartitionOrDomain(live.sessionPartition, workspaceState.services, currentHost)) {
+        scheduleVaultClipboardClear();
+      }
+      return;
+    }
     if (mod && !input.alt && !input.shift && key === 'k') {
       event.preventDefault();
       mainWindow?.webContents.send('tabby:shortcut', 'quick-switcher');
@@ -2367,8 +3694,7 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
     const liveUrl = cwc.getURL();
     if (liveUrl) {
       entry.url = liveUrl;
-      const detected = detectCompanionKind(liveUrl);
-      if (detected !== 'companion') entry.kind = detected;
+      entry.kind = detectCompanionKind(liveUrl);
     }
     entry.canGoBack = cwc.navigationHistory.canGoBack();
     entry.canGoForward = cwc.navigationHistory.canGoForward();
@@ -2376,8 +3702,7 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
   });
   cwc.on('did-navigate', (_e, navUrl) => {
     entry.url = navUrl;
-    const detected = detectCompanionKind(navUrl);
-    if (detected !== 'companion') entry.kind = detected;
+    entry.kind = detectCompanionKind(navUrl);
     entry.canGoBack = cwc.navigationHistory.canGoBack();
     entry.canGoForward = cwc.navigationHistory.canGoForward();
     emitCompanionStatus(serviceId);
@@ -2401,11 +3726,13 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
       { label: 'Pop Out to Separate Window', click: () => popoutCompanionView(serviceId) },
       { type: 'separator' }
     );
-    if (params.linkURL && isAllowedWebUrl(params.linkURL)) {
+    if (params.linkURL && isAllowedWebUrl(params.linkURL) && !(IS_DOCKER && isLoopbackUrl(params.linkURL))) {
       if (!IS_DOCKER) {
         items.push({
           label: 'Open Link in Default Browser',
-          click: () => void shell.openExternal(params.linkURL).catch(() => {}),
+          click: () => {
+            if (checkExternalOpenRateLimit()) void shell.openExternal(params.linkURL).catch(() => {});
+          },
         });
       }
       items.push({ label: 'Copy Link Address', click: () => clipboard.writeText(params.linkURL) });
@@ -2447,6 +3774,7 @@ function destroyCompanionView(serviceId: string): void {
     mainWindow.contentView.removeChildView(entry.view);
   }
   if (!entry.view.webContents.isDestroyed()) {
+    companionWebContentsToServiceId.delete(entry.view.webContents.id);
     entry.view.webContents.close();
   }
   companionViews.delete(serviceId);
@@ -2463,8 +3791,14 @@ function popoutCompanionView(serviceId: string): void {
   const targetUrl =
     (!entry.view.webContents.isDestroyed() ? entry.view.webContents.getURL() : '') || entry.url;
   destroyCompanionView(serviceId);
-  if (isAllowedWebUrl(targetUrl)) {
-    openPopupWindow(targetUrl, svc.sessionPartition, svc.name);
+  if (isAllowedWebUrl(targetUrl) && !(IS_DOCKER && isLoopbackUrl(targetUrl))) {
+    const isSameBoundary = isSameAppOrOrigin(targetUrl, svc.url, svc.sessionPartition);
+    openPopupWindow(
+      targetUrl,
+      isSameBoundary ? svc.sessionPartition : EXTERNAL_LINKS_PARTITION,
+      isSameBoundary ? svc.name : `${svc.name} (External)`,
+      isSameBoundary ? svc.id : undefined
+    );
   }
 }
 
@@ -2499,6 +3833,13 @@ function layoutActiveView(shouldFocus = false): void {
         view.webContents.focus();
       }
     } else {
+      // Ensure background-preloaded views have real non-zero bounds so Gmail/Outlook SPA hydration never stalls at 0x0
+      if (activeBounds.width > 0 && activeBounds.height > 0) {
+        const cur = view.getBounds();
+        if (cur.width === 0 || cur.height === 0) {
+          view.setBounds(activeBounds);
+        }
+      }
       view.setVisible(false);
     }
   }
@@ -2553,7 +3894,11 @@ function activateService(serviceId: string | null): void {
   }
   activeViewServiceId = serviceId;
   workspaceState.activeServiceId = serviceId;
-  saveWorkspaceState(workspaceState, { skipSyncPush: true, deferDiskWrite: true });
+  // Store active tab in desktop window-state.json rather than rewriting workspace.json on every click
+  // (also eliminates dual-writer races with tabby-gateway inside Docker)
+  if (!IS_DOCKER) {
+    scheduleSaveWindowState();
+  }
 
   if (serviceId) {
     serviceLastActiveAt.set(serviceId, Date.now());
@@ -2577,6 +3922,7 @@ function destroyServiceView(serviceId: string): void {
   failedServiceUrls.delete(serviceId);
   serviceRetryAttempts.delete(serviceId);
   serviceLastActiveAt.delete(serviceId);
+  authoritativeBadgeAtByService.delete(serviceId);
   const view = serviceViews.get(serviceId);
   if (!view) return;
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.contentView.children.includes(view)) {
@@ -2589,8 +3935,11 @@ function destroyServiceView(serviceId: string): void {
   if (status) {
     status.loaded = false;
     status.loading = false;
+    status.unreadCount = 0;
+    status.hasUnreadDot = false;
     emitRuntimeStatus(serviceId);
   }
+  updateAppUnreadIndicators();
 }
 
 function readInternalToken(): string | null {
@@ -2610,6 +3959,7 @@ interface SavedWindowState {
   width: number;
   height: number;
   maximized: boolean;
+  lastActiveServiceId?: string | null;
 }
 
 let windowStateSaveTimer: NodeJS.Timeout | null = null;
@@ -2619,10 +3969,14 @@ function loadWindowState(): SavedWindowState {
   if (IS_DOCKER) return fallback;
   try {
     if (!fs.existsSync(WINDOW_STATE_FILE)) return fallback;
-    const raw = JSON.parse(fs.readFileSync(WINDOW_STATE_FILE, 'utf8')) as Partial<SavedWindowState>;
+    const raw = JSON.parse(readFileWithRetry(WINDOW_STATE_FILE)) as Partial<SavedWindowState>;
     const width = Math.max(720, Math.min(4096, Number(raw.width) || 1520));
     const height = Math.max(500, Math.min(2560, Number(raw.height) || 920));
     const maximized = Boolean(raw.maximized);
+    const lastActiveServiceId =
+      typeof raw.lastActiveServiceId === 'string' && raw.lastActiveServiceId.trim()
+        ? raw.lastActiveServiceId
+        : undefined;
     if (typeof raw.x === 'number' && typeof raw.y === 'number' && Number.isFinite(raw.x) && Number.isFinite(raw.y)) {
       const candidate: Rectangle = { x: Math.round(raw.x), y: Math.round(raw.y), width, height };
       const display = screen.getDisplayMatching(candidate);
@@ -2631,10 +3985,10 @@ function loadWindowState(): SavedWindowState {
       const visibleX = Math.min(candidate.x + candidate.width, area.x + area.width) - Math.max(candidate.x, area.x);
       const visibleY = Math.min(candidate.y + candidate.height, area.y + area.height) - Math.max(candidate.y, area.y);
       if (visibleX >= 120 && visibleY >= 120) {
-        return { x: candidate.x, y: candidate.y, width, height, maximized };
+        return { x: candidate.x, y: candidate.y, width, height, maximized, lastActiveServiceId };
       }
     }
-    return { width, height, maximized };
+    return { width, height, maximized, lastActiveServiceId };
   } catch {
     return fallback;
   }
@@ -2651,6 +4005,7 @@ function saveWindowStateSync(): void {
       width: Math.max(720, bounds.width),
       height: Math.max(500, bounds.height),
       maximized,
+      lastActiveServiceId: activeViewServiceId,
     };
     writeFileAtomic(WINDOW_STATE_FILE, JSON.stringify(data));
   } catch {
@@ -2700,6 +4055,238 @@ function createTrayIcon(): Electron.NativeImage | string {
   const img = nativeImage.createFromPath(trayPng);
   if (!img.isEmpty()) return img;
   return createTabbyIcon().resize({ width: 16, height: 16 });
+}
+
+// Crisp zero-dependency 24x24 PNG badge generator for Windows Taskbar Overlay Icon
+const BADGE_GLYPHS: Record<string, string[]> = {
+  '0': ['0110', '1001', '1001', '1001', '1001', '0110'],
+  '1': ['0010', '0110', '0010', '0010', '0010', '0111'],
+  '2': ['0110', '1001', '0010', '0100', '1000', '1111'],
+  '3': ['1110', '0001', '0110', '0001', '0001', '1110'],
+  '4': ['1001', '1001', '1111', '0001', '0001', '0001'],
+  '5': ['1111', '1000', '1110', '0001', '0001', '1110'],
+  '6': ['0110', '1000', '1110', '1001', '1001', '0110'],
+  '7': ['1111', '0001', '0010', '0100', '0100', '0100'],
+  '8': ['0110', '1001', '0110', '1001', '1001', '0110'],
+  '9': ['0110', '1001', '0111', '0001', '0001', '0110'],
+  '+': ['000', '010', '111', '010', '000', '000'],
+};
+const PNG_CRC_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    tbl[n] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  let crc = 0xffffffff;
+  for (const b of typeBuf) crc = PNG_CRC_TABLE[(crc ^ b) & 0xff] ^ (crc >>> 8);
+  for (const b of data) crc = PNG_CRC_TABLE[(crc ^ b) & 0xff] ^ (crc >>> 8);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+const badgeOverlayCache = new Map<string, Electron.NativeImage>();
+
+function getUnreadOverlayIcon(label: string): Electron.NativeImage {
+  const cached = badgeOverlayCache.get(label);
+  if (cached) return cached;
+
+  const size = 24;
+  const raw = Buffer.alloc((size * 4 + 1) * size, 0);
+  const setPx = (x: number, y: number, r: number, g: number, b: number, a: number) => {
+    if (x < 0 || x >= size || y < 0 || y >= size) return;
+    const off = y * (size * 4 + 1) + 1 + x * 4;
+    raw[off] = r;
+    raw[off + 1] = g;
+    raw[off + 2] = b;
+    raw[off + 3] = a;
+  };
+
+  // Draw crisp red circular badge with subtle white outer edge
+  const cx = (size - 1) / 2;
+  const cy = (size - 1) / 2;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const dist = Math.hypot(x - cx, y - cy);
+      if (dist <= 10.6) {
+        setPx(x, y, 239, 68, 68, 255); // #EF4444
+      } else if (dist <= 11.7) {
+        const alpha = Math.round(Math.max(0, Math.min(1, 11.7 - dist)) * 220);
+        setPx(x, y, 255, 255, 255, alpha);
+      }
+    }
+  }
+
+  if (label === 'dot') {
+    for (let y = 9; y <= 14; y += 1) {
+      for (let x = 9; x <= 14; x += 1) {
+        if (Math.hypot(x - cx, y - cy) <= 3.1) {
+          setPx(x, y, 255, 255, 255, 255);
+        }
+      }
+    }
+  } else {
+    const chars = label.split('').filter((c) => BADGE_GLYPHS[c]);
+    const scale = chars.length <= 2 ? 2 : 1;
+    const gap = scale;
+    const totalW = chars.reduce((sum, ch, idx) => sum + BADGE_GLYPHS[ch][0].length * scale + (idx > 0 ? gap : 0), 0);
+    const totalH = 6 * scale;
+    let curX = Math.floor((size - totalW) / 2);
+    const startY = Math.floor((size - totalH) / 2);
+    for (const ch of chars) {
+      const glyph = BADGE_GLYPHS[ch];
+      for (let row = 0; row < glyph.length; row += 1) {
+        for (let col = 0; col < glyph[row].length; col += 1) {
+          if (glyph[row][col] === '1') {
+            for (let sy = 0; sy < scale; sy += 1) {
+              for (let sx = 0; sx < scale; sx += 1) {
+                setPx(curX + col * scale + sx, startY + row * scale + sy, 255, 255, 255, 255);
+              }
+            }
+          }
+        }
+      }
+      curX += glyph[0].length * scale + gap;
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', zlib.deflateSync(raw)),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const img = nativeImage.createFromBuffer(png);
+  if (badgeOverlayCache.size > 120) badgeOverlayCache.clear();
+  badgeOverlayCache.set(label, img);
+  return img;
+}
+
+let lastUnreadIndicatorKey = '';
+
+function updateAppUnreadIndicators(): void {
+  let totalUnread = 0;
+  let anyUnreadDot = false;
+  for (const svc of workspaceState.services) {
+    if (NO_BADGE_PRESETS.has(svc.presetId)) continue;
+    const status = runtimeStatuses.get(svc.id);
+    if (!status) continue;
+    if (status.unreadCount > 0) {
+      totalUnread += status.unreadCount;
+      anyUnreadDot = true;
+    } else if (status.hasUnreadDot) {
+      anyUnreadDot = true;
+    }
+  }
+
+  const key = `${totalUnread}:${anyUnreadDot ? 1 : 0}`;
+  if (key === lastUnreadIndicatorKey) return;
+  lastUnreadIndicatorKey = key;
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const title = totalUnread > 0 ? `(${totalUnread > 999 ? '999+' : totalUnread}) Tabby` : anyUnreadDot ? '• Tabby' : 'Tabby';
+    mainWindow.setTitle(title);
+
+    if (!IS_DOCKER && process.platform === 'win32') {
+      try {
+        if (totalUnread > 0) {
+          const badgeText = totalUnread > 99 ? '99+' : String(totalUnread);
+          mainWindow.setOverlayIcon(getUnreadOverlayIcon(badgeText), `${totalUnread} unread messages`);
+        } else if (anyUnreadDot) {
+          mainWindow.setOverlayIcon(getUnreadOverlayIcon('dot'), 'Unread messages');
+        } else {
+          mainWindow.setOverlayIcon(null, '');
+        }
+      } catch {
+        // ignore if OS shell rejects overlay icon
+      }
+    }
+  }
+
+  if (!IS_DOCKER && tray && !tray.isDestroyed()) {
+    tray.setToolTip(
+      totalUnread > 0
+        ? `Tabby — ${totalUnread} unread (Alt+Shift+T)`
+        : anyUnreadDot
+          ? 'Tabby — New unread activity (Alt+Shift+T)'
+          : 'Tabby — Personal Workspace (Alt+Shift+T)'
+    );
+  }
+
+  if (!IS_DOCKER && typeof app.setBadgeCount === 'function') {
+    try {
+      app.setBadgeCount(totalUnread);
+    } catch {
+      // ignore unsupported platforms
+    }
+  }
+}
+
+let startupPreloadTimer: NodeJS.Timeout | null = null;
+let startupPreloadRunning = false;
+
+function scheduleStartupBackgroundPreload(initialDelayMs = 2500): void {
+  if (isQuitting || workspaceState.autoStartMailAndChats === false) return;
+  if (startupPreloadRunning || startupPreloadTimer) return;
+
+  startupPreloadTimer = setTimeout(() => {
+    startupPreloadTimer = null;
+    if (isQuitting || workspaceState.autoStartMailAndChats === false) return;
+    startupPreloadRunning = true;
+
+    const queue = workspaceState.services
+      .filter((svc) => isAutoStartService(svc) && !serviceViews.has(svc.id))
+      .sort((a, b) => a.order - b.order)
+      .map((s) => s.id);
+
+    let index = 0;
+    const step = () => {
+      if (isQuitting || workspaceState.autoStartMailAndChats === false || index >= queue.length) {
+        startupPreloadRunning = false;
+        return;
+      }
+
+      // Limit concurrent loading views to 2 so startup stays snappy even with 7+ mailboxes
+      let currentlyLoading = 0;
+      for (const id of serviceViews.keys()) {
+        if (runtimeStatuses.get(id)?.loading) currentlyLoading += 1;
+      }
+      if (currentlyLoading >= 2) {
+        startupPreloadTimer = setTimeout(step, 900);
+        return;
+      }
+
+      const nextId = queue[index++];
+      const liveSvc = workspaceState.services.find((s) => s.id === nextId);
+      if (liveSvc && isAutoStartService(liveSvc) && !serviceViews.has(liveSvc.id)) {
+        ensureServiceView(liveSvc);
+        layoutActiveView(false);
+      }
+
+      if (index < queue.length) {
+        startupPreloadTimer = setTimeout(step, 1500);
+      } else {
+        startupPreloadRunning = false;
+      }
+    };
+
+    step();
+  }, initialDelayMs);
 }
 
 function showAndFocusWindow(): void {
@@ -2821,6 +4408,13 @@ async function createMainWindow(): Promise<void> {
         mainWindow?.hide();
       }
     });
+    // Flush workspace, window state, and SQLite cookies immediately on Windows sign-out / reboot
+    mainWindow.on('session-end', () => {
+      isQuitting = true;
+      flushDeferredWorkspaceSave();
+      saveWindowStateSync();
+      void flushAllSessionStores(2500, true);
+    });
     mainWindow.on('show', () => layoutActiveView(true));
     mainWindow.on('restore', () => layoutActiveView(true));
     mainWindow.on('focus', () => {
@@ -2865,10 +4459,21 @@ async function createMainWindow(): Promise<void> {
     await mainWindow.loadFile(path.join(__dirname, '../dist-renderer/index.html'));
   }
 
-  // Restore last active service immediately
-  if (workspaceState.activeServiceId) {
-    activateService(workspaceState.activeServiceId);
+  // Restore last active service immediately (prefer desktop window-state.json if valid)
+  const initialActiveId =
+    savedBounds.lastActiveServiceId && workspaceState.services.some((s) => s.id === savedBounds.lastActiveServiceId)
+      ? savedBounds.lastActiveServiceId
+      : workspaceState.activeServiceId;
+  if (initialActiveId) {
+    workspaceState.activeServiceId = initialActiveId;
+    activateService(initialActiveId);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('tabby:focus-service', initialActiveId);
+    }
   }
+
+  // Background-preload all Mail & Chat accounts staggered after startup so notifications & unread badges fire immediately
+  scheduleStartupBackgroundPreload(2500);
 
   // Defer background favicon backfill by 6s so startup focuses 100% bandwidth on your active app
   setTimeout(() => {
@@ -2926,26 +4531,121 @@ ipcMain.handle('tabby:reveal-download', (event, rawFilePath: string) => {
   shell.showItemInFolder(realTarget);
   return { ok: true };
 });
+function handleServiceBadgeUpdate(
+  serviceId: string,
+  data: { unreadCount?: number; hasUnreadDot?: boolean; source?: string }
+): void {
+  const svc = workspaceState.services.find((s) => s.id === serviceId);
+  if (!svc) return;
+  const status = getOrCreateRuntimeStatus(svc);
+  if (NO_BADGE_PRESETS.has(svc.presetId)) {
+    status.unreadCount = 0;
+    status.hasUnreadDot = false;
+  } else {
+    const count = Math.max(0, Math.min(9999, Math.floor(Number(data?.unreadCount) || 0)));
+    const hasDot = count > 0 || Boolean(data?.hasUnreadDot);
+    if (data?.source === 'badging-api' || data?.source === 'dom-inbox') {
+      authoritativeBadgeAtByService.set(serviceId, Date.now());
+    }
+    status.unreadCount = count;
+    status.hasUnreadDot = hasDot;
+  }
+  emitRuntimeStatus(serviceId);
+  updateAppUnreadIndicators();
+}
+
+function isTrustedServiceSenderFrame(event: Electron.IpcMainEvent, svc: ServiceInstance): boolean {
+  const frameUrl = event.senderFrame?.url || '';
+  if (!frameUrl || !isAllowedWebUrl(frameUrl)) return false;
+  if (event.senderFrame === event.sender.mainFrame) return true;
+  return isSameAppOrOrigin(frameUrl, svc.url, svc.sessionPartition);
+}
+
+ipcMain.on('tabby:service-clipboard-copy', (event) => {
+  const wcId = event.sender.id;
+  const svcId =
+    webContentsToServiceId.get(wcId) ??
+    companionWebContentsToServiceId.get(wcId) ??
+    popupWebContentsToServiceId.get(wcId);
+  const svc = svcId ? workspaceState.services.find((s) => s.id === svcId) : undefined;
+  const partition = svc?.sessionPartition ?? popupWebContentsToPartition.get(wcId) ?? '';
+  if (!partition) return;
+  const currentHost = (() => {
+    try {
+      const u = event.senderFrame?.url || event.sender.getURL() || svc?.url || '';
+      return u ? new URL(u).hostname : '';
+    } catch {
+      return '';
+    }
+  })();
+  if (isVaultService(svc) || isVaultPartitionOrDomain(partition, workspaceState.services, currentHost)) {
+    scheduleVaultClipboardClear();
+  }
+});
+
+ipcMain.on(
+  'tabby:service-badge-update',
+  (event, data: { unreadCount?: number; hasUnreadDot?: boolean; source?: string }) => {
+    const serviceId = webContentsToServiceId.get(event.sender.id);
+    if (!serviceId) return;
+    const svc = workspaceState.services.find((s) => s.id === serviceId);
+    if (!svc || !isTrustedServiceSenderFrame(event, svc)) return;
+    if (isRateLimited(`badge:${serviceId}`, 10, 2000)) return;
+    handleServiceBadgeUpdate(serviceId, data);
+  }
+);
+
 ipcMain.on('tabby:service-title-update', (event, data: { title: string; unreadCount: number; hasUnreadDot: boolean }) => {
   const serviceId = webContentsToServiceId.get(event.sender.id);
   if (!serviceId) return;
   const svc = workspaceState.services.find((s) => s.id === serviceId);
-  if (!svc) return;
+  if (!svc || !isTrustedServiceSenderFrame(event, svc)) return;
+  if (isRateLimited(`title:${serviceId}`, 10, 2000)) return;
   const status = getOrCreateRuntimeStatus(svc);
   status.title = String(data?.title || svc.name).slice(0, 200);
   if (NO_BADGE_PRESETS.has(svc.presetId)) {
     status.unreadCount = 0;
     status.hasUnreadDot = false;
   } else {
-    status.unreadCount = Math.max(0, Math.min(9999, Number(data?.unreadCount) || 0));
-    status.hasUnreadDot = status.unreadCount > 0 || Boolean(data?.hasUnreadDot);
+    const incomingCount = Math.max(0, Math.min(9999, Math.floor(Number(data?.unreadCount) || 0)));
+    const incomingDot = incomingCount > 0 || Boolean(data?.hasUnreadDot);
+    const lastAuthAt = authoritativeBadgeAtByService.get(serviceId) ?? 0;
+    // Do not let a plain title like "Mail - Outlook" overwrite a fresh Badging API / DOM inbox unread count
+    if (
+      incomingCount === 0 &&
+      !incomingDot &&
+      Date.now() - lastAuthAt < 120_000 &&
+      (status.unreadCount > 0 || status.hasUnreadDot)
+    ) {
+      // preserve authoritative badge count
+    } else {
+      status.unreadCount = incomingCount;
+      status.hasUnreadDot = incomingDot;
+    }
   }
   emitRuntimeStatus(serviceId);
+  updateAppUnreadIndicators();
 });
 
 // Hold strong references to live OS notifications so V8 GC never drops click events
 const activeOsNotifications = new Map<string, { notif: Notification; serviceId: string; tagKey?: string }>();
 const activeOsNotificationByTag = new Map<string, string>();
+const serviceNotificationTimestamps = new Map<string, number[]>();
+
+function isServiceNotificationRateLimited(serviceId: string): boolean {
+  const now = Date.now();
+  const windowMs = 10_000;
+  const maxPerWindow = 10;
+  const prev = serviceNotificationTimestamps.get(serviceId) ?? [];
+  const recent = prev.filter((ts) => now - ts < windowMs);
+  if (recent.length >= maxPerWindow) {
+    serviceNotificationTimestamps.set(serviceId, recent);
+    return true;
+  }
+  recent.push(now);
+  serviceNotificationTimestamps.set(serviceId, recent);
+  return false;
+}
 
 function cleanupOsNotification(key: string): void {
   const entry = activeOsNotifications.get(key);
@@ -2956,8 +4656,21 @@ function cleanupOsNotification(key: string): void {
   }
 }
 
+function closeNotificationsForService(serviceId: string): void {
+  for (const [key, entry] of Array.from(activeOsNotifications.entries())) {
+    if (entry.serviceId !== serviceId) continue;
+    cleanupOsNotification(key);
+    try {
+      entry.notif.close();
+    } catch {
+      // ignore already-closed notification
+    }
+  }
+}
+
 ipcMain.on('tabby:service-notification-close', (event, rawNotifId: unknown) => {
-  const serviceId = webContentsToServiceId.get(event.sender.id);
+  const serviceId =
+    webContentsToServiceId.get(event.sender.id) ?? companionWebContentsToServiceId.get(event.sender.id);
   if (!serviceId) return;
   const notifId = String(rawNotifId || '').slice(0, 64);
   if (!notifId) return;
@@ -2973,6 +4686,187 @@ ipcMain.on('tabby:service-notification-close', (event, rawNotifId: unknown) => {
   }
 });
 
+function handleIncomingServiceNotification(
+  svc: ServiceInstance,
+  data: {
+    notifId?: string;
+    title?: string;
+    body?: string;
+    tag?: string;
+    silent?: boolean;
+    targetUrl?: string;
+  },
+  opts?: { fromCompanion?: boolean }
+): void {
+  if (workspaceState.dndEnabled) return;
+  if (svc.notificationsEnabled === false) return;
+  if (isServiceNotificationRateLimited(svc.id)) return;
+
+  const notifId = String(data?.notifId || `srv_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`).slice(
+    0,
+    64
+  );
+  const title = String(data?.title || svc.name).slice(0, 180);
+  const body = String(data?.body || '').slice(0, 500);
+  const tag = String(data?.tag || '').slice(0, 120);
+  const silent = Boolean(data?.silent);
+  const targetUrl =
+    typeof data?.targetUrl === 'string' && isAllowedWebUrl(data.targetUrl) ? data.targetUrl : undefined;
+
+  // Always distinguish multi-account Gmail / Client O365 alerts with the account badge tag + name
+  const accountPrefix = svc.badgeTag ? `[${svc.badgeTag}] ${svc.name}` : svc.name;
+  const otpEligible = isOtpAutoCopyEligible(svc);
+
+  if (!IS_DOCKER) {
+    // Native Windows/macOS desktop mode:
+    // 1. Auto-copy MFA/2FA codes ONLY from eligible messaging/mail services (and auto-clear after clipboardAutoClearSeconds!)
+    // 2. Show ONE crisp native OS notification clearly labeled with the exact account/tenant
+    // 3. Clicking the notification verifies the live service/partition, brings Tabby to front, switches to that exact
+    //    account/portal, AND triggers the web app's own notification onclick handler to open that specific chat/email!
+    const otpCode = otpEligible ? extractOtpCode(title, body) : null;
+    if (otpCode) {
+      clipboard.writeText(otpCode);
+      scheduleVaultClipboardClearForText(otpCode);
+    }
+    if (!Notification.isSupported()) return;
+
+    const key = `${svc.id}:${notifId}`;
+    const tagKey = tag ? `${svc.id}:tag:${tag}` : undefined;
+    if (tagKey) {
+      const prevKey = activeOsNotificationByTag.get(tagKey);
+      if (prevKey && prevKey !== key) {
+        const prev = activeOsNotifications.get(prevKey);
+        cleanupOsNotification(prevKey);
+        try {
+          prev?.notif.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const displayTitle = otpCode
+      ? `${accountPrefix} · Code Copied: ${otpCode}`
+      : title.toLowerCase().includes(svc.name.toLowerCase()) && (!svc.badgeTag || title.includes(svc.badgeTag))
+        ? title
+        : `${accountPrefix} · ${title}`;
+
+    const osNotif = new Notification({
+      title: displayTitle,
+      body: body || title,
+      icon: createTabbyIcon(),
+      silent,
+    });
+
+    activeOsNotifications.set(key, { notif: osNotif, serviceId: svc.id, tagKey });
+    if (tagKey) activeOsNotificationByTag.set(tagKey, key);
+
+    // Keep map bounded in case OS suppresses close events
+    if (activeOsNotifications.size > 60) {
+      const oldest = activeOsNotifications.keys().next().value;
+      if (oldest && oldest !== key) cleanupOsNotification(oldest);
+    }
+
+    const expectedPartition = svc.sessionPartition;
+    osNotif.on('click', () => {
+      cleanupOsNotification(key);
+      const currentSvc = workspaceState.services.find((s) => s.id === svc.id);
+      if (!currentSvc || currentSvc.sessionPartition !== expectedPartition) {
+        return;
+      }
+      if (otpCode) {
+        clipboard.writeText(otpCode);
+        scheduleVaultClipboardClearForText(otpCode);
+      }
+      contentVisible = true;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tabby:focus-service', currentSvc.id);
+      }
+
+      if (opts?.fromCompanion) {
+        const comp = companionViews.get(currentSvc.id);
+        activateService(currentSvc.id);
+        if (comp && !comp.view.webContents.isDestroyed()) {
+          comp.active = true;
+          emitCompanionStatus(currentSvc.id);
+          layoutActiveView(true);
+        } else if (targetUrl && isSameAppOrOrigin(targetUrl, currentSvc.url, currentSvc.sessionPartition)) {
+          openCompanionView(currentSvc.id, targetUrl);
+        }
+        showAndFocusWindow();
+        const targetWc = companionViews.get(currentSvc.id)?.view.webContents;
+        if (targetWc && !targetWc.isDestroyed()) {
+          setTimeout(() => {
+            if (targetWc.isDestroyed()) return;
+            targetWc.focus();
+            targetWc.send('tabby:notification-clicked', notifId);
+          }, 80);
+        }
+        return;
+      }
+
+      // Switch sidebar & close any open overlays FIRST so the WebContentsView is immediately visible
+      showPrimaryInboxView(currentSvc.id);
+      activateService(currentSvc.id);
+      showAndFocusWindow();
+
+      // Dispatch click back to the web app's exact Notification instance so WhatsApp/Telegram/Discord/SMS/Gmail/Outlook
+      // opens that specific conversation/thread!
+      const view = serviceViews.get(currentSvc.id);
+      if (view && !view.webContents.isDestroyed()) {
+        const targetWc = view.webContents;
+        setTimeout(() => {
+          if (targetWc.isDestroyed()) return;
+          targetWc.focus();
+          targetWc.send('tabby:notification-clicked', notifId);
+          if (targetUrl && isSameAppOrOrigin(targetUrl, currentSvc.url, currentSvc.sessionPartition)) {
+            try {
+              if (targetWc.getURL() !== targetUrl) {
+                targetWc.loadURL(targetUrl).catch(() => {});
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }, 80);
+      }
+    });
+
+    osNotif.on('close', () => {
+      cleanupOsNotification(key);
+      const targetWc = opts?.fromCompanion
+        ? companionViews.get(svc.id)?.view.webContents
+        : serviceViews.get(svc.id)?.webContents;
+      if (targetWc && !targetWc.isDestroyed()) {
+        targetWc.send('tabby:notification-closed', notifId);
+      }
+    });
+
+    osNotif.show();
+    return;
+  }
+
+  const token = readInternalToken();
+  fetch(`${GATEWAY_INTERNAL_URL}/api/notifications/emit`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { 'x-tabby-internal-token': token } : {}),
+    },
+    body: JSON.stringify({
+      notifId,
+      serviceId: svc.id,
+      serviceName: accountPrefix,
+      title,
+      body,
+      otpEligible,
+    }),
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => {
+    // ignore transient gateway disconnect
+  });
+}
+
 ipcMain.on(
   'tabby:service-notification',
   (
@@ -2986,137 +4880,36 @@ ipcMain.on(
       targetUrl?: string;
     }
   ) => {
-    if (workspaceState.dndEnabled) return;
-    const serviceId = webContentsToServiceId.get(event.sender.id);
+    const primaryServiceId = webContentsToServiceId.get(event.sender.id);
+    const companionServiceId = primaryServiceId ? undefined : companionWebContentsToServiceId.get(event.sender.id);
+    const serviceId = primaryServiceId ?? companionServiceId;
     if (!serviceId) return;
     const svc = workspaceState.services.find((s) => s.id === serviceId);
-    if (!svc || !svc.notificationsEnabled) return;
-
-    const notifId = String(data?.notifId || `srv_${Date.now().toString(36)}`).slice(0, 64);
-    const title = String(data?.title || svc.name).slice(0, 180);
-    const body = String(data?.body || '').slice(0, 500);
-    const tag = String(data?.tag || '').slice(0, 120);
-    const silent = Boolean(data?.silent);
-    const targetUrl =
-      typeof data?.targetUrl === 'string' && isAllowedWebUrl(data.targetUrl) ? data.targetUrl : undefined;
-
-    if (!IS_DOCKER) {
-      // Native Windows/macOS desktop mode:
-      // 1. Auto-copy MFA/2FA codes to clipboard automatically
-      // 2. Show ONE crisp native OS notification for both OTP codes AND regular chat/email/SMS messages
-      // 3. Clicking the notification brings Tabby to front, switches to that exact app, AND triggers the
-      //    web app's own notification onclick handler to open that specific chat/thread!
-      const otpCode = extractOtpCode(title, body);
-      if (otpCode) {
-        clipboard.writeText(otpCode);
-      }
-      if (!Notification.isSupported()) return;
-
-      const key = `${svc.id}:${notifId}`;
-      const tagKey = tag ? `${svc.id}:tag:${tag}` : undefined;
-      if (tagKey) {
-        const prevKey = activeOsNotificationByTag.get(tagKey);
-        if (prevKey && prevKey !== key) {
-          const prev = activeOsNotifications.get(prevKey);
-          cleanupOsNotification(prevKey);
-          try {
-            prev?.notif.close();
-          } catch {
-            // ignore
-          }
-        }
-      }
-
-      const displayTitle = otpCode
-        ? `[${svc.name}] Code Copied: ${otpCode}`
-        : title.toLowerCase().includes(svc.name.toLowerCase())
-          ? title
-          : `${svc.name} · ${title}`;
-
-      const osNotif = new Notification({
-        title: displayTitle,
-        body: body || title,
-        icon: createTabbyIcon(),
-        silent,
-      });
-
-      activeOsNotifications.set(key, { notif: osNotif, serviceId: svc.id, tagKey });
-      if (tagKey) activeOsNotificationByTag.set(tagKey, key);
-
-      // Keep map bounded in case OS suppresses close events
-      if (activeOsNotifications.size > 60) {
-        const oldest = activeOsNotifications.keys().next().value;
-        if (oldest && oldest !== key) cleanupOsNotification(oldest);
-      }
-
-      osNotif.on('click', () => {
-        cleanupOsNotification(key);
-        if (otpCode) {
-          clipboard.writeText(otpCode);
-        }
-        // Switch sidebar & close any open overlays FIRST so the WebContentsView is immediately visible
-        showPrimaryInboxView(svc.id);
-        contentVisible = true;
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('tabby:focus-service', svc.id);
-        }
-        activateService(svc.id);
-        showAndFocusWindow();
-
-        // Dispatch click back to the web app's exact Notification instance so WhatsApp/Telegram/Discord/SMS/Gmail
-        // opens that specific conversation/thread!
-        const view = serviceViews.get(svc.id);
-        if (view && !view.webContents.isDestroyed()) {
-          const targetWc = view.webContents;
-          setTimeout(() => {
-            if (targetWc.isDestroyed()) return;
-            targetWc.focus();
-            targetWc.send('tabby:notification-clicked', notifId);
-            if (targetUrl && isSameAppOrOrigin(targetUrl, svc.url, svc.sessionPartition)) {
-              try {
-                if (targetWc.getURL() !== targetUrl) {
-                  targetWc.loadURL(targetUrl).catch(() => {});
-                }
-              } catch {
-                // ignore
-              }
-            }
-          }, 80);
-        }
-      });
-
-      osNotif.on('close', () => {
-        cleanupOsNotification(key);
-        const view = serviceViews.get(svc.id);
-        if (view && !view.webContents.isDestroyed()) {
-          view.webContents.send('tabby:notification-closed', notifId);
-        }
-      });
-
-      osNotif.show();
-      return;
-    }
-
-    const token = readInternalToken();
-    fetch(`${GATEWAY_INTERNAL_URL}/api/notifications/emit`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { 'x-tabby-internal-token': token } : {}),
-      },
-      body: JSON.stringify({
-        notifId,
-        serviceId: svc.id,
-        serviceName: svc.name,
-        title,
-        body,
-      }),
-      signal: AbortSignal.timeout(5_000),
-    }).catch(() => {
-      // ignore transient gateway disconnect
-    });
+    if (!svc || !isTrustedServiceSenderFrame(event, svc)) return;
+    handleIncomingServiceNotification(svc, data, { fromCompanion: Boolean(companionServiceId) });
   }
 );
+
+function removeServiceById(serviceId: string): void {
+  const existing = workspaceState.services.find((s) => s.id === serviceId);
+  const oldPartition = existing?.sessionPartition || '';
+  destroyServiceView(serviceId);
+  closeNotificationsForService(serviceId);
+  runtimeStatuses.delete(serviceId);
+  workspaceState.services = workspaceState.services.filter((s) => s.id !== serviceId);
+  const nextDeleted = { ...(workspaceState.deletedServiceIds || {}), [serviceId]: new Date().toISOString() };
+  workspaceState.deletedServiceIds = sanitizeDeletedServiceIds(nextDeleted);
+  if (workspaceState.activeServiceId === serviceId) {
+    const next = workspaceState.services[0]?.id ?? null;
+    activateService(next);
+  }
+  if (oldPartition) {
+    cleanupOrphanedPartitionIfUnused(oldPartition);
+  }
+  // Always persist service deletion immediately (activateService no longer rewrites workspace.json)
+  saveWorkspaceState(workspaceState);
+  updateAppUnreadIndicators();
+}
 
 ipcMain.handle('tabby:get-state', (event) => {
   assertMainWindowSender(event);
@@ -3128,19 +4921,110 @@ ipcMain.handle('tabby:save-state', (event, nextState: TabbyWorkspaceState) => {
   if (!nextState || !Array.isArray(nextState.services) || !Array.isArray(nextState.workspaces)) {
     throw new Error('Invalid workspace state');
   }
-  for (const svc of nextState.services) {
+  const prevAutoStart = workspaceState.autoStartMailAndChats;
+  const prevKeepCookies = workspaceState.keepSessionCookies !== false;
+  const safeServices: ServiceInstance[] = [];
+  for (const svc of nextState.services.slice(0, 200)) {
     if (!isAllowedWebUrl(svc.url) || !isValidSessionPartition(svc.sessionPartition)) {
       throw new Error('Invalid service URL or session partition');
     }
     if (svc.customIconUrl !== undefined && svc.customIconUrl !== '' && !isSafeCustomIconUrl(svc.customIconUrl)) {
       throw new Error('Invalid custom icon URL');
     }
-    svc.badgeTag = sanitizeBadgeTag(svc.badgeTag);
-    svc.stackId = sanitizeStackId(svc.stackId);
+    const clean = sanitizeIncomingService(svc);
+    if (!clean) throw new Error('Invalid service entry');
+    safeServices.push(clean);
   }
-  nextState.stacks = sanitizeIncomingStacks(nextState.stacks);
-  saveWorkspaceState(nextState);
+  const safeWorkspaces = sanitizeIncomingWorkspaces(nextState.workspaces);
+  const sanitizedNext: TabbyWorkspaceState = {
+    ...workspaceState,
+    version: 1,
+    workspaces: safeWorkspaces.length > 0 ? safeWorkspaces : workspaceState.workspaces,
+    stacks: sanitizeIncomingStacks(nextState.stacks),
+    services: safeServices,
+    activeWorkspaceId:
+      typeof nextState.activeWorkspaceId === 'string' && nextState.activeWorkspaceId.trim()
+        ? nextState.activeWorkspaceId.trim().slice(0, 64)
+        : workspaceState.activeWorkspaceId,
+    activeServiceId:
+      nextState.activeServiceId && safeServices.some((s) => s.id === nextState.activeServiceId)
+        ? nextState.activeServiceId
+        : safeServices[0]?.id ?? null,
+    sidebarCollapsed: Boolean(nextState.sidebarCollapsed),
+    showTopBar: Boolean(nextState.showTopBar),
+    dndEnabled: Boolean(nextState.dndEnabled),
+    theme: nextState.theme === 'light' ? 'light' : 'dark',
+    keepSessionCookies: nextState.keepSessionCookies !== false,
+    autoStartMailAndChats: nextState.autoStartMailAndChats !== false,
+    autoSleepMinutes:
+      typeof nextState.autoSleepMinutes === 'number' && Number.isFinite(nextState.autoSleepMinutes)
+        ? Math.max(0, Math.min(1440, Math.round(nextState.autoSleepMinutes)))
+        : workspaceState.autoSleepMinutes,
+    clipboardAutoClearSeconds:
+      typeof nextState.clipboardAutoClearSeconds === 'number' && Number.isFinite(nextState.clipboardAutoClearSeconds)
+        ? Math.max(0, Math.min(600, Math.round(nextState.clipboardAutoClearSeconds)))
+        : workspaceState.clipboardAutoClearSeconds,
+    externalLinkMode: nextState.externalLinkMode === 'popup' ? 'popup' : 'browser',
+    deletedServiceIds: sanitizeDeletedServiceIds(nextState.deletedServiceIds ?? workspaceState.deletedServiceIds),
+  };
+  saveWorkspaceState(sanitizedNext);
+  if (prevKeepCookies && sanitizedNext.keepSessionCookies === false) {
+    void demotePromotedSessionCookies();
+  }
+  if (prevAutoStart === false && sanitizedNext.autoStartMailAndChats !== false) {
+    scheduleStartupBackgroundPreload(400);
+  }
   return { ok: true };
+});
+
+ipcMain.handle('tabby:patch-state', (event, patch: Partial<TabbyWorkspaceState>) => {
+  assertMainWindowSender(event);
+  if (!patch || typeof patch !== 'object') {
+    throw new Error('Invalid workspace patch');
+  }
+  const prevAutoStart = workspaceState.autoStartMailAndChats;
+  const prevKeepCookies = workspaceState.keepSessionCookies !== false;
+  const next: TabbyWorkspaceState = { ...workspaceState };
+
+  if (patch.theme === 'dark' || patch.theme === 'light') next.theme = patch.theme;
+  if (typeof patch.sidebarCollapsed === 'boolean') next.sidebarCollapsed = patch.sidebarCollapsed;
+  if (typeof patch.showTopBar === 'boolean') next.showTopBar = patch.showTopBar;
+  if (typeof patch.dndEnabled === 'boolean') next.dndEnabled = patch.dndEnabled;
+  if (typeof patch.keepSessionCookies === 'boolean') next.keepSessionCookies = patch.keepSessionCookies;
+  if (typeof patch.autoStartMailAndChats === 'boolean') next.autoStartMailAndChats = patch.autoStartMailAndChats;
+  if (typeof patch.autoSleepMinutes === 'number' && Number.isFinite(patch.autoSleepMinutes)) {
+    next.autoSleepMinutes = Math.max(0, Math.min(1440, Math.round(patch.autoSleepMinutes)));
+  }
+  if (typeof patch.clipboardAutoClearSeconds === 'number' && Number.isFinite(patch.clipboardAutoClearSeconds)) {
+    next.clipboardAutoClearSeconds = Math.max(0, Math.min(600, Math.round(patch.clipboardAutoClearSeconds)));
+  }
+  if (patch.externalLinkMode === 'browser' || patch.externalLinkMode === 'popup') {
+    next.externalLinkMode = patch.externalLinkMode;
+  }
+  if (typeof patch.activeWorkspaceId === 'string' && patch.activeWorkspaceId.trim()) {
+    next.activeWorkspaceId = patch.activeWorkspaceId.trim().slice(0, 64);
+  }
+  if (Array.isArray(patch.workspaces)) {
+    const cleanWorkspaces = sanitizeIncomingWorkspaces(patch.workspaces);
+    if (cleanWorkspaces.length > 0) {
+      next.workspaces = cleanWorkspaces;
+    }
+  }
+  if ('stacks' in patch) {
+    next.stacks = sanitizeIncomingStacks(patch.stacks);
+  }
+
+  saveWorkspaceState(next);
+  if (prevKeepCookies && workspaceState.keepSessionCookies === false) {
+    void demotePromotedSessionCookies();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('tabby:state-updated', workspaceState);
+  }
+  if (prevAutoStart === false && workspaceState.autoStartMailAndChats !== false) {
+    scheduleStartupBackgroundPreload(400);
+  }
+  return { ok: true, state: workspaceState };
 });
 
 ipcMain.handle('tabby:activate-service', (event, serviceId: string | null) => {
@@ -3149,58 +5033,92 @@ ipcMain.handle('tabby:activate-service', (event, serviceId: string | null) => {
   return { ok: true };
 });
 
-ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
-  assertMainWindowSender(event);
-  if (!updated || !isAllowedWebUrl(updated.url)) {
-    throw new Error('Only http:// and https:// URLs are permitted');
-  }
-  if (!isValidSessionPartition(updated.sessionPartition)) {
-    throw new Error('Invalid session partition');
-  }
-  if (
-    updated.customIconUrl !== undefined &&
-    updated.customIconUrl !== '' &&
-    !isSafeCustomIconUrl(updated.customIconUrl)
-  ) {
-    throw new Error('Invalid custom icon URL');
-  }
-  updated.badgeTag = sanitizeBadgeTag(updated.badgeTag);
-  updated.stackId = sanitizeStackId(updated.stackId);
-  const idx = workspaceState.services.findIndex((s) => s.id === updated.id);
-  const previous = idx >= 0 ? workspaceState.services[idx] : null;
-  const urlChanged = Boolean(previous && previous.url !== updated.url);
+ipcMain.handle(
+  'tabby:update-service',
+  (event, payload: ServiceInstance | { service: ServiceInstance; newStack?: ServiceStack }) => {
+    assertMainWindowSender(event);
+    const isEnvelope =
+      Boolean(payload) &&
+      typeof payload === 'object' &&
+      'service' in payload &&
+      typeof (payload as { service?: unknown }).service === 'object';
+    const rawUpdated: ServiceInstance = isEnvelope
+      ? (payload as { service: ServiceInstance }).service
+      : (payload as ServiceInstance);
+    const incomingStack = isEnvelope ? (payload as { newStack?: ServiceStack }).newStack : undefined;
 
-  // If adding or changing a custom website, upgrade known brands immediately or clear stale icon for re-fetch
-  if (updated.iconKey === 'globe') {
-    const knownKey = matchKnownBrandIconKey(updated.url);
-    if (knownKey) {
-      updated.iconKey = knownKey;
-      updated.customIconUrl = undefined;
-    } else if (urlChanged) {
-      updated.customIconUrl = undefined;
+    if (!rawUpdated || !isAllowedWebUrl(rawUpdated.url)) {
+      throw new Error('Only http:// and https:// URLs are permitted');
     }
-  }
+    if (!isValidSessionPartition(rawUpdated.sessionPartition)) {
+      throw new Error('Invalid session partition');
+    }
+    if (
+      rawUpdated.customIconUrl !== undefined &&
+      rawUpdated.customIconUrl !== '' &&
+      !isSafeCustomIconUrl(rawUpdated.customIconUrl)
+    ) {
+      throw new Error('Invalid custom icon URL');
+    }
+    const updated = sanitizeIncomingService(rawUpdated);
+    if (!updated) {
+      throw new Error('Invalid service configuration');
+    }
 
-  if (idx >= 0) {
-    workspaceState.services[idx] = updated;
-  } else {
-    workspaceState.services.push(updated);
-  }
-  saveWorkspaceState(workspaceState);
+    // Atomically register newStack only AFTER service validation succeeds
+    if (incomingStack) {
+      const sanitizedList = sanitizeIncomingStacks([...(workspaceState.stacks || []), incomingStack]);
+      workspaceState.stacks = sanitizedList;
+    }
 
-  if ((updated.iconKey === 'globe' || updated.presetId === 'custom') && !updated.customIconUrl) {
-    void discoverAndPersistServiceIcon(updated.id, [], urlChanged);
-  }
+    const idx = workspaceState.services.findIndex((s) => s.id === updated.id);
+    const previous = idx >= 0 ? workspaceState.services[idx] : null;
+    const urlChanged = Boolean(previous && previous.url !== updated.url);
+    const partitionChanged = Boolean(previous && previous.sessionPartition !== updated.sessionPartition);
 
-  const view = serviceViews.get(updated.id);
-  if (view) {
-    if (previous && previous.sessionPartition !== updated.sessionPartition) {
+    // If adding or changing a custom website, upgrade known brands immediately or clear stale icon for re-fetch
+    if (updated.iconKey === 'globe') {
+      const knownKey = matchKnownBrandIconKey(updated.url);
+      if (knownKey) {
+        updated.iconKey = knownKey;
+        updated.customIconUrl = undefined;
+      } else if (urlChanged) {
+        updated.customIconUrl = undefined;
+      }
+    }
+
+    if (idx >= 0) {
+      workspaceState.services[idx] = updated;
+    } else {
+      if (workspaceState.services.length >= 200) {
+        throw new Error('Maximum limit of 200 services reached');
+      }
+      workspaceState.services.push(updated);
+      if (workspaceState.deletedServiceIds && updated.id in workspaceState.deletedServiceIds) {
+        delete workspaceState.deletedServiceIds[updated.id];
+      }
+    }
+    saveWorkspaceState(workspaceState);
+
+    if ((updated.iconKey === 'globe' || updated.presetId === 'custom') && !updated.customIconUrl) {
+      void discoverAndPersistServiceIcon(updated.id, [], urlChanged);
+    }
+
+    if (updated.notificationsEnabled === false || partitionChanged) {
+      closeNotificationsForService(updated.id);
+    }
+
+    const view = serviceViews.get(updated.id);
+    if (partitionChanged) {
       destroyServiceView(updated.id);
+      if (previous?.sessionPartition) {
+        cleanupOrphanedPartitionIfUnused(previous.sessionPartition);
+      }
       if (activeViewServiceId === updated.id) {
         ensureServiceView(updated);
         layoutActiveView(true);
       }
-    } else {
+    } else if (view) {
       view.webContents.setAudioMuted(updated.muted);
       view.webContents.setZoomFactor(updated.zoomFactor || 1);
       const comp = companionViews.get(updated.id);
@@ -3212,23 +5130,185 @@ ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
         view.webContents.loadURL(updated.url).catch(() => {});
       }
     }
+    return workspaceState;
   }
-  return workspaceState;
-});
+);
 
 ipcMain.handle('tabby:remove-service', (event, serviceId: string) => {
   assertMainWindowSender(event);
-  destroyServiceView(serviceId);
-  runtimeStatuses.delete(serviceId);
-  workspaceState.services = workspaceState.services.filter((s) => s.id !== serviceId);
-  if (workspaceState.activeServiceId === serviceId) {
-    const next = workspaceState.services[0]?.id ?? null;
-    activateService(next);
-  } else {
-    saveWorkspaceState(workspaceState);
-  }
+  removeServiceById(serviceId);
   return workspaceState;
 });
+
+ipcMain.handle('tabby:export-workspace-backup', async (event) => {
+  assertMainWindowSender(event);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const fileName = `tabby-workspace-backup-${stamp}.json`;
+  const payload = {
+    format: 'tabby-workspace-backup',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    workspace: {
+      version: 1,
+      workspaces: workspaceState.workspaces,
+      stacks: workspaceState.stacks,
+      services: workspaceState.services,
+      activeWorkspaceId: workspaceState.activeWorkspaceId,
+      activeServiceId: workspaceState.activeServiceId,
+      sidebarCollapsed: workspaceState.sidebarCollapsed,
+      showTopBar: workspaceState.showTopBar,
+      dndEnabled: workspaceState.dndEnabled,
+      theme: workspaceState.theme,
+      keepSessionCookies: workspaceState.keepSessionCookies,
+      autoStartMailAndChats: workspaceState.autoStartMailAndChats,
+      autoSleepMinutes: workspaceState.autoSleepMinutes,
+      clipboardAutoClearSeconds: workspaceState.clipboardAutoClearSeconds,
+      externalLinkMode: workspaceState.externalLinkMode,
+    },
+  };
+  const json = JSON.stringify(payload, null, 2);
+
+  if (!IS_DOCKER && mainWindow && !mainWindow.isDestroyed()) {
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export Tabby Workspace Backup',
+      defaultPath: path.join(DOWNLOADS_DIR, fileName),
+      filters: [{ name: 'Tabby Workspace Backup (JSON)', extensions: ['json'] }],
+    });
+    if (res.canceled || !res.filePath) {
+      return { ok: false, canceled: true };
+    }
+    writeFileAtomic(res.filePath, json, 0o600);
+    return { ok: true, fileName: path.basename(res.filePath), filePath: res.filePath };
+  }
+
+  return { ok: true, fileName, json };
+});
+
+ipcMain.handle(
+  'tabby:import-workspace-backup',
+  async (event, payload?: { json?: string; mode?: 'merge' | 'replace' }) => {
+    assertMainWindowSender(event);
+    const mode: 'merge' | 'replace' = payload?.mode === 'replace' ? 'replace' : 'merge';
+    let rawJson = typeof payload?.json === 'string' ? payload.json : '';
+
+    if (!rawJson) {
+      if (IS_DOCKER || !mainWindow || mainWindow.isDestroyed()) {
+        throw new Error('Select a backup JSON file to import');
+      }
+      const picked = await dialog.showOpenDialog(mainWindow, {
+        title: 'Import Tabby Workspace Backup',
+        defaultPath: DOWNLOADS_DIR,
+        properties: ['openFile'],
+        filters: [{ name: 'Tabby Workspace Backup (JSON)', extensions: ['json'] }],
+      });
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { ok: false, canceled: true };
+      }
+      const stat = fs.statSync(picked.filePaths[0]);
+      if (stat.size > 2 * 1024 * 1024) {
+        throw new Error('Backup file exceeds 2 MB limit');
+      }
+      rawJson = readFileWithRetry(picked.filePaths[0]);
+    }
+
+    if (rawJson.length > 2 * 1024 * 1024) {
+      throw new Error('Backup JSON exceeds 2 MB limit');
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    } catch {
+      throw new Error('Invalid JSON backup file');
+    }
+
+    const candidate = (
+      parsed && typeof parsed === 'object' && 'workspace' in parsed && parsed.workspace && typeof parsed.workspace === 'object'
+        ? parsed.workspace
+        : parsed
+    ) as Partial<TabbyWorkspaceState>;
+
+    if (!candidate || !Array.isArray(candidate.services) || !Array.isArray(candidate.workspaces)) {
+      throw new Error('File is not a valid Tabby workspace backup');
+    }
+
+    const safeServices = candidate.services
+      .slice(0, 200)
+      .map((s) => sanitizeIncomingService(s))
+      .filter((s): s is ServiceInstance => s !== null);
+    if (safeServices.length === 0) {
+      throw new Error('Backup contains no valid apps or accounts');
+    }
+
+    const safeWorkspaces = sanitizeIncomingWorkspaces(candidate.workspaces);
+    const safeStacks = sanitizeIncomingStacks(candidate.stacks);
+    const safeDeleted = sanitizeDeletedServiceIds(candidate.deletedServiceIds);
+
+    const importedState: TabbyWorkspaceState = {
+      version: 1,
+      workspaces: safeWorkspaces.length > 0 ? safeWorkspaces : workspaceState.workspaces,
+      ...(safeStacks ? { stacks: safeStacks } : {}),
+      services: safeServices,
+      activeWorkspaceId:
+        typeof candidate.activeWorkspaceId === 'string' && candidate.activeWorkspaceId.trim()
+          ? candidate.activeWorkspaceId.trim().slice(0, 64)
+          : workspaceState.activeWorkspaceId,
+      activeServiceId:
+        candidate.activeServiceId && safeServices.some((s) => s.id === candidate.activeServiceId)
+          ? candidate.activeServiceId
+          : safeServices[0]?.id ?? null,
+      sidebarCollapsed:
+        typeof candidate.sidebarCollapsed === 'boolean' ? candidate.sidebarCollapsed : workspaceState.sidebarCollapsed,
+      showTopBar: typeof candidate.showTopBar === 'boolean' ? candidate.showTopBar : workspaceState.showTopBar,
+      dndEnabled: typeof candidate.dndEnabled === 'boolean' ? candidate.dndEnabled : workspaceState.dndEnabled,
+      theme: candidate.theme === 'light' || candidate.theme === 'dark' ? candidate.theme : workspaceState.theme,
+      // Preserve current keepSessionCookies if omitted in backup (never silently re-enable cookie promotion)
+      keepSessionCookies:
+        typeof candidate.keepSessionCookies === 'boolean'
+          ? candidate.keepSessionCookies
+          : workspaceState.keepSessionCookies,
+      autoStartMailAndChats:
+        typeof candidate.autoStartMailAndChats === 'boolean'
+          ? candidate.autoStartMailAndChats
+          : workspaceState.autoStartMailAndChats,
+      autoSleepMinutes:
+        typeof candidate.autoSleepMinutes === 'number' && Number.isFinite(candidate.autoSleepMinutes)
+          ? Math.max(0, Math.min(1440, Math.round(candidate.autoSleepMinutes)))
+          : workspaceState.autoSleepMinutes,
+      clipboardAutoClearSeconds:
+        typeof candidate.clipboardAutoClearSeconds === 'number' && Number.isFinite(candidate.clipboardAutoClearSeconds)
+          ? Math.max(0, Math.min(600, Math.round(candidate.clipboardAutoClearSeconds)))
+          : workspaceState.clipboardAutoClearSeconds,
+      externalLinkMode:
+        candidate.externalLinkMode === 'browser' || candidate.externalLinkMode === 'popup'
+          ? candidate.externalLinkMode
+          : workspaceState.externalLinkMode,
+      ...(safeDeleted ? { deletedServiceIds: safeDeleted } : {}),
+    };
+
+    // Always snapshot current workspace before applying import
+    try {
+      const preImportPath = path.join(CONFIG_DIR, `workspace.pre-import.${Date.now()}.json`);
+      writeFileAtomic(preImportPath, JSON.stringify(workspaceState, null, 2), 0o600);
+    } catch {
+      // non-fatal
+    }
+
+    const beforeIds = new Set(workspaceState.services.map((s) => s.id));
+    const finalState = mode === 'merge' ? mergeWorkspaceStates(workspaceState, importedState) : importedState;
+    const addedCount = finalState.services.filter((s) => !beforeIds.has(s.id)).length;
+
+    applyRemoteWorkspace(finalState);
+    // Persist & push imported state to Server Sync (applyRemoteWorkspace skips push)
+    saveWorkspaceState(workspaceState);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('tabby:state-updated', workspaceState);
+    }
+    scheduleStartupBackgroundPreload(400);
+
+    return { ok: true, state: workspaceState, addedCount, totalCount: workspaceState.services.length };
+  }
+);
 
 ipcMain.handle(
   'tabby:service-action',
@@ -3243,15 +5323,21 @@ ipcMain.handle(
     }
 
     if (action === 'open-popup') {
-      if (typeof payload === 'string' && isAllowedWebUrl(payload)) {
-        openPopupWindow(payload, svc.sessionPartition, svc.name);
+      if (typeof payload === 'string' && isAllowedWebUrl(payload) && !(IS_DOCKER && isLoopbackUrl(payload))) {
+        const isSameBoundary = isSameAppOrOrigin(payload, svc.url, svc.sessionPartition);
+        openPopupWindow(
+          payload,
+          isSameBoundary ? svc.sessionPartition : EXTERNAL_LINKS_PARTITION,
+          isSameBoundary ? svc.name : `${svc.name} (External)`,
+          isSameBoundary ? svc.id : undefined
+        );
         return { ok: true };
       }
       return { ok: false };
     }
 
     if (action === 'open-companion') {
-      if (typeof payload === 'string' && isAllowedWebUrl(payload)) {
+      if (typeof payload === 'string' && isAllowedWebUrl(payload) && !(IS_DOCKER && isLoopbackUrl(payload))) {
         return { ok: openCompanionView(svc.id, payload) };
       }
       return { ok: false };
@@ -3279,7 +5365,7 @@ ipcMain.handle(
         case 'navigate':
           if (typeof payload === 'string' && payload.trim()) {
             const target = /^https?:\/\//i.test(payload.trim()) ? payload.trim() : `https://${payload.trim()}`;
-            if (isAllowedWebUrl(target)) {
+            if (isAllowedWebUrl(target) && !(IS_DOCKER && isLoopbackUrl(target))) {
               cwc.loadURL(target).catch(() => {});
             }
           }
@@ -3314,12 +5400,12 @@ ipcMain.handle(
         if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
         break;
       case 'home':
-        if (isAllowedWebUrl(svc.url)) wc.loadURL(svc.url).catch(() => {});
+        if (isAllowedWebUrl(svc.url) && !(IS_DOCKER && isLoopbackUrl(svc.url))) wc.loadURL(svc.url).catch(() => {});
         break;
       case 'navigate':
         if (typeof payload === 'string' && payload.trim()) {
           const target = /^https?:\/\//i.test(payload.trim()) ? payload.trim() : `https://${payload.trim()}`;
-          if (isAllowedWebUrl(target)) {
+          if (isAllowedWebUrl(target) && !(IS_DOCKER && isLoopbackUrl(target))) {
             wc.loadURL(target).catch(() => {});
           }
         }
@@ -3540,6 +5626,14 @@ ipcMain.handle('tabby:stack-context-menu', (event, stackId: string) => {
           },
         ]
       : []),
+    {
+      label: 'Edit / Manage Stacks…',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tabby:open-settings-tab', 'general');
+        }
+      },
+    },
     { type: 'separator' },
     {
       label: 'Reload Active Account in Stack',
@@ -3702,34 +5796,63 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
   const isMailLike = (s: ServiceInstance) =>
     ['gmail', 'microsoft-365', 'outlook', 'proton-mail'].includes(s.presetId);
   const unstackedMailCount = workspaceState.services.filter((s) => isMailLike(s) && !s.stackId).length;
-  const stackMenuItems: Electron.MenuItemConstructorOptions[] = [];
-  if (svc.stackId) {
-    stackMenuItems.push({
-      label: 'Move Out of Stack (Separate Sidebar Icon)',
-      click: () => {
-        svc.stackId = undefined;
-        syncStateToRenderer();
-      },
-    });
-  } else {
-    stackMenuItems.push({
-      label: 'Group into Mail Stack (Single Sidebar Icon + Top Tabs)',
-      click: () => {
-        svc.stackId = 'stack-mail';
-        syncStateToRenderer();
-      },
-    });
-    if (isMailLike(svc) && unstackedMailCount >= 2) {
-      stackMenuItems.push({
-        label: `Group All ${unstackedMailCount} Mailboxes into 1 Mail Icon`,
-        click: () => {
-          for (const item of workspaceState.services) {
-            if (isMailLike(item)) item.stackId = 'stack-mail';
-          }
-          syncStateToRenderer();
-        },
-      });
+  const availableStacks: Array<{ id: string; name: string }> = [];
+  const seenStackIds = new Set<string>();
+  for (const st of workspaceState.stacks || []) {
+    if (!seenStackIds.has(st.id)) {
+      seenStackIds.add(st.id);
+      availableStacks.push({ id: st.id, name: st.badgeTag ? `[${st.badgeTag}] ${st.name}` : st.name });
     }
+  }
+  if (!seenStackIds.has('stack-mail')) {
+    availableStacks.unshift({ id: 'stack-mail', name: 'Mail (Default Stack)' });
+  }
+
+  const stackMenuItems: Electron.MenuItemConstructorOptions[] = [
+    {
+      label: 'Move to Stack',
+      submenu: [
+        ...availableStacks.map((st) => ({
+          label: st.name,
+          type: 'radio' as const,
+          checked: svc.stackId === st.id,
+          click: () => {
+            svc.stackId = st.id;
+            syncStateToRenderer();
+          },
+        })),
+        { type: 'separator' as const },
+        {
+          label: 'Separate Sidebar Icon (No Stack)',
+          type: 'radio' as const,
+          checked: !svc.stackId,
+          click: () => {
+            svc.stackId = undefined;
+            syncStateToRenderer();
+          },
+        },
+        { type: 'separator' as const },
+        {
+          label: 'Manage / Create Stacks…',
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('tabby:open-settings-tab', 'general');
+            }
+          },
+        },
+      ],
+    },
+  ];
+  if (!svc.stackId && isMailLike(svc) && unstackedMailCount >= 2) {
+    stackMenuItems.push({
+      label: `Group ${unstackedMailCount} Unstacked Mailboxes into Mail Stack`,
+      click: () => {
+        for (const item of workspaceState.services) {
+          if (isMailLike(item) && !item.stackId) item.stackId = 'stack-mail';
+        }
+        syncStateToRenderer();
+      },
+    });
   }
 
   const menu = Menu.buildFromTemplate([
@@ -3764,17 +5887,28 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
     {
       label: 'Reset Login & Clear Cookies (Sign Out)',
       click: async () => {
-        const wc = getOrCreateWc();
+        const partition = svc.sessionPartition;
+        cancelPendingCookieOpsForPartition(partition);
+        closePopupsForPartition(partition);
+        const siblingServices = workspaceState.services.filter((s) => s.sessionPartition === partition);
+        for (const sib of siblingServices) {
+          closeNotificationsForService(sib.id);
+          destroyServiceView(sib.id);
+        }
+        promotedCookieKeysByPartition.delete(partition);
         try {
-          await wc.session.clearStorageData({
-            storages: ['cookies', 'localstorage', 'serviceworkers', 'cachestorage'],
-          });
-          await wc.session.clearCache();
+          const ses = session.fromPartition(partition);
+          await ses.clearStorageData();
+          await ses.clearCache();
+          await ses.clearAuthCache();
+          await ses.cookies.flushStore().catch(() => {});
         } catch {
           // ignore partial clear failures
         }
-        if (!wc.isDestroyed() && isAllowedWebUrl(svc.url)) {
-          wc.loadURL(svc.url).catch(() => {});
+        const liveSvc = workspaceState.services.find((s) => s.id === svc.id);
+        if (liveSvc && activeViewServiceId === liveSvc.id) {
+          ensureServiceView(liveSvc);
+          layoutActiveView(true);
         }
       },
     },
@@ -3797,6 +5931,18 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
       },
     },
     { type: 'separator' },
+    {
+      label: 'Desktop Notifications',
+      type: 'checkbox',
+      checked: svc.notificationsEnabled !== false,
+      click: () => {
+        svc.notificationsEnabled = svc.notificationsEnabled === false;
+        if (svc.notificationsEnabled === false) {
+          closeNotificationsForService(svc.id);
+        }
+        syncStateToRenderer();
+      },
+    },
     {
       label: 'Mute Audio',
       type: 'checkbox',
@@ -3874,14 +6020,10 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
     {
       label: `Remove ${svc.name}`,
       click: () => {
-        destroyServiceView(svc.id);
-        runtimeStatuses.delete(svc.id);
-        workspaceState.services = workspaceState.services.filter((s) => s.id !== svc.id);
-        if (workspaceState.activeServiceId === svc.id) {
-          const next = workspaceState.services[0]?.id ?? null;
-          activateService(next);
+        removeServiceById(svc.id);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tabby:state-updated', workspaceState);
         }
-        syncStateToRenderer();
       },
     },
   ]);
@@ -3963,6 +6105,7 @@ interface StoredSyncConfig {
   encrypted: boolean;
   tokenData: string;
   lastSyncedAt: string | null;
+  lastSyncedServerUpdatedAt?: string;
 }
 
 let syncConfig: StoredSyncConfig | null = null;
@@ -3980,22 +6123,22 @@ function normalizeServerBaseUrl(raw: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Server URL must start with http:// or https://');
   }
-  if (parsed.protocol === 'http:' && !isPrivateLanHost(parsed.toString())) {
-    throw new Error('HTTPS is required for remote servers (HTTP is only allowed for private LAN addresses).');
+  if (parsed.protocol === 'http:' && !isLoopbackUrl(parsed.toString())) {
+    throw new Error('HTTPS is required for Server Sync (HTTP is only allowed for localhost/127.0.0.1).');
   }
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
 }
 
 function encryptSyncToken(plainToken: string): { encrypted: boolean; tokenData: string } {
-  try {
-    if (safeStorage.isEncryptionAvailable()) {
-      return {
-        encrypted: true,
-        tokenData: safeStorage.encryptString(plainToken).toString('base64'),
-      };
-    }
-  } catch {
-    // fallback if OS keystore unavailable
+  if (safeStorage.isEncryptionAvailable()) {
+    return {
+      encrypted: true,
+      tokenData: safeStorage.encryptString(plainToken).toString('base64'),
+    };
+  }
+  // Refuse silent plaintext downgrade on desktop OSes; only headless Docker containers lack an OS keyring
+  if (!IS_DOCKER) {
+    throw new Error('OS credential encryption (safeStorage) is unavailable — refusing to store sync token in plaintext.');
   }
   return {
     encrypted: false,
@@ -4027,6 +6170,9 @@ function loadSyncConfig(): StoredSyncConfig | null {
         encrypted: Boolean(parsed.encrypted),
         tokenData: parsed.tokenData,
         lastSyncedAt: parsed.lastSyncedAt ?? null,
+        ...(typeof parsed.lastSyncedServerUpdatedAt === 'string'
+          ? { lastSyncedServerUpdatedAt: parsed.lastSyncedServerUpdatedAt }
+          : {}),
       };
     }
   } catch {
@@ -4068,26 +6214,45 @@ function emitSyncStatus(): void {
 function applyRemoteWorkspace(remote: TabbyWorkspaceState): void {
   if (!remote || !Array.isArray(remote.services) || !Array.isArray(remote.workspaces)) return;
 
-  // Strictly validate every synced service before loading URLs or attaching partitions
+  const prevKeepCookies = workspaceState.keepSessionCookies !== false;
+  const previousServices = workspaceState.services;
+
+  // Strictly validate & cap every synced service before loading URLs or attaching partitions
   const safeServices = remote.services
+    .slice(0, 200)
     .map((s) => sanitizeIncomingService(s))
     .filter((s): s is ServiceInstance => s !== null);
   const remoteById = new Map(safeServices.map((s) => [s.id, s]));
 
-  // Clean up views for services removed on the server; keep unchanged running tabs alive!
-  for (const [id, view] of Array.from(serviceViews.entries())) {
-    const prevSvc = workspaceState.services.find((s) => s.id === id);
-    const nextSvc = remoteById.get(id);
+  // Clean up views, companions, notifications & orphaned partitions for services removed or reassigned
+  const removedOrChangedPartitions = new Set<string>();
+  for (const prevSvc of previousServices) {
+    const nextSvc = remoteById.get(prevSvc.id);
     if (!nextSvc) {
-      destroyServiceView(id);
-      runtimeStatuses.delete(id);
-    } else if (prevSvc && prevSvc.sessionPartition !== nextSvc.sessionPartition) {
-      destroyServiceView(id);
+      destroyServiceView(prevSvc.id);
+      closeNotificationsForService(prevSvc.id);
+      runtimeStatuses.delete(prevSvc.id);
+      removedOrChangedPartitions.add(prevSvc.sessionPartition);
+    } else if (prevSvc.sessionPartition !== nextSvc.sessionPartition) {
+      destroyServiceView(prevSvc.id);
+      closeNotificationsForService(prevSvc.id);
+      removedOrChangedPartitions.add(prevSvc.sessionPartition);
     } else {
-      view.webContents.setAudioMuted(nextSvc.muted);
-      view.webContents.setZoomFactor(nextSvc.zoomFactor || 1);
-      if (prevSvc && prevSvc.url !== nextSvc.url && isAllowedWebUrl(nextSvc.url)) {
-        view.webContents.loadURL(nextSvc.url).catch(() => {});
+      if (nextSvc.notificationsEnabled === false) {
+        closeNotificationsForService(prevSvc.id);
+      }
+      const view = serviceViews.get(prevSvc.id);
+      if (view) {
+        view.webContents.setAudioMuted(nextSvc.muted);
+        view.webContents.setZoomFactor(nextSvc.zoomFactor || 1);
+        const comp = companionViews.get(prevSvc.id);
+        if (comp && !comp.view.webContents.isDestroyed()) {
+          comp.view.webContents.setAudioMuted(nextSvc.muted);
+          comp.view.webContents.setZoomFactor(nextSvc.zoomFactor || 1);
+        }
+        if (prevSvc.url !== nextSvc.url && isAllowedWebUrl(nextSvc.url)) {
+          view.webContents.loadURL(nextSvc.url).catch(() => {});
+        }
       }
     }
   }
@@ -4100,18 +6265,54 @@ function applyRemoteWorkspace(remote: TabbyWorkspaceState): void {
         ? remote.activeServiceId
         : safeServices[0]?.id ?? null;
 
+  const safeWorkspaces = sanitizeIncomingWorkspaces(remote.workspaces);
   const safeStacks = sanitizeIncomingStacks(remote.stacks);
+  const safeDeleted = sanitizeDeletedServiceIds(remote.deletedServiceIds);
   const merged: TabbyWorkspaceState = {
-    ...remote,
-    ...(safeStacks ? { stacks: safeStacks } : { stacks: undefined }),
+    version: 1,
+    workspaces: safeWorkspaces.length > 0 ? safeWorkspaces : workspaceState.workspaces,
+    ...(safeStacks ? { stacks: safeStacks } : {}),
     services: safeServices,
+    activeWorkspaceId:
+      typeof remote.activeWorkspaceId === 'string' && remote.activeWorkspaceId.trim()
+        ? remote.activeWorkspaceId.trim().slice(0, 64)
+        : workspaceState.activeWorkspaceId,
     activeServiceId: keepActiveId,
     sidebarCollapsed: workspaceState.sidebarCollapsed,
     showTopBar: workspaceState.showTopBar,
+    dndEnabled: typeof remote.dndEnabled === 'boolean' ? remote.dndEnabled : workspaceState.dndEnabled,
+    theme: remote.theme === 'light' || remote.theme === 'dark' ? remote.theme : workspaceState.theme,
+    keepSessionCookies:
+      typeof remote.keepSessionCookies === 'boolean' ? remote.keepSessionCookies : workspaceState.keepSessionCookies,
+    autoStartMailAndChats:
+      typeof remote.autoStartMailAndChats === 'boolean'
+        ? remote.autoStartMailAndChats
+        : workspaceState.autoStartMailAndChats,
+    autoSleepMinutes:
+      typeof remote.autoSleepMinutes === 'number' && Number.isFinite(remote.autoSleepMinutes)
+        ? Math.max(0, Math.min(1440, Math.round(remote.autoSleepMinutes)))
+        : workspaceState.autoSleepMinutes,
+    clipboardAutoClearSeconds:
+      typeof remote.clipboardAutoClearSeconds === 'number' && Number.isFinite(remote.clipboardAutoClearSeconds)
+        ? Math.max(0, Math.min(600, Math.round(remote.clipboardAutoClearSeconds)))
+        : workspaceState.clipboardAutoClearSeconds,
+    externalLinkMode:
+      remote.externalLinkMode === 'browser' || remote.externalLinkMode === 'popup'
+        ? remote.externalLinkMode
+        : workspaceState.externalLinkMode,
     startOnLogin: workspaceState.startOnLogin,
+    ...(typeof remote.updatedAt === 'string' ? { updatedAt: remote.updatedAt } : {}),
+    ...(safeDeleted ? { deletedServiceIds: safeDeleted } : {}),
   };
 
   saveWorkspaceState(merged, { skipSyncPush: true });
+
+  for (const part of removedOrChangedPartitions) {
+    cleanupOrphanedPartitionIfUnused(part);
+  }
+  if (prevKeepCookies && workspaceState.keepSessionCookies === false) {
+    void demotePromotedSessionCookies();
+  }
 
   // Ensure the active service view exists (covers both tab change and same-tab partition recreation)
   if (keepActiveId && (keepActiveId !== activeViewServiceId || !serviceViews.has(keepActiveId))) {
@@ -4137,17 +6338,30 @@ function applyRemoteWorkspace(remote: TabbyWorkspaceState): void {
 }
 
 async function parseSyncJsonResponse(res: Response): Promise<Record<string, unknown>> {
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error('Server Sync blocked an unexpected HTTP redirect — verify your HTTPS server URL.');
+  }
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   if (!ct.includes('application/json')) {
     throw new Error(
-      'Server returned a web page instead of the Tabby API. If Pangolin SSO sits in front, use your Unraid LAN URL (e.g. http://unraid-ip:8080) or allow /api/workspace through.'
+      'Server returned a web page instead of the Tabby API. If Pangolin SSO sits in front, allow /api/workspace through or use your HTTPS Tabby URL.'
     );
   }
-  return (await res.json()) as Record<string, unknown>;
+  const buf = await readResponseBufferLimited(res, 5 * 1024 * 1024);
+  if (!buf) {
+    throw new Error('Sync response exceeded 5 MB safety limit.');
+  }
+  return JSON.parse(buf.toString('utf8')) as Record<string, unknown>;
 }
 
-async function pushWorkspaceToServer(throwOnError = false): Promise<void> {
+async function pushWorkspaceToServer(throwOnError = false, isConflictRetry = false): Promise<void> {
   if (IS_DOCKER || !syncConfig) return;
+  if (workspaceRecoveryBlockedSync) {
+    if (throwOnError) {
+      throw new Error('Auto-push paused after workspace recovery — pull from server or make an edit first.');
+    }
+    return;
+  }
   if (syncInProgress) {
     pendingPushAfterSync = true;
     if (throwOnError) {
@@ -4163,15 +6377,20 @@ async function pushWorkspaceToServer(throwOnError = false): Promise<void> {
   syncInProgress = true;
   pendingPushAfterSync = false;
   emitSyncStatus();
+  let retryingConflict = false;
   try {
     const res = await fetch(`${activeConfig.serverUrl}/api/workspace`, {
       method: 'PUT',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
         Origin: origin,
       },
-      body: JSON.stringify({ workspace: workspaceState }),
+      body: JSON.stringify({
+        workspace: workspaceState,
+        ...(lastSyncedServerUpdatedAt ? { baseUpdatedAt: lastSyncedServerUpdatedAt } : {}),
+      }),
       signal: AbortSignal.timeout(15_000),
     });
     if (syncConfig !== activeConfig) return; // User disconnected while request was in flight
@@ -4182,16 +6401,38 @@ async function pushWorkspaceToServer(throwOnError = false): Promise<void> {
       return;
     }
     const data = await parseSyncJsonResponse(res);
+    if (res.status === 409 && !isConflictRetry && data.workspace && typeof data.workspace === 'object') {
+      const serverWs = data.workspace as TabbyWorkspaceState;
+      const merged = mergeWorkspaceStates(workspaceState, serverWs);
+      lastSyncedServerUpdatedAt =
+        typeof data.updatedAt === 'string'
+          ? data.updatedAt
+          : typeof serverWs.updatedAt === 'string'
+            ? serverWs.updatedAt
+            : '';
+      applyRemoteWorkspace(merged);
+      hasUnpushedWorkspaceChanges = true;
+      retryingConflict = true;
+      syncInProgress = false;
+      await pushWorkspaceToServer(throwOnError, true);
+      return;
+    }
     if (!res.ok) {
       throw new Error(String(data.error || `Server error (${res.status})`));
     }
     const serverUpdatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString();
     workspaceState.updatedAt = serverUpdatedAt;
     lastWrittenWorkspaceUpdatedAt = serverUpdatedAt;
+    lastSyncedServerUpdatedAt = serverUpdatedAt;
+    hasUnpushedWorkspaceChanges = false;
     writeWorkspaceFile(workspaceState);
     syncLastError = null;
     if (syncConfig === activeConfig) {
-      persistSyncConfig({ ...activeConfig, lastSyncedAt: serverUpdatedAt });
+      persistSyncConfig({
+        ...activeConfig,
+        lastSyncedAt: serverUpdatedAt,
+        lastSyncedServerUpdatedAt: serverUpdatedAt,
+      });
     }
   } catch (err) {
     if (syncConfig === activeConfig) {
@@ -4199,11 +6440,13 @@ async function pushWorkspaceToServer(throwOnError = false): Promise<void> {
     }
     if (throwOnError) throw err;
   } finally {
-    syncInProgress = false;
-    emitSyncStatus();
-    if (pendingPushAfterSync && syncConfig) {
-      pendingPushAfterSync = false;
-      void pushWorkspaceToServer(false);
+    if (!retryingConflict) {
+      syncInProgress = false;
+      emitSyncStatus();
+      if (pendingPushAfterSync && syncConfig) {
+        pendingPushAfterSync = false;
+        void pushWorkspaceToServer(false);
+      }
     }
   }
 }
@@ -4225,6 +6468,7 @@ async function pullWorkspaceFromServer(forceApply = false, throwOnError = false)
   try {
     const res = await fetch(`${activeConfig.serverUrl}/api/workspace`, {
       method: 'GET',
+      redirect: 'manual',
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
@@ -4244,15 +6488,33 @@ async function pullWorkspaceFromServer(forceApply = false, throwOnError = false)
     }
 
     const remote = data.workspace as TabbyWorkspaceState | null;
+    if (remote?.updatedAt) {
+      lastSyncedServerUpdatedAt = remote.updatedAt;
+    }
     const remoteTs = remote?.updatedAt ? Date.parse(remote.updatedAt) : 0;
     const localTs = workspaceState.updatedAt ? Date.parse(workspaceState.updatedAt) : 0;
 
     if (remote && (forceApply || remoteTs > localTs)) {
-      applyRemoteWorkspace(remote);
+      if (!forceApply && (hasUnpushedWorkspaceChanges || syncPushTimer !== null)) {
+        // Merge non-destructively instead of overwriting unpushed local edits
+        const merged = mergeWorkspaceStates(workspaceState, remote);
+        applyRemoteWorkspace(merged);
+        hasUnpushedWorkspaceChanges = true;
+        pendingPushAfterSync = true;
+      } else {
+        applyRemoteWorkspace(remote);
+        hasUnpushedWorkspaceChanges = false;
+        workspaceRecoveryBlockedSync = false;
+      }
+      scheduleStartupBackgroundPreload(600);
     }
     syncLastError = null;
     if (syncConfig === activeConfig) {
-      persistSyncConfig({ ...activeConfig, lastSyncedAt: new Date().toISOString() });
+      persistSyncConfig({
+        ...activeConfig,
+        lastSyncedAt: new Date().toISOString(),
+        ...(lastSyncedServerUpdatedAt ? { lastSyncedServerUpdatedAt } : {}),
+      });
     }
   } catch (err) {
     if (syncConfig === activeConfig) {
@@ -4297,6 +6559,7 @@ ipcMain.handle(
     try {
       const res = await fetch(`${serverUrl}/api/workspace/pair`, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
           Origin: origin,
@@ -4313,6 +6576,19 @@ ipcMain.handle(
         throw new Error(String(data.error || `Sign-in failed (${res.status})`));
       }
 
+      // Always snapshot local workspace before initial sync merge so nothing can ever be lost
+      try {
+        const preSyncPath = path.join(CONFIG_DIR, `workspace.pre-sync.${Date.now()}.json`);
+        writeFileAtomic(preSyncPath, JSON.stringify(workspaceState, null, 2), 0o600);
+      } catch {
+        // non-fatal
+      }
+
+      const remote = data.workspace as TabbyWorkspaceState | null;
+      if (remote?.updatedAt) {
+        lastSyncedServerUpdatedAt = remote.updatedAt;
+      }
+
       const enc = encryptSyncToken(String(data.token));
       persistSyncConfig({
         serverUrl,
@@ -4320,16 +6596,28 @@ ipcMain.handle(
         encrypted: enc.encrypted,
         tokenData: enc.tokenData,
         lastSyncedAt: new Date().toISOString(),
+        ...(lastSyncedServerUpdatedAt ? { lastSyncedServerUpdatedAt } : {}),
       });
 
-      const remote = data.workspace as TabbyWorkspaceState | null;
       if (remote && Array.isArray(remote.services) && remote.services.length > 0) {
-        applyRemoteWorkspace(remote);
+        if (workspaceState.services.length > 0 && !workspaceRecoveryBlockedSync) {
+          // Non-destructive union merge: preserves locally added accounts/stacks AND pulls remote accounts
+          const merged = mergeWorkspaceStates(workspaceState, remote);
+          applyRemoteWorkspace(merged);
+          hasUnpushedWorkspaceChanges = true;
+          syncInProgress = false;
+          await pushWorkspaceToServer(true);
+        } else {
+          applyRemoteWorkspace(remote);
+          hasUnpushedWorkspaceChanges = false;
+          workspaceRecoveryBlockedSync = false;
+        }
       } else {
         // Server has no workspace yet — push this PC's workspace up immediately
         syncInProgress = false;
         await pushWorkspaceToServer(true);
       }
+      scheduleStartupBackgroundPreload(600);
 
       syncLastError = null;
       emitSyncStatus();
@@ -4353,22 +6641,36 @@ ipcMain.handle('tabby:sync-disconnect', async (event) => {
     clearTimeout(syncPushTimer);
     syncPushTimer = null;
   }
-  syncLastError = null;
-  persistSyncConfig(null);
-  emitSyncStatus();
 
+  let serverRevoked = true;
+  let warning: string | undefined;
   if (oldConfig) {
     const token = decryptSyncToken(oldConfig);
     if (token) {
-      const origin = new URL(oldConfig.serverUrl).origin;
-      await fetch(`${oldConfig.serverUrl}/api/workspace/unpair`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, Origin: origin },
-        signal: AbortSignal.timeout(8000),
-      }).catch(() => {});
+      try {
+        const origin = new URL(oldConfig.serverUrl).origin;
+        const res = await fetch(`${oldConfig.serverUrl}/api/workspace/unpair`, {
+          method: 'POST',
+          redirect: 'manual',
+          headers: { Authorization: `Bearer ${token}`, Origin: origin },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          serverRevoked = false;
+          warning = `Disconnected locally, but server token revocation returned HTTP ${res.status}. Revoke the device token from your Tabby server settings.`;
+        }
+      } catch {
+        serverRevoked = false;
+        warning = 'Disconnected locally, but could not reach server to revoke token. Revoke the device token from your Tabby server settings.';
+      }
     }
   }
-  return { ok: true, status: getSyncStatusSnapshot() };
+
+  syncLastError = warning ?? null;
+  lastSyncedServerUpdatedAt = '';
+  persistSyncConfig(null);
+  emitSyncStatus();
+  return { ok: true, serverRevoked, ...(warning ? { warning } : {}), status: getSyncStatusSnapshot() };
 });
 
 ipcMain.handle('tabby:sync-pull', async (event) => {
@@ -4396,12 +6698,8 @@ ipcMain.handle(
     if (brandIconKey) {
       return { iconDataUrl: null, brandIconKey };
     }
-    // Use an ephemeral in-memory partition unless a valid service partition was provided
-    const ses =
-      payload?.partition && isValidSessionPartition(payload.partition)
-        ? configurePartitionSession(payload.partition)
-        : session.fromPartition('icon-preview');
-    const iconDataUrl = await resolveBestSiteIconDataUrl(ses, normalized, [], true);
+    // Always fetch preview icons through the uncredentialed ephemeral session with redirect/SSRF checks
+    const iconDataUrl = await resolveBestSiteIconDataUrl(normalized, [], true);
     return { iconDataUrl, brandIconKey: null };
   }
 );
@@ -4448,17 +6746,11 @@ ipcMain.handle('tabby:set-start-on-login', (event, enabled: boolean) => {
 
 function startSyncAndWatchers(): void {
   if (IS_DOCKER) {
-    // Watch workspace.json inside Docker so pushes from Windows Tabby.exe appear live in Unraid too!
+    // Fallback watcher alongside SSE workspace-updated so pushes from Windows Tabby.exe appear live in Unraid
     fs.watchFile(WORKSPACE_FILE, { interval: 2000 }, () => {
       try {
-        if (!fs.existsSync(WORKSPACE_FILE)) return;
-        const parsed = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf8')) as TabbyWorkspaceState;
-        if (
-          Array.isArray(parsed.services) &&
-          Array.isArray(parsed.workspaces) &&
-          parsed.updatedAt &&
-          parsed.updatedAt !== lastWrittenWorkspaceUpdatedAt
-        ) {
+        const parsed = parseWorkspaceFileSafe(WORKSPACE_FILE);
+        if (parsed && parsed.updatedAt && parsed.updatedAt !== lastWrittenWorkspaceUpdatedAt) {
           applyRemoteWorkspace(parsed);
         }
       } catch {
@@ -4469,6 +6761,9 @@ function startSyncAndWatchers(): void {
   }
 
   syncConfig = loadSyncConfig();
+  if (syncConfig?.lastSyncedServerUpdatedAt) {
+    lastSyncedServerUpdatedAt = syncConfig.lastSyncedServerUpdatedAt;
+  }
   emitSyncStatus();
   if (syncConfig) {
     void pullWorkspaceFromServer(false, false);
@@ -4499,8 +6794,7 @@ let updateStatus: AppUpdateStatus = {
   isDocker: IS_DOCKER,
 };
 let pendingUpdateMeta: ParsedUpdateManifest | null = null;
-let updateCheckInFlight = false;
-let updateDownloadInFlight = false;
+let updateOpInFlight = false;
 let updateInitialTimer: NodeJS.Timeout | null = null;
 let updatePollTimer: NodeJS.Timeout | null = null;
 
@@ -4516,6 +6810,33 @@ function setUpdateStatus(patch: Partial<AppUpdateStatus>): AppUpdateStatus {
   return { ...updateStatus };
 }
 
+async function fetchVerifiedUpdateManifest(): Promise<{ notFound: true } | { notFound: false; manifest: ParsedUpdateManifest }> {
+  const { res, finalUrl } = await fetchTrustedGitHubUrl(LATEST_YML_URL, {
+    signal: AbortSignal.timeout(15_000),
+    headers: {
+      'User-Agent': `Tabby-Desktop/${app.getVersion()}`,
+      'Cache-Control': 'no-cache',
+    },
+  });
+
+  if (res.status === 404) {
+    return { notFound: true };
+  }
+  if (!res.ok) {
+    throw new Error(`Update server responded with HTTP ${res.status}`);
+  }
+  if (!isTrustedGitHubHttpsUrl(finalUrl)) {
+    throw new Error('Blocked update manifest from untrusted host');
+  }
+
+  const yamlText = await readResponseTextPrefix(res, 64 * 1024);
+  const manifest = parseLatestYml(yamlText);
+  if (!manifest) {
+    throw new Error('Invalid update manifest (missing version, installer filename, or SHA-512)');
+  }
+  return { notFound: false, manifest };
+}
+
 async function checkForAppUpdates(silent = false): Promise<AppUpdateStatus> {
   if (IS_DOCKER) {
     return setUpdateStatus({
@@ -4525,25 +6846,18 @@ async function checkForAppUpdates(silent = false): Promise<AppUpdateStatus> {
       isDocker: true,
     });
   }
-  if (updateCheckInFlight || updateDownloadInFlight) {
+  if (updateOpInFlight) {
     return { ...updateStatus };
   }
 
-  updateCheckInFlight = true;
+  updateOpInFlight = true;
   if (!silent) {
     setUpdateStatus({ status: 'checking', error: null, progress: 0 });
   }
 
   try {
-    const { res, finalUrl } = await fetchTrustedGitHubUrl(LATEST_YML_URL, {
-      signal: AbortSignal.timeout(15_000),
-      headers: {
-        'User-Agent': `Tabby-Desktop/${app.getVersion()}`,
-        'Cache-Control': 'no-cache',
-      },
-    });
-
-    if (res.status === 404) {
+    const result = await fetchVerifiedUpdateManifest();
+    if (result.notFound) {
       pendingUpdateMeta = null;
       if (silent) {
         return setUpdateStatus({ status: 'idle', error: null });
@@ -4554,19 +6868,7 @@ async function checkForAppUpdates(silent = false): Promise<AppUpdateStatus> {
       });
     }
 
-    if (!res.ok) {
-      throw new Error(`Update server responded with HTTP ${res.status}`);
-    }
-    if (!isTrustedGitHubHttpsUrl(finalUrl)) {
-      throw new Error('Blocked update manifest from untrusted host');
-    }
-
-    const yamlText = await readResponseTextPrefix(res, 64 * 1024);
-    const manifest = parseLatestYml(yamlText);
-    if (!manifest) {
-      throw new Error('Invalid update manifest (missing version, installer filename, or SHA-512)');
-    }
-
+    const { manifest } = result;
     const current = app.getVersion();
     const tagReleaseUrl = `${GITHUB_RELEASES_BASE}/tag/v${encodeURIComponent(manifest.version)}`;
 
@@ -4600,8 +6902,18 @@ async function checkForAppUpdates(silent = false): Promise<AppUpdateStatus> {
       error: err instanceof Error ? err.message : 'Unable to check for updates',
     });
   } finally {
-    updateCheckInFlight = false;
+    updateOpInFlight = false;
   }
+}
+
+async function hashFileSha512(filePath: string): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const hash = crypto.createHash('sha512');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest()));
+    stream.on('error', reject);
+  });
 }
 
 async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
@@ -4614,23 +6926,52 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
     });
     return { ok: false };
   }
-  if (updateDownloadInFlight) return { ok: false };
+  if (updateOpInFlight) return { ok: false };
 
-  if (!pendingUpdateMeta) {
-    await checkForAppUpdates(false);
-  }
-  const meta = pendingUpdateMeta;
-  if (!meta) return { ok: false };
-
-  updateDownloadInFlight = true;
-  const destPath = path.join(
-    os.tmpdir(),
-    `tabby-update-${meta.version.replace(/[^0-9A-Za-z._-]/g, '_')}-${crypto.randomBytes(6).toString('hex')}.exe`
-  );
-
-  setUpdateStatus({ status: 'downloading', progress: 0, error: null });
+  updateOpInFlight = true;
+  let destPath = '';
 
   try {
+    setUpdateStatus({ status: 'checking', progress: 0, error: null });
+    // Always re-fetch and re-verify LATEST_YML_URL immediately before downloading to avoid stale/TOCTOU manifest state
+    const manifestResult = await fetchVerifiedUpdateManifest();
+    if (manifestResult.notFound) {
+      pendingUpdateMeta = null;
+      throw new Error('No public update manifest found yet.');
+    }
+    const meta = manifestResult.manifest;
+    const current = app.getVersion();
+    const tagReleaseUrl = `${GITHUB_RELEASES_BASE}/tag/v${encodeURIComponent(meta.version)}`;
+    if (!isNewerSemver(meta.version, current)) {
+      pendingUpdateMeta = null;
+      setUpdateStatus({
+        currentVersion: current,
+        latestVersion: meta.version,
+        status: 'up-to-date',
+        progress: 0,
+        releaseUrl: tagReleaseUrl,
+        error: null,
+      });
+      return { ok: false };
+    }
+    pendingUpdateMeta = meta;
+
+    const updatesDir = path.join(app.getPath('userData'), 'updates');
+    fs.mkdirSync(updatesDir, { recursive: true, mode: 0o700 });
+    destPath = path.join(
+      updatesDir,
+      `tabby-update-${meta.version.replace(/[^0-9A-Za-z._-]/g, '_')}-${crypto.randomBytes(6).toString('hex')}.exe`
+    );
+
+    setUpdateStatus({
+      currentVersion: current,
+      latestVersion: meta.version,
+      releaseUrl: tagReleaseUrl,
+      status: 'downloading',
+      progress: 0,
+      error: null,
+    });
+
     const { res, finalUrl } = await fetchTrustedGitHubUrl(meta.downloadUrl, {
       signal: AbortSignal.timeout(10 * 60 * 1000),
       headers: { 'User-Agent': `Tabby-Desktop/${app.getVersion()}` },
@@ -4649,7 +6990,7 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
     }
 
     const hash = crypto.createHash('sha512');
-    const outStream = fs.createWriteStream(destPath, { mode: 0o700 });
+    const outStream = fs.createWriteStream(destPath, { flags: 'wx', mode: 0o700 });
     let downloadedBytes = 0;
     let lastPercent = -1;
 
@@ -4710,30 +7051,47 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
 
     setUpdateStatus({ status: 'installing', progress: 100, error: null });
 
-    // Flush workspace & SQLite cookies BEFORE launching the installer so Tabby exits immediately
+    // Flush workspace, pending sync, & SQLite cookies BEFORE launching the installer
     flushDeferredWorkspaceSave();
     saveWindowStateSync();
-    await Promise.allSettled([clearVaultClipboardIfUnchanged(), flushAllSessionStores(1800)]);
-    hasFlushedOnQuit = true;
+    await Promise.allSettled([
+      clearVaultClipboardIfUnchanged(),
+      flushAllSessionStores(3000, true),
+      syncConfig && hasUnpushedWorkspaceChanges
+        ? Promise.race([pushWorkspaceToServer(false), new Promise<void>((r) => setTimeout(r, 1500))])
+        : Promise.resolve(),
+    ]);
 
-    const installer = spawn(destPath, [], {
+    // Re-verify file type & SHA-512 immediately before exec to eliminate TOCTOU window
+    const stat = fs.lstatSync(destPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error('Update installer file failed safety check');
+    }
+    const recheckDigest = await hashFileSha512(destPath);
+    if (!verifySha512Digest(recheckDigest, meta.sha512)) {
+      throw new Error('SHA-512 re-verification failed before launch — update aborted.');
+    }
+
+    const installer = spawn(destPath, ['--updated'], {
       detached: true,
       stdio: 'ignore',
       shell: false,
     });
     installer.unref();
 
-    setTimeout(() => {
-      isQuitting = true;
-      app.quit();
-    }, 300);
+    // Mark flushed only after installer spawned successfully, then quit immediately
+    hasFlushedOnQuit = true;
+    isQuitting = true;
+    app.quit();
 
     return { ok: true };
   } catch (err) {
-    try {
-      fs.rmSync(destPath, { force: true });
-    } catch {
-      // ignore cleanup failure
+    if (destPath) {
+      try {
+        fs.rmSync(destPath, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
     }
     setUpdateStatus({
       status: 'error',
@@ -4742,7 +7100,7 @@ async function downloadAndInstallUpdate(): Promise<{ ok: boolean }> {
     });
     return { ok: false };
   } finally {
-    updateDownloadInFlight = false;
+    updateOpInFlight = false;
   }
 }
 
@@ -4775,14 +7133,82 @@ ipcMain.handle('tabby:update-open-releases', async (event) => {
   return { ok: true };
 });
 
-// Allow self-signed TLS certificates ONLY for private LAN self-hosted services (e.g. Home Assistant, Unraid, Proxmox)
-app.on('certificate-error', (event, _wc, url, _error, _cert, callback) => {
-  if (isPrivateLanHost(url)) {
+// Self-signed TLS certificates on private LAN services require one-time TOFU confirmation per host:port -> fingerprint,
+// and are strictly disallowed for password vaults and Docker loopback targets.
+app.on('certificate-error', (event, wc, url, error, cert, callback) => {
+  if (!isPrivateLanHost(url) || (IS_DOCKER && isLoopbackUrl(url))) {
+    callback(false);
+    return;
+  }
+
+  let hostPort = '';
+  let hostname = '';
+  try {
+    const parsed = new URL(url);
+    hostname = parsed.hostname.toLowerCase();
+    hostPort = `${hostname}:${parsed.port || '443'}`;
+  } catch {
+    callback(false);
+    return;
+  }
+
+  const wcId = wc?.id;
+  const svcId =
+    wcId !== undefined
+      ? webContentsToServiceId.get(wcId) ??
+        companionWebContentsToServiceId.get(wcId) ??
+        popupWebContentsToServiceId.get(wcId)
+      : undefined;
+  const svc = svcId ? workspaceState.services.find((s) => s.id === svcId) : undefined;
+  const partition = svc?.sessionPartition ?? (wcId !== undefined ? popupWebContentsToPartition.get(wcId) : '') ?? '';
+  if (isVaultService(svc) || isVaultPartitionOrDomain(partition, workspaceState.services, hostname)) {
+    callback(false);
+    return;
+  }
+
+  const fingerprint = cert?.fingerprint || '';
+  if (!fingerprint) {
+    callback(false);
+    return;
+  }
+
+  if (tofuApprovedCerts.get(hostPort) === fingerprint) {
     event.preventDefault();
     callback(true);
     return;
   }
-  callback(false);
+
+  event.preventDefault();
+  const promptKey = `${hostPort}|${fingerprint}`;
+  let pending = tofuPromptInFlight.get(promptKey);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        if (!mainWindow || mainWindow.isDestroyed()) return false;
+        const res = await dialog.showMessageBox(mainWindow, {
+          type: 'warning',
+          buttons: ['Block Connection', 'Trust for This Session'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+          title: 'Untrusted Private LAN Certificate',
+          message: `Accept self-signed certificate for ${hostPort}?`,
+          detail: `Error: ${error}\nSubject: ${cert.subjectName || 'unknown'}\nIssuer: ${cert.issuerName || 'unknown'}\nFingerprint: ${fingerprint}\n\nOnly trust this if it is your own LAN server (e.g. Home Assistant, Unraid, Proxmox).`,
+        });
+        if (res.response === 1) {
+          tofuApprovedCerts.set(hostPort, fingerprint);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      } finally {
+        tofuPromptInFlight.delete(promptKey);
+      }
+    })();
+    tofuPromptInFlight.set(promptKey, pending);
+  }
+  void pending.then((trusted) => callback(trusted));
 });
 
 app.on('second-instance', () => {
@@ -4804,8 +7230,16 @@ process.on('SIGINT', handleShutdownSignal);
 
 app.on('before-quit', (event) => {
   isQuitting = true;
+  const hadPendingSync = Boolean(syncPushTimer) || hasUnpushedWorkspaceChanges;
   if (syncPollTimer) clearInterval(syncPollTimer);
-  if (syncPushTimer) clearTimeout(syncPushTimer);
+  if (syncPushTimer) {
+    clearTimeout(syncPushTimer);
+    syncPushTimer = null;
+  }
+  if (startupPreloadTimer) {
+    clearTimeout(startupPreloadTimer);
+    startupPreloadTimer = null;
+  }
   if (updateInitialTimer) clearTimeout(updateInitialTimer);
   if (updatePollTimer) clearInterval(updatePollTimer);
   if (sessionFlushTimer) clearInterval(sessionFlushTimer);
@@ -4824,10 +7258,17 @@ app.on('before-quit', (event) => {
   flushDeferredWorkspaceSave();
   saveWindowStateSync();
 
-  if (!hasFlushedOnQuit && (configuredPartitions.size > 0 || vaultClipboardHash)) {
+  const shouldPushSync = !IS_DOCKER && Boolean(syncConfig) && hadPendingSync && !workspaceRecoveryBlockedSync;
+  if (!hasFlushedOnQuit && (configuredPartitions.size > 0 || vaultClipboardHash || shouldPushSync)) {
     event.preventDefault();
     hasFlushedOnQuit = true;
-    void Promise.allSettled([clearVaultClipboardIfUnchanged(), flushAllSessionStores(1800)]).finally(() => {
+    void Promise.allSettled([
+      clearVaultClipboardIfUnchanged(),
+      flushAllSessionStores(5000, true),
+      shouldPushSync
+        ? Promise.race([pushWorkspaceToServer(false), new Promise<void>((r) => setTimeout(r, 1500))])
+        : Promise.resolve(),
+    ]).finally(() => {
       app.quit();
     });
   }
@@ -4846,10 +7287,19 @@ app.whenReady().then(async () => {
     startCoreEventsBridge();
   }
 
-  // Periodically flush SQLite cookie & storage buffers so crashes or sudden reboots never lose logins
+  // Refresh Windows/macOS login item registration on launch when Start on Login is enabled
+  if (!IS_DOCKER && workspaceState.startOnLogin && (process.platform === 'win32' || process.platform === 'darwin')) {
+    try {
+      app.setLoginItemSettings({ openAtLogin: true });
+    } catch {
+      // ignore if OS restricts login item registration
+    }
+  }
+
+  // Periodically flush SQLite cookie & storage buffers every 60s so crashes or sudden reboots never lose logins
   sessionFlushTimer = setInterval(() => {
-    void flushAllSessionStores(2000);
-  }, 5 * 60 * 1000);
+    void flushAllSessionStores(2500, false);
+  }, 60 * 1000);
 
   // Periodically hibernate idle non-chat/non-mail tabs to keep memory footprint lean
   autoSleepTimer = setInterval(() => {
@@ -4857,6 +7307,12 @@ app.whenReady().then(async () => {
   }, 2 * 60 * 1000);
 
   if (!IS_DOCKER) {
+    powerMonitor.on('shutdown', () => {
+      isQuitting = true;
+      flushDeferredWorkspaceSave();
+      saveWindowStateSync();
+      void flushAllSessionStores(2500, true);
+    });
     powerMonitor.on('resume', () => {
       // After PC wakes from sleep, give Wi-Fi/VPN ~2.5s to reconnect, then recover any errored tabs
       setTimeout(() => {

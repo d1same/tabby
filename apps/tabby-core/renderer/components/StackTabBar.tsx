@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type {
   CompanionViewStatus,
   ServiceInstance,
@@ -78,8 +78,42 @@ function getReadableInk(hex: string | undefined): string {
   return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.62 ? '#0b0f17' : '#ffffff';
 }
 
-function formatCompanionLabel(kind: string): string {
-  switch (kind) {
+function formatCompanionLabel(kind: string, url?: string): string {
+  // Verify live companion URL host matches a known admin/companion domain before claiming an Admin badge
+  let host = '';
+  try {
+    host = url ? new URL(url).hostname.toLowerCase() : '';
+  } catch {
+    host = '';
+  }
+  const verifiedKind =
+    host === 'admin.cloud.microsoft' || host === 'admin.microsoft.com'
+      ? 'm365-admin'
+      : host === 'admin.exchange.microsoft.com'
+        ? 'exchange'
+        : host === 'entra.microsoft.com' || host === 'portal.azure.com'
+          ? 'entra'
+          : host === 'security.microsoft.com' || host === 'defender.microsoft.com'
+            ? 'security'
+            : host === 'purview.microsoft.com' || host === 'compliance.microsoft.com'
+              ? 'purview'
+              : host === 'intune.microsoft.com' || host === 'endpoint.microsoft.com'
+                ? 'intune'
+                : host === 'teams.microsoft.com' || host === 'teams.live.com' || host === 'admin.teams.microsoft.com'
+                  ? 'teams'
+                  : host === 'm365.cloud.microsoft' || host === 'www.office.com' || host === 'office.com'
+                    ? 'm365-home'
+                    : host === 'admin.google.com'
+                      ? 'google-admin'
+                      : host === 'drive.google.com' || host === 'docs.google.com'
+                        ? 'drive'
+                        : host === 'calendar.google.com'
+                          ? 'calendar'
+                          : host
+                            ? 'companion'
+                            : kind;
+
+  switch (verifiedKind) {
     case 'm365-admin':
       return 'M365 Admin';
     case 'exchange':
@@ -103,7 +137,7 @@ function formatCompanionLabel(kind: string): string {
     case 'calendar':
       return 'Calendar';
     default:
-      return 'Admin View';
+      return host || 'Web View';
   }
 }
 
@@ -124,8 +158,17 @@ export const StackTabBar: React.FC<Props> = ({
   onOpenCompanionMenu,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!activeService?.id) return;
+    const el = tabRefs.current[activeService.id];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [activeService?.id, stack?.id]);
 
   if (!activeService) return null;
 
@@ -146,8 +189,8 @@ export const StackTabBar: React.FC<Props> = ({
             ← {activeService.name} Inbox
           </button>
           <span className="companion-active-crumb">
-            <span className="companion-crumb-dot" style={{ background: activeService.accentColor || '#38BDF8' }} />
-            <span>{formatCompanionLabel(companion.kind)}</span>
+            <span className="companion-crumb-dot" style={{ backgroundColor: activeService.accentColor || '#38BDF8' }} />
+            <span>{formatCompanionLabel(companion.kind, companion.url)}</span>
             {companion.loading && <span className="companion-loading-tag">Loading…</span>}
           </span>
         </div>
@@ -236,6 +279,9 @@ export const StackTabBar: React.FC<Props> = ({
           return (
             <button
               key={svc.id}
+              ref={(el) => {
+                tabRefs.current[svc.id] = el;
+              }}
               type="button"
               draggable
               onDragStart={(e) => {
@@ -387,7 +433,7 @@ export const StackTabBar: React.FC<Props> = ({
             companion &&
             !['m365-admin', 'exchange', 'entra', 'google-admin', 'drive'].includes(companion.kind) && (
               <span className="companion-pill active" title={companion.title || companion.url}>
-                {formatCompanionLabel(companion.kind)}
+                {formatCompanionLabel(companion.kind, companion.url)}
               </span>
             )}
 

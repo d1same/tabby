@@ -7,6 +7,7 @@ export TABBY_DOCKER=1
 export TABBY_GATEWAY_INTERNAL_URL="${TABBY_GATEWAY_INTERNAL_URL:-http://127.0.0.1:${TABBY_GATEWAY_PORT:-8080}}"
 export HOME="${HOME:-/home/tabby}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-tabby}"
+export XAUTHORITY="${XAUTHORITY:-/tmp/runtime-tabby/Xauthority}"
 export PULSE_SERVER="${PULSE_SERVER:-unix:/tmp/pulse/native}"
 
 # Wait until Xvfb socket is ready
@@ -45,6 +46,7 @@ fi
 
 exec "$ELECTRON_BIN" . \
   --no-sandbox \
+  --password-store=basic \
   --disable-dev-shm-usage \
   --disable-smooth-scrolling \
   --wm-window-animations-disabled \

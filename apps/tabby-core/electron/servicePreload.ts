@@ -17,7 +17,7 @@ function isGoogleAuthHost(): boolean {
 // For non-Google sessions using a cleaned Chrome UA (for WhatsApp/Cloudflare compatibility),
 // provide the standard window.chrome.{csi,loadTimes,app} stubs that Google Sign-In expects
 // when a browser presents a stock Chrome User-Agent (matches camber@ddf6935, Nov 2026).
-// On persist:group-google (untouched native Electron UA), leave globals 100% untouched.
+// On Google sessions (untouched native Electron UA), leave globals 100% untouched.
 try {
   if (/^https?:$/.test(window.location?.protocol || '') && !/Electron\//i.test(navigator.userAgent)) {
     contextBridge.executeInMainWorld({
@@ -90,19 +90,27 @@ try {
 
 function extractBadgeFromTitle(title: string): { count: number; hasDot: boolean } {
   if (!title) return { count: 0, hasDot: false };
-  const leadingMatch = title.match(/^\s*[\(\[](\d+)\+?[\)\]]/);
+  const parseDigits = (raw: string): number => Number(raw.replace(/[,\s]/g, '')) || 0;
+
+  const leadingMatch = title.match(/^\s*[\(\[](\d[\d,]*)\+?[\)\]]/);
   if (leadingMatch) {
-    const n = Number(leadingMatch[1]) || 0;
+    const n = parseDigits(leadingMatch[1]);
     return n > 0 ? { count: n, hasDot: true } : { count: 0, hasDot: false };
   }
-  const inlineMatches = [...title.matchAll(/\((\d+)\+?\)/g)];
+  const inlineMatches = [...title.matchAll(/\((\d[\d,]*)\+?\)/g)];
   for (const m of inlineMatches) {
     const raw = m[1];
-    const n = Number(raw) || 0;
+    const cleanDigits = raw.replace(/,/g, '');
+    const n = Number(cleanDigits) || 0;
     if (n <= 0) continue;
     // Skip plausible years such as "(2026)" inside document/video titles
-    if (raw.length === 4 && n >= 1900 && n <= 2099) continue;
+    if (!raw.includes(',') && cleanDigits.length === 4 && n >= 1900 && n <= 2099) continue;
     return { count: n, hasDot: true };
+  }
+  const unreadPhrase = title.match(/\b(\d[\d,]*)\s+(?:unread|new)\s+messages?\b/i);
+  if (unreadPhrase) {
+    const n = parseDigits(unreadPhrase[1]);
+    return n > 0 ? { count: n, hasDot: true } : { count: 0, hasDot: false };
   }
   if (/^[•●\*]/.test(title.trim())) {
     return { count: 0, hasDot: true };
@@ -136,6 +144,82 @@ function reportTitle() {
   });
 }
 
+// Lightweight read-only DOM unread probe specifically for Outlook Web (M365/OWA) and Gmail
+// (keeps unread counts accurate on Outlook which omits counts from <title>, and on Gmail while viewing an open thread)
+let lastDomBadgeCount: number | null = null;
+function probeWebmailInboxUnread(): void {
+  if (isGoogleAuthHost()) return;
+  try {
+    const host = (window.location?.hostname || '').toLowerCase();
+    let count: number | null = null;
+
+    if (host === 'mail.google.com') {
+      const inboxLink =
+        document.querySelector('a[href*="#inbox"][aria-label]') ||
+        document.querySelector('[data-tooltip="Inbox"], [aria-label^="Inbox"]');
+      if (inboxLink) {
+        const aria = inboxLink.getAttribute('aria-label') || '';
+        const ariaMatch = aria.match(/Inbox[^\d]*(\d[\d,]*)\s+unread/i);
+        if (ariaMatch) {
+          count = Number(ariaMatch[1].replace(/,/g, '')) || 0;
+        } else {
+          const container = inboxLink.closest('[role="treeitem"], .aim, .TO') || inboxLink.parentElement;
+          const badgeEl = container?.querySelector('.bsU');
+          if (badgeEl) {
+            const raw = (badgeEl.textContent || '').trim().replace(/,/g, '');
+            if (/^\d+$/.test(raw)) count = Number(raw) || 0;
+          } else if (/\bInbox\b/i.test(aria) && !/\bunread\b/i.test(aria)) {
+            count = 0;
+          }
+        }
+      }
+    } else if (
+      host === 'outlook.office.com' ||
+      host === 'outlook.office365.com' ||
+      host === 'outlook.cloud.microsoft' ||
+      host === 'outlook.live.com'
+    ) {
+      const inboxNode =
+        document.querySelector('[role="treeitem"][data-folder-name="inbox" i]') ||
+        document.querySelector('[role="treeitem"][title^="Inbox" i]') ||
+        document.querySelector('[role="treeitem"][aria-label^="Inbox" i]');
+      if (inboxNode) {
+        const label =
+          inboxNode.getAttribute('aria-label') ||
+          inboxNode.getAttribute('title') ||
+          inboxNode.textContent ||
+          '';
+        const unreadMatch = label.match(/(\d[\d,]*)\s+unread/i);
+        if (unreadMatch) {
+          count = Number(unreadMatch[1].replace(/,/g, '')) || 0;
+        } else {
+          const spans = inboxNode.querySelectorAll('span');
+          let foundNum: number | null = null;
+          for (const sp of Array.from(spans)) {
+            const txt = (sp.textContent || '').trim().replace(/,/g, '');
+            if (/^\d{1,5}$/.test(txt)) {
+              foundNum = Number(txt) || 0;
+              break;
+            }
+          }
+          count = foundNum !== null ? foundNum : 0;
+        }
+      }
+    }
+
+    if (count !== null && count !== lastDomBadgeCount) {
+      lastDomBadgeCount = count;
+      ipcRenderer.send('tabby:service-badge-update', {
+        unreadCount: Math.max(0, Math.min(9999, count)),
+        hasUnreadDot: count > 0,
+        source: 'dom-inbox',
+      });
+    }
+  } catch {
+    // ignore DOM probe errors on dynamically changing webmail shells
+  }
+}
+
 interface ForwardedNotificationPayload {
   notifId: string;
   title: string;
@@ -145,35 +229,72 @@ interface ForwardedNotificationPayload {
   targetUrl?: string;
 }
 
+function validateSameOriginTargetUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  try {
+    const resolved = new URL(raw, window.location.href);
+    if (
+      (resolved.protocol === 'https:' || resolved.protocol === 'http:') &&
+      resolved.origin === window.location.origin
+    ) {
+      return resolved.href.slice(0, 1024);
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return undefined;
+}
+
 function forwardNotification(payload: ForwardedNotificationPayload) {
   try {
+    const safeTargetUrl = validateSameOriginTargetUrl(payload.targetUrl);
     ipcRenderer.send('tabby:service-notification', {
       notifId: String(payload.notifId || '').slice(0, 64),
       title: String(payload.title || '').slice(0, 180),
       body: String(payload.body || '').slice(0, 500),
       tag: String(payload.tag || '').slice(0, 120),
       silent: Boolean(payload.silent),
-      ...(payload.targetUrl ? { targetUrl: String(payload.targetUrl).slice(0, 1024) } : {}),
+      ...(safeTargetUrl ? { targetUrl: safeTargetUrl } : {}),
     });
   } catch {
     // ignore IPC errors
   }
 }
 
-// Bridge main-world Notification & ServiceWorkerRegistration.showNotification across contextIsolation
-// so Android SMS (Google Messages), WhatsApp, Telegram, Discord, Slack & Gmail show native Windows
-// notifications AND clicking a notification brings Tabby to front, switches to the app, and fires
-// the web app's own notification click handler to open that exact chat/thread!
-// Skip Google sign-in pages so accounts.google.com sees a 100% unmodified browser global environment.
+// Notify main process on copy/cut events in the isolated preload world so password vault auto-clear
+// covers context-menu Copy, Ctrl+X Cut, and programmatic copy actions (never touches accounts.google.com).
+if (!isGoogleAuthHost()) {
+  try {
+    const notifyCopyActivity = () => {
+      try {
+        ipcRenderer.send('tabby:service-clipboard-copy');
+      } catch {
+        // ignore
+      }
+    };
+    document.addEventListener('copy', notifyCopyActivity, true);
+    document.addEventListener('cut', notifyCopyActivity, true);
+  } catch {
+    // ignore
+  }
+}
+
+// Bridge main-world Notification, ServiceWorkerRegistration.showNotification, and Web Badging API
+// (navigator.setAppBadge / clearAppBadge) across contextIsolation so Outlook Web (M365), Gmail,
+// Android SMS, WhatsApp, Telegram, Discord & Slack show live unread badges AND native Windows
+// notifications where clicking opens that exact chat/thread!
+// Strictly skip Google sign-in pages so accounts.google.com sees a 100% unmodified browser environment.
 if (!isGoogleAuthHost()) {
   try {
     const IS_DOCKER_RUNTIME = typeof process !== 'undefined' && process.env?.TABBY_DOCKER === '1';
-    const bridgeNonce = generateBridgeNonce();
+    // Use separate directional nonces so preload-to-main click events never broadcast the main-to-preload nonce
+    const toPreloadNonce = generateBridgeNonce();
+    const toMainNonce = generateBridgeNonce();
 
     window.addEventListener('message', (event) => {
       if (event.source !== window) return;
       const msg = event.data as Record<string, unknown> | null;
-      if (!msg || msg.__tabbyNonce !== bridgeNonce) return;
+      if (!msg || msg.__tabbyNonce !== toPreloadNonce) return;
 
       if (msg.__tabbyNotif === true) {
         forwardNotification({
@@ -190,6 +311,17 @@ if (!isGoogleAuthHost()) {
         } catch {
           // ignore IPC errors
         }
+      } else if (msg.__tabbyBadge === true) {
+        try {
+          const count = Math.max(0, Math.min(9999, Number(msg.unreadCount) || 0));
+          ipcRenderer.send('tabby:service-badge-update', {
+            unreadCount: count,
+            hasUnreadDot: count > 0 || Boolean(msg.hasUnreadDot),
+            source: 'badging-api',
+          });
+        } catch {
+          // ignore IPC errors
+        }
       }
     });
 
@@ -199,7 +331,7 @@ if (!isGoogleAuthHost()) {
     ipcRenderer.on('tabby:notification-clicked', (_e, notifId: string) => {
       try {
         window.postMessage(
-          { __tabbyNonce: bridgeNonce, __tabbyNotifClicked: true, notifId: String(notifId || '') },
+          { __tabbyNonce: toMainNonce, __tabbyNotifClicked: true, notifId: String(notifId || '') },
           postOrigin()
         );
       } catch {
@@ -210,7 +342,7 @@ if (!isGoogleAuthHost()) {
     ipcRenderer.on('tabby:notification-closed', (_e, notifId: string) => {
       try {
         window.postMessage(
-          { __tabbyNonce: bridgeNonce, __tabbyNotifClosed: true, notifId: String(notifId || '') },
+          { __tabbyNonce: toMainNonce, __tabbyNotifClosed: true, notifId: String(notifId || '') },
           postOrigin()
         );
       } catch {
@@ -219,13 +351,13 @@ if (!isGoogleAuthHost()) {
     });
 
     contextBridge.executeInMainWorld({
-      args: [bridgeNonce, IS_DOCKER_RUNTIME],
-      func: (NONCE: string, IS_DOCKER: boolean) => {
+      args: [toPreloadNonce, toMainNonce, IS_DOCKER_RUNTIME],
+      func: (OUT_NONCE: string, IN_NONCE: string, IS_DOCKER: boolean) => {
         const w = window as unknown as Record<string, unknown>;
         if (w.__tabbyNotifHooked) return;
         w.__tabbyNotifHooked = true;
 
-        const activeNotifs = new Map<string, EventTarget & { tag: string }>();
+        const activeNotifs = new Map<string, EventTarget & { tag?: string }>();
         let seq = 0;
         const nextId = () => `n_${++seq}_${Date.now().toString(36)}`;
         const targetOrigin = () =>
@@ -249,16 +381,31 @@ if (!isGoogleAuthHost()) {
 
         const postToPreload = (payload: Record<string, unknown>) => {
           try {
-            window.postMessage(Object.assign({ __tabbyNonce: NONCE }, payload), targetOrigin());
+            window.postMessage(Object.assign({ __tabbyNonce: OUT_NONCE }, payload), targetOrigin());
           } catch {
             // ignore
           }
         };
 
+        const trackNotif = (id: string, target: EventTarget & { tag?: string }, tag: string) => {
+          if (tag) {
+            for (const [oldId, oldNotif] of activeNotifs.entries()) {
+              if (oldNotif.tag === tag) {
+                activeNotifs.delete(oldId);
+              }
+            }
+          }
+          if (activeNotifs.size >= 80) {
+            const oldestKey = activeNotifs.keys().next().value;
+            if (oldestKey) activeNotifs.delete(oldestKey);
+          }
+          activeNotifs.set(id, target);
+        };
+
         window.addEventListener('message', (event) => {
           if (event.source !== window) return;
           const msg = event.data as Record<string, unknown> | null;
-          if (!msg || msg.__tabbyNonce !== NONCE) return;
+          if (!msg || msg.__tabbyNonce !== IN_NONCE) return;
           if (msg.__tabbyNotifClicked === true && typeof msg.notifId === 'string') {
             const target = activeNotifs.get(msg.notifId);
             if (target) {
@@ -283,21 +430,66 @@ if (!isGoogleAuthHost()) {
         });
 
         try {
+          // Hook Web Badging API (Outlook Web / M365, Teams, WhatsApp, Telegram, Discord)
+          const navProto = typeof Navigator !== 'undefined' ? (Navigator.prototype as unknown as Record<string, unknown>) : null;
+          if (navProto) {
+            const origSetBadge = typeof navProto.setAppBadge === 'function' ? (navProto.setAppBadge as (n?: number) => Promise<void>) : null;
+            const origClearBadge = typeof navProto.clearAppBadge === 'function' ? (navProto.clearAppBadge as () => Promise<void>) : null;
+
+            navProto.setAppBadge = function (contents?: number) {
+              const hasArg = arguments.length > 0 && contents !== undefined && contents !== null;
+              const num = hasArg ? Math.max(0, Math.floor(Number(contents) || 0)) : 0;
+              postToPreload({
+                __tabbyBadge: true,
+                unreadCount: num,
+                hasUnreadDot: !hasArg || num > 0,
+              });
+              if (origSetBadge) {
+                try {
+                  return origSetBadge.apply(this, arguments as unknown as [number?]);
+                } catch {
+                  return Promise.resolve();
+                }
+              }
+              return Promise.resolve();
+            };
+
+            navProto.clearAppBadge = function () {
+              postToPreload({
+                __tabbyBadge: true,
+                unreadCount: 0,
+                hasUnreadDot: false,
+              });
+              if (origClearBadge) {
+                try {
+                  return origClearBadge.apply(this);
+                } catch {
+                  return Promise.resolve();
+                }
+              }
+              return Promise.resolve();
+            };
+          }
+
           const NativeNotification = window.Notification;
           if (NativeNotification) {
             if (IS_DOCKER) {
               const DockerNotification = function (title: string, options?: NotificationOptions) {
                 const id = nextId();
+                const tag = typeof options?.tag === 'string' ? options.tag : '';
+                const instance = new NativeNotification(title, options);
+                // Track live instance so clicking a relayed browser toast dispatches click to open that exact chat/thread
+                trackNotif(id, instance, tag);
                 postToPreload({
                   __tabbyNotif: true,
                   notifId: id,
                   title: typeof title === 'string' ? title : '',
                   body: typeof options?.body === 'string' ? options.body : '',
-                  tag: typeof options?.tag === 'string' ? options.tag : '',
+                  tag,
                   silent: Boolean(options?.silent),
                   targetUrl: extractTargetUrl(options),
                 });
-                return new NativeNotification(title, options);
+                return instance;
               };
               DockerNotification.prototype = NativeNotification.prototype;
               Object.defineProperty(DockerNotification, 'permission', {
@@ -341,20 +533,7 @@ if (!isGoogleAuthHost()) {
                   this.data = opts.data ?? null;
                   this.timestamp = Date.now();
 
-                  // Spec-compliant tag deduplication: replace any live notification with the same tag
-                  if (this.tag) {
-                    for (const [oldId, oldNotif] of activeNotifs.entries()) {
-                      if (oldNotif.tag === this.tag) {
-                        activeNotifs.delete(oldId);
-                      }
-                    }
-                  }
-
-                  if (activeNotifs.size >= 80) {
-                    const oldestKey = activeNotifs.keys().next().value;
-                    if (oldestKey) activeNotifs.delete(oldestKey);
-                  }
-                  activeNotifs.set(this._notifId, this);
+                  trackNotif(this._notifId, this, this.tag);
 
                   postToPreload({
                     __tabbyNotif: true,
@@ -482,6 +661,7 @@ if (!isGoogleAuthHost()) {
 
 function startTitleReporting() {
   reportTitle();
+  probeWebmailInboxUnread();
   let titleObserver: MutationObserver | null = null;
   const attachTitleObserver = () => {
     titleObserver?.disconnect();
@@ -500,6 +680,7 @@ function startTitleReporting() {
     headObserver.observe(document.head, { childList: true });
   }
   setInterval(reportTitle, 3000);
+  setInterval(probeWebmailInboxUnread, 4000);
 }
 
 if (document.readyState === 'loading') {

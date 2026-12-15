@@ -4,7 +4,9 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: tabby
+    hostname: tabby
     restart: unless-stopped
+    stop_grace_period: 20s
     # Important: Chromium/Electron needs generous /dev/shm when running multiple chat & web apps
     shm_size: "2gb"
     security_opt:
@@ -18,7 +20,13 @@ services:
       - TABBY_ADMIN_USERNAME=${TABBY_ADMIN_USERNAME:-admin}
       - TABBY_ADMIN_PASSWORD=${TABBY_ADMIN_PASSWORD:-}
       - TABBY_SESSION_SECRET=${TABBY_SESSION_SECRET:-}
-      - TABBY_TRUST_PROXY=${TABBY_TRUST_PROXY:-true}
+      - TABBY_SETUP_TOKEN=${TABBY_SETUP_TOKEN:-}
+      - TABBY_TRUST_PROXY=${TABBY_TRUST_PROXY:-false}
+      - TABBY_TRUSTED_PROXIES=${TABBY_TRUSTED_PROXIES:-}
+      - TABBY_TRUST_CF_CONNECTING_IP=${TABBY_TRUST_CF_CONNECTING_IP:-false}
+      - TABBY_PROXY_AUTH_HEADER=${TABBY_PROXY_AUTH_HEADER:-remote-user}
+      - TABBY_PROXY_SHARED_SECRET=${TABBY_PROXY_SHARED_SECRET:-}
+      - TABBY_FORCE_SECURE_COOKIES=${TABBY_FORCE_SECURE_COOKIES:-false}
       - TABBY_PUBLIC_URL=${TABBY_PUBLIC_URL:-}
       - TABBY_MAX_UPLOAD_MB=${TABBY_MAX_UPLOAD_MB:-1024}
       - TABBY_IDLE_LOCK_MINUTES=${TABBY_IDLE_LOCK_MINUTES:-60}

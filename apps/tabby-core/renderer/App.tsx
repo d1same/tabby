@@ -28,7 +28,7 @@ const DEFAULT_SYNC_STATUS: ServerSyncStatus = {
 };
 
 const DEFAULT_UPDATE_STATUS: AppUpdateStatus = {
-  currentVersion: '1.3.5',
+  currentVersion: '1.3.6',
   latestVersion: null,
   status: 'idle',
   progress: 0,
@@ -107,10 +107,16 @@ export const App: React.FC = () => {
 
   const activeStackMembers = useMemo(() => {
     if (!state || !activeStack) return [];
-    return state.services
+    const allInStack = state.services
       .filter((s) => s.stackId === activeStack.id)
       .sort((a, b) => a.order - b.order);
-  }, [state, activeStack]);
+    if (state.activeWorkspaceId === 'all') return allInStack;
+    const wsFiltered = allInStack.filter((s) => s.workspaceIds.includes(state.activeWorkspaceId));
+    if (wsFiltered.length > 0 && (!activeService || wsFiltered.some((s) => s.id === activeService.id))) {
+      return wsFiltered;
+    }
+    return allInStack;
+  }, [state, activeStack, activeService]);
 
   const hasStackBar = Boolean(activeStack || (activeCompanion?.active && activeCompanion?.open));
 
@@ -144,13 +150,26 @@ export const App: React.FC = () => {
     window.tabbyAPI?.stopFindInPage().catch(() => {});
   }, []);
 
+  const patchState = useCallback(
+    async (patch: Partial<TabbyWorkspaceState>) => {
+      const prev = stateRef.current;
+      if (prev) setState({ ...prev, ...patch });
+      try {
+        const res = await window.tabbyAPI.patchState(patch);
+        if (res?.state) setState(res.state);
+      } catch (err) {
+        if (prev) setState(prev);
+        showToast(err instanceof Error ? err.message : 'Could not save settings');
+      }
+    },
+    [showToast]
+  );
+
   const toggleTopBar = useCallback(() => {
     const current = stateRef.current;
     if (!current) return;
-    const next: TabbyWorkspaceState = { ...current, showTopBar: !current.showTopBar };
-    setState(next);
-    window.tabbyAPI.saveState(next).catch(() => {});
-  }, []);
+    void patchState({ showTopBar: !current.showTopBar });
+  }, [patchState]);
 
   const handleSelectService = useCallback(async (serviceId: string) => {
     if (showFindBarRef.current) {
@@ -205,9 +224,14 @@ export const App: React.FC = () => {
         const idx = Number(action.slice('switch-stack-index:'.length));
         const activeSvc = current.services.find((s) => s.id === current.activeServiceId);
         if (!activeSvc?.stackId) return;
-        const members = current.services
+        const allInStack = current.services
           .filter((s) => s.stackId === activeSvc.stackId)
           .sort((a, b) => a.order - b.order);
+        const wsFiltered =
+          current.activeWorkspaceId === 'all'
+            ? allInStack
+            : allInStack.filter((s) => s.workspaceIds.includes(current.activeWorkspaceId));
+        const members = wsFiltered.some((s) => s.id === activeSvc.id) ? wsFiltered : allInStack;
         if (members[idx]) {
           void handleSelectService(members[idx].id);
         }
@@ -270,6 +294,14 @@ export const App: React.FC = () => {
       setEditingService(null);
       setAddToStackId(stackId);
       setShowAddModal(true);
+    });
+
+    const offOpenSettingsTab = window.tabbyAPI.onOpenSettingsTab((tab) => {
+      if (tab === 'sync' || tab === 'shortcuts' || tab === 'general') {
+        setSettingsTab(tab);
+      } else {
+        setSettingsTab('general');
+      }
     });
 
     const offFindResult = window.tabbyAPI.onFindResult((result) => {
@@ -362,6 +394,7 @@ export const App: React.FC = () => {
       offRuntime();
       offCompanion();
       offAddToStack();
+      offOpenSettingsTab();
       offFindResult();
       offDownload();
       offShortcut();
@@ -502,11 +535,7 @@ export const App: React.FC = () => {
   };
 
   const handleSaveService = async (svc: ServiceInstance, newStack?: ServiceStack) => {
-    if (newStack) {
-      const nextStacks = [...(state.stacks ?? []).filter((st) => st.id !== newStack.id), newStack];
-      await window.tabbyAPI.saveState({ ...state, stacks: nextStacks });
-    }
-    const updatedState = await window.tabbyAPI.updateService(svc);
+    const updatedState = await window.tabbyAPI.updateService(newStack ? { service: svc, newStack } : svc);
     setState(updatedState);
     setShowAddModal(false);
     setAddToStackId(null);
@@ -554,8 +583,8 @@ export const App: React.FC = () => {
         dndEnabled={state.dndEnabled}
         syncConnected={syncStatus.connected}
         updateAvailable={updateStatus.status === 'available'}
-        onToggleCollapse={() => persistState({ ...state, sidebarCollapsed: !state.sidebarCollapsed })}
-        onSelectWorkspace={(wsId) => persistState({ ...state, activeWorkspaceId: wsId })}
+        onToggleCollapse={() => void patchState({ sidebarCollapsed: !state.sidebarCollapsed })}
+        onSelectWorkspace={(wsId) => void patchState({ activeWorkspaceId: wsId })}
         onSelectService={handleSelectService}
         onSelectStack={handleSelectStack}
         onReorderSidebarEntries={handleReorderSidebarEntries}
@@ -575,7 +604,7 @@ export const App: React.FC = () => {
         onOpenSettings={() => setSettingsTab('general')}
         onToggleDnd={() => {
           const next = !state.dndEnabled;
-          persistState({ ...state, dndEnabled: next });
+          void patchState({ dndEnabled: next });
           showToast(next ? 'Do Not Disturb enabled' : 'Notifications enabled');
         }}
       />
@@ -585,6 +614,12 @@ export const App: React.FC = () => {
           <TopBar
             service={activeService}
             runtime={activeService ? runtimeMap[activeService.id] : undefined}
+            companion={activeCompanion}
+            partitionPeerCount={
+              activeService
+                ? state.services.filter((s) => s.sessionPartition === activeService.sessionPartition).length
+                : 1
+            }
             onAction={handleServiceAction}
             onEditService={() => activeService && setEditingService(activeService)}
             onOpenVault={() => setShowFileVault(true)}
@@ -732,6 +767,7 @@ export const App: React.FC = () => {
 
       {(showAddModal || editingService) && (
         <AddServiceModal
+          key={editingService?.id ?? addToStackId ?? 'add'}
           workspaces={state.workspaces}
           services={state.services}
           stacks={state.stacks}
@@ -765,12 +801,14 @@ export const App: React.FC = () => {
 
       {settingsTab !== null && (
         <SettingsModal
+          key={settingsTab}
           initialTab={settingsTab}
           state={state}
           syncStatus={syncStatus}
           updateStatus={updateStatus}
           onClose={() => setSettingsTab(null)}
           onUpdateState={persistState}
+          onPatchState={patchState}
           onSyncStateReplaced={(next) => setState(next)}
           onSyncStatusUpdated={(st) => setSyncStatus(st)}
           onUpdateStatusChanged={(st) => setUpdateStatus(st)}

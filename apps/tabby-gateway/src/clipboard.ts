@@ -42,7 +42,17 @@ function runXclipWrite(args: string[], input: Buffer, display: string): Promise<
   });
 }
 
-function runXclipRead(args: string[], display: string, maxBytes: number): Promise<Buffer> {
+const MAX_CONCURRENT_CLIPBOARD_READS = 2;
+
+function runXclipRead(
+  args: string[],
+  display: string,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Clipboard read aborted'));
+  }
   return new Promise((resolve, reject) => {
     const child = spawn('xclip', args, {
       env: { ...process.env, DISPLAY: display },
@@ -51,37 +61,65 @@ function runXclipRead(args: string[], display: string, maxBytes: number): Promis
 
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      reject(err);
+    };
+
+    const onAbort = () => fail(new Error('Clipboard read aborted'));
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error('Clipboard read timed out'));
+      fail(new Error('Clipboard read timed out'));
     }, XCLIP_TIMEOUT_MS);
 
     child.stdout.on('data', (chunk: Buffer) => {
       total += chunk.length;
       if (total > maxBytes) {
-        clearTimeout(timer);
-        child.kill('SIGKILL');
-        reject(new Error('Clipboard content exceeds size limit'));
+        fail(new Error('Clipboard content exceeds size limit'));
         return;
       }
       chunks.push(chunk);
     });
 
     child.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
+      fail(err);
     });
 
     child.once('close', (code) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (code === 0) resolve(Buffer.concat(chunks));
       else reject(new Error(`xclip read exited with code ${code}`));
     });
   });
 }
 
+export class ClipboardBusyError extends Error {
+  constructor() {
+    super('Clipboard bridge busy — please retry shortly');
+    this.name = 'ClipboardBusyError';
+  }
+}
+
 export class X11ClipboardBridge {
+  private activeReads = 0;
+
   constructor(private readonly display: string = process.env.DISPLAY || ':1') {}
 
   public async setText(text: string): Promise<void> {
@@ -116,59 +154,74 @@ export class X11ClipboardBridge {
     );
   }
 
-  public async readClipboard(): Promise<
+  public async readClipboard(signal?: AbortSignal): Promise<
     | { kind: 'image'; mimeType: 'image/png'; data: Buffer }
     | { kind: 'text'; mimeType: 'text/plain'; text: string }
     | { kind: 'empty' }
   > {
-    let targetsRaw: Buffer;
+    if (this.activeReads >= MAX_CONCURRENT_CLIPBOARD_READS) {
+      throw new ClipboardBusyError();
+    }
+    this.activeReads += 1;
     try {
-      targetsRaw = await runXclipRead(['-selection', 'clipboard', '-t', 'TARGETS', '-o'], this.display, 64 * 1024);
-    } catch {
-      return { kind: 'empty' };
-    }
-
-    const targets = new Set(
-      targetsRaw
-        .toString('utf8')
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-    );
-
-    if (targets.has('image/png')) {
+      let targetsRaw: Buffer;
       try {
-        const png = await runXclipRead(
-          ['-selection', 'clipboard', '-t', 'image/png', '-o'],
+        targetsRaw = await runXclipRead(
+          ['-selection', 'clipboard', '-t', 'TARGETS', '-o'],
           this.display,
-          MAX_CLIPBOARD_IMAGE_BYTES
+          64 * 1024,
+          signal
         );
-        if (isValidPng(png)) {
-          return { kind: 'image', mimeType: 'image/png', data: png };
-        }
-      } catch {
-        // fallback to text if image read fails
-      }
-    }
-
-    if (targets.has('UTF8_STRING') || targets.has('text/plain;charset=utf-8') || targets.has('STRING')) {
-      const target = targets.has('UTF8_STRING')
-        ? 'UTF8_STRING'
-        : targets.has('text/plain;charset=utf-8')
-          ? 'text/plain;charset=utf-8'
-          : 'STRING';
-      try {
-        const data = await runXclipRead(
-          ['-selection', 'clipboard', '-t', target, '-o'],
-          this.display,
-          MAX_CLIPBOARD_TEXT_BYTES
-        );
-        return { kind: 'text', mimeType: 'text/plain', text: data.toString('utf8') };
       } catch {
         return { kind: 'empty' };
       }
-    }
 
-    return { kind: 'empty' };
+      const targets = new Set(
+        targetsRaw
+          .toString('utf8')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+
+      if (targets.has('image/png')) {
+        try {
+          const png = await runXclipRead(
+            ['-selection', 'clipboard', '-t', 'image/png', '-o'],
+            this.display,
+            MAX_CLIPBOARD_IMAGE_BYTES,
+            signal
+          );
+          if (isValidPng(png)) {
+            return { kind: 'image', mimeType: 'image/png', data: png };
+          }
+        } catch {
+          // fallback to text if image read fails
+        }
+      }
+
+      if (targets.has('UTF8_STRING') || targets.has('text/plain;charset=utf-8') || targets.has('STRING')) {
+        const target = targets.has('UTF8_STRING')
+          ? 'UTF8_STRING'
+          : targets.has('text/plain;charset=utf-8')
+            ? 'text/plain;charset=utf-8'
+            : 'STRING';
+        try {
+          const data = await runXclipRead(
+            ['-selection', 'clipboard', '-t', target, '-o'],
+            this.display,
+            MAX_CLIPBOARD_TEXT_BYTES,
+            signal
+          );
+          return { kind: 'text', mimeType: 'text/plain', text: data.toString('utf8') };
+        } catch {
+          return { kind: 'empty' };
+        }
+      }
+
+      return { kind: 'empty' };
+    } finally {
+      this.activeReads = Math.max(0, this.activeReads - 1);
+    }
   }
 }

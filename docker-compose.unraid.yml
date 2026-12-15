@@ -2,7 +2,9 @@ services:
   tabby:
     image: ghcr.io/d1same/tabby:latest
     container_name: tabby
+    hostname: tabby
     restart: unless-stopped
+    stop_grace_period: 20s
     shm_size: "2gb"
     security_opt:
       - no-new-privileges:true
@@ -18,8 +20,15 @@ services:
       - TZ=America/Los_Angeles
       - TABBY_AUTH_MODE=hybrid
       - TABBY_ADMIN_USERNAME=admin
-      - TABBY_TRUST_PROXY=true
-      - TABBY_PUBLIC_URL=https://tabby.yourdomain.com
+      # Set TABBY_TRUST_PROXY=true and pin TABBY_TRUSTED_PROXIES to your reverse proxy / cloudflared IP/CIDR when behind a proxy
+      - TABBY_TRUST_PROXY=false
+      # - TABBY_TRUSTED_PROXIES=172.17.0.2/32
+      # Set true ONLY when behind Cloudflare Tunnel / Cloudflare proxy
+      - TABBY_TRUST_CF_CONNECTING_IP=false
+      # Optional: set a first-run setup token for remote initial admin creation
+      # - TABBY_SETUP_TOKEN=
+      # Set to your real HTTPS domain if behind Pangolin/Cloudflare (leave blank for direct LAN)
+      - TABBY_PUBLIC_URL=
       - TABBY_MAX_UPLOAD_MB=1024
       - TABBY_IDLE_LOCK_MINUTES=60
       - TABBY_DISPLAY_RESOLUTION=1600x960
@@ -33,7 +42,6 @@ services:
       - /mnt/user/appdata/tabby/config:/data/config
       - /mnt/user/appdata/tabby/shared-files:/data/shared-files
     labels:
-      - com.centurylinklabs.watchtower.enable=true
       - net.unraid.docker.webui=http://[IP]:[PORT:8080]/
       - net.unraid.docker.icon=https://raw.githubusercontent.com/d1same/tabby/main/apps/tabby-gateway/public/icons/tabby.svg
     healthcheck:

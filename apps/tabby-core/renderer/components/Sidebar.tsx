@@ -146,9 +146,14 @@ export const Sidebar: React.FC<Props> = ({
             const totalUnread = members.reduce((sum, m) => sum + (runtimeMap[m.id]?.unreadCount || 0), 0);
             const anyUnreadDot = members.some((m) => Boolean(runtimeMap[m.id]?.hasUnreadDot));
             const stackPillText =
-              isActive && activeMember?.badgeTag ? activeMember.badgeTag : String(members.length);
+              isActive && activeMember?.badgeTag
+                ? activeMember.badgeTag
+                : stack.badgeTag
+                  ? stack.badgeTag
+                  : String(members.length);
             const stackPillColor =
               isActive && activeMember?.badgeTag ? activeMember.accentColor || stack.accentColor : stack.accentColor;
+            const stackTagHint = stack.badgeTag ? ` [${stack.badgeTag}]` : '';
 
             return (
               <button
@@ -186,7 +191,7 @@ export const Sidebar: React.FC<Props> = ({
                   e.preventDefault();
                   onStackContextMenu(stack.id);
                 }}
-                title={`${stack.name} (${members.length} isolated accounts${shortcutHint}) — Click to open tabs, right-click for Stack options`}
+                title={`${stack.name}${stackTagHint} (${members.length} isolated accounts${shortcutHint}) — Click to open tabs, right-click for Stack options`}
               >
                 <span className="service-icon-wrap stack-icon-wrap">
                   <ServiceIcon

@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import {
   app,
   BrowserWindow,
+  dialog,
   Menu,
   Tray,
   globalShortcut,
@@ -37,6 +38,21 @@ let config: DesktopConfig = loadConfig();
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let isOpeningSetup = false;
+
+const permissionGrantCache = new Map<string, boolean>();
+const permissionPromptInFlight = new Map<string, Promise<boolean>>();
+const externalOpenTimestamps: number[] = [];
+
+function checkExternalOpenRateLimit(): boolean {
+  const now = Date.now();
+  while (externalOpenTimestamps.length > 0 && now - externalOpenTimestamps[0] >= 10_000) {
+    externalOpenTimestamps.shift();
+  }
+  if (externalOpenTimestamps.length >= 5) return false;
+  externalOpenTimestamps.push(now);
+  return true;
+}
 
 function loadConfig(): DesktopConfig {
   try {
@@ -72,6 +88,50 @@ function normalizeUrl(raw: string): string {
   return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
 }
 
+function isLoopbackHost(rawUrl: string): boolean {
+  try {
+    const rawHost = new URL(rawUrl).hostname.toLowerCase();
+    const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+    if (host === 'localhost' || host === '::1' || host === '0.0.0.0') return true;
+    return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+function isPrivateLanHost(rawUrl: string): boolean {
+  try {
+    const rawHost = new URL(rawUrl).hostname.toLowerCase();
+    const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+    if (isLoopbackHost(rawUrl) || host.endsWith('.local') || host.endsWith('.lan')) return true;
+    if (host.includes(':')) {
+      return /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host);
+    }
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (!m) return false;
+    const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (octets.some((n) => n < 0 || n > 255)) return false;
+    const [a, b] = octets;
+    return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
+  } catch {
+    return false;
+  }
+}
+
+function getConfiguredOrigins(cfg: DesktopConfig = config): string[] {
+  const origins: string[] = [];
+  for (const configured of [cfg.remoteUrl, cfg.lanUrl]) {
+    if (!configured) continue;
+    try {
+      const origin = new URL(configured).origin;
+      if (!origins.includes(origin)) origins.push(origin);
+    } catch {
+      // ignore invalid configured URL
+    }
+  }
+  return origins;
+}
+
 function isConfiguredOrigin(rawUrl: string): boolean {
   if (!rawUrl) return false;
   let candidateOrigin: string;
@@ -80,24 +140,41 @@ function isConfiguredOrigin(rawUrl: string): boolean {
   } catch {
     return false;
   }
-  for (const configured of [config.remoteUrl, config.lanUrl]) {
-    if (!configured) continue;
-    try {
-      if (new URL(configured).origin === candidateOrigin) return true;
-    } catch {
-      // ignore invalid configured URL
-    }
-  }
-  return false;
+  return getConfiguredOrigins(config).includes(candidateOrigin);
 }
 
 async function isReachable(baseUrl: string, timeoutMs = 1500): Promise<boolean> {
   if (!baseUrl) return false;
+  let expectedOrigin: string;
+  try {
+    expectedOrigin = new URL(baseUrl).origin;
+  } catch {
+    return false;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${baseUrl}/api/health`, { signal: controller.signal });
-    return res.ok || res.status === 401 || res.status === 302;
+    const res = await fetch(`${baseUrl}/api/health`, {
+      signal: controller.signal,
+      redirect: 'manual',
+      headers: { Accept: 'application/json' },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      return false;
+    }
+    if (res.url) {
+      try {
+        if (new URL(res.url).origin !== expectedOrigin) return false;
+      } catch {
+        return false;
+      }
+    }
+    if (res.status === 401) return true;
+    if (!res.ok) return false;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('application/json')) return false;
+    const data = (await res.json().catch(() => null)) as { ok?: unknown } | null;
+    return Boolean(data && data.ok === true);
   } catch {
     return false;
   } finally {
@@ -106,7 +183,12 @@ async function isReachable(baseUrl: string, timeoutMs = 1500): Promise<boolean> 
 }
 
 async function resolveBestUrl(cfg: DesktopConfig): Promise<string | null> {
-  if (cfg.lanUrl) {
+  // Never silently downgrade an HTTPS remoteUrl to an unencrypted plaintext HTTP lanUrl
+  const remoteIsHttps = Boolean(cfg.remoteUrl && cfg.remoteUrl.toLowerCase().startsWith('https://'));
+  const lanIsPlaintextNonLoopback = Boolean(
+    cfg.lanUrl && cfg.lanUrl.toLowerCase().startsWith('http://') && !isLoopbackHost(cfg.lanUrl)
+  );
+  if (cfg.lanUrl && !(remoteIsHttps && lanIsPlaintextNonLoopback)) {
     const lanOk = await isReachable(cfg.lanUrl, 1200);
     if (lanOk) return cfg.lanUrl;
   }
@@ -128,7 +210,13 @@ function createTrayIcon(): Electron.NativeImage {
 
 function showSetupScreen(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.loadFile(SETUP_HTML_PATH).catch(() => {});
+  isOpeningSetup = true;
+  mainWindow
+    .loadFile(SETUP_HTML_PATH)
+    .catch(() => {})
+    .finally(() => {
+      isOpeningSetup = false;
+    });
 }
 
 async function connectToTabby(): Promise<void> {
@@ -151,6 +239,28 @@ function toggleWindow(): void {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
+  }
+}
+
+async function lockAllConfiguredOrigins(): Promise<void> {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const currentUrl = mainWindow.webContents.getURL();
+  if (isConfiguredOrigin(currentUrl)) {
+    mainWindow.webContents.executeJavaScript('window.__tabbyPortal?.lock?.()').catch(() => {});
+  }
+  const ses = mainWindow.webContents.session;
+  for (const origin of getConfiguredOrigins(config)) {
+    try {
+      await ses.fetch(`${origin}/api/auth/lock`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(4000),
+      });
+    } catch {
+      // ignore unreachable alternate origin (e.g. LAN while away)
+    }
   }
 }
 
@@ -177,10 +287,7 @@ function setupTray(): void {
         {
           label: 'Lock Workspace',
           click: () => {
-            if (!mainWindow || mainWindow.isDestroyed()) return;
-            if (isConfiguredOrigin(mainWindow.webContents.getURL())) {
-              mainWindow.webContents.executeJavaScript('window.__tabbyPortal?.lock?.()').catch(() => {});
-            }
+            void lockAllConfiguredOrigins();
           },
         },
         { type: 'separator' },
@@ -244,6 +351,43 @@ function assertLocalSetupCaller(event: Electron.IpcMainInvokeEvent): void {
   }
 }
 
+function promptDesktopPermission(origin: string, permission: 'media' | 'clipboard-read'): Promise<boolean> {
+  const key = `${origin}|${permission}`;
+  const cached = permissionGrantCache.get(key);
+  if (cached !== undefined) return Promise.resolve(cached);
+
+  const pending = permissionPromptInFlight.get(key);
+  if (pending) return pending;
+
+  const label = permission === 'media' ? 'camera and microphone' : 'clipboard contents';
+  const task = (async () => {
+    try {
+      const parentWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const opts: Electron.MessageBoxOptions = {
+        type: 'question',
+        buttons: ['Allow', 'Deny'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        title: 'Permission Request',
+        message: `Allow Tabby server to access your ${label}?`,
+        detail: `Origin: ${origin}\n\nThis choice will be remembered for this session.`,
+      };
+      const res = parentWin ? await dialog.showMessageBox(parentWin, opts) : await dialog.showMessageBox(opts);
+      const granted = res.response === 0;
+      permissionGrantCache.set(key, granted);
+      return granted;
+    } catch {
+      return false;
+    } finally {
+      permissionPromptInFlight.delete(key);
+    }
+  })();
+
+  permissionPromptInFlight.set(key, task);
+  return task;
+}
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1480,
@@ -263,16 +407,59 @@ function createWindow(): void {
     },
   });
 
-  // Allow native Windows OS notifications & clipboard only for the user's configured Tabby server origin
-  mainWindow.webContents.session.setPermissionRequestHandler((wc, permission, callback, details) => {
-    const allowed = new Set(['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen', 'media']);
-    const targetUrl = details?.requestingUrl || wc.getURL();
-    callback(allowed.has(permission) && isConfiguredOrigin(targetUrl));
+  const ses = mainWindow.webContents.session;
+
+  // Allow native Windows OS notifications & clipboard only for the user's configured Tabby server main frame;
+  // prompt explicitly before granting camera/mic or clipboard-read.
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const isMainFrame = details?.isMainFrame !== false;
+    const targetUrl = details?.requestingUrl || wc.getURL() || '';
+    if (!isMainFrame || !isConfiguredOrigin(targetUrl)) {
+      callback(false);
+      return;
+    }
+    const origin = (() => {
+      try {
+        return new URL(targetUrl).origin;
+      } catch {
+        return '';
+      }
+    })();
+    if (permission === 'media' || permission === 'clipboard-read') {
+      if (!origin) {
+        callback(false);
+        return;
+      }
+      void promptDesktopPermission(origin, permission).then((granted) => callback(granted));
+      return;
+    }
+    const allowed = new Set(['notifications', 'clipboard-sanitized-write', 'fullscreen']);
+    callback(allowed.has(permission));
   });
 
-  // Restrict main window navigation to http(s) destinations or the bundled setup screen
-  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+  ses.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) => {
+    const isMainFrame = details?.isMainFrame !== false;
+    const origin = requestingOrigin || '';
+    if (!isMainFrame || !origin || !isConfiguredOrigin(origin)) return false;
+    if (permission === 'media' || permission === 'clipboard-read') {
+      return permissionGrantCache.get(`${origin}|${permission}`) === true;
+    }
+    const allowed = new Set(['notifications', 'clipboard-sanitized-write', 'fullscreen']);
+    return allowed.has(permission);
+  });
+
+  // Restrict main window navigation & redirects to http(s) destinations or the bundled setup screen
+  const guardNavigation = (event: Electron.Event, targetUrl: string) => {
     if (!isHttpOrHttps(targetUrl) && !isSetupPageUrl(targetUrl)) {
+      event.preventDefault();
+    }
+  };
+  mainWindow.webContents.on('will-navigate', guardNavigation);
+  mainWindow.webContents.on('will-redirect', guardNavigation);
+
+  // Allow main-process Quit or Reconnect/Switch Server to override renderer beforeunload prompts
+  mainWindow.webContents.on('will-prevent-unload', (event) => {
+    if (isQuitting || isOpeningSetup) {
       event.preventDefault();
     }
   });
@@ -284,9 +471,9 @@ function createWindow(): void {
     }
   });
 
-  // Strictly permit only http/https URLs for external shell launches (blocks file://, smb://, ms-msdt:, etc.)
+  // Strictly permit only http/https URLs for external shell launches (rate-limited, blocks file://, smb://, ms-msdt:, etc.)
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (isHttpOrHttps(url)) {
+    if (isHttpOrHttps(url) && checkExternalOpenRateLimit()) {
       shell.openExternal(url).catch(() => {});
     }
     return { action: 'deny' };
@@ -341,12 +528,24 @@ ipcMain.handle(
     assertLocalSetupCaller(event);
     const remoteUrl = normalizeUrl(payload.remoteUrl);
     const lanUrl = normalizeUrl(payload.lanUrl || '');
-    if (remoteUrl && !isHttpOrHttps(remoteUrl)) {
-      throw new Error('Remote URL must use http:// or https://');
+    if (remoteUrl) {
+      if (!isHttpOrHttps(remoteUrl)) {
+        throw new Error('Remote URL must use https://');
+      }
+      if (remoteUrl.toLowerCase().startsWith('http://') && !isLoopbackHost(remoteUrl)) {
+        throw new Error('HTTPS is required for remote server URLs (HTTP is only allowed for localhost/127.0.0.1).');
+      }
     }
-    if (lanUrl && !isHttpOrHttps(lanUrl)) {
-      throw new Error('LAN URL must use http:// or https://');
+    if (lanUrl) {
+      if (!isHttpOrHttps(lanUrl)) {
+        throw new Error('LAN URL must use http:// or https://');
+      }
+      if (lanUrl.toLowerCase().startsWith('http://') && !isPrivateLanHost(lanUrl)) {
+        throw new Error('Plaintext HTTP LAN URL is only allowed for private LAN or localhost addresses.');
+      }
     }
+
+    const oldOrigins = getConfiguredOrigins(config);
     const next: DesktopConfig = {
       ...config,
       remoteUrl,
@@ -354,6 +553,30 @@ ipcMain.handle(
       minimizeToTray: Boolean(payload.minimizeToTray),
       startOnLogin: Boolean(payload.startOnLogin),
     };
+    const newOrigins = new Set(getConfiguredOrigins(next));
+
+    // Clear cookies, storage, and service workers for removed/changed origins & wipe navigation history
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const ses = mainWindow.webContents.session;
+      for (const oldOrigin of oldOrigins) {
+        if (!newOrigins.has(oldOrigin)) {
+          try {
+            await ses.clearStorageData({ origin: oldOrigin });
+          } catch {
+            // ignore partial clear failure
+          }
+          for (const key of Array.from(permissionGrantCache.keys())) {
+            if (key.startsWith(`${oldOrigin}|`)) permissionGrantCache.delete(key);
+          }
+        }
+      }
+      try {
+        mainWindow.webContents.navigationHistory.clear();
+      } catch {
+        // ignore history clear error
+      }
+    }
+
     saveConfig(next);
     applyLoginItemSetting(next.startOnLogin);
     await connectToTabby();
@@ -366,5 +589,5 @@ ipcMain.handle('desktop:test-url', async (event, rawUrl: string) => {
   const url = normalizeUrl(rawUrl);
   if (!url || !isHttpOrHttps(url)) return { ok: false, message: 'Enter a valid http:// or https:// URL first' };
   const ok = await isReachable(url, 3000);
-  return { ok, message: ok ? `Connected to ${url}` : `Could not reach ${url}` };
+  return { ok, message: ok ? `Connected to ${url}` : `Could not reach Tabby Gateway at ${url}` };
 });

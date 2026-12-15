@@ -1287,4 +1287,493 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     const startCore = fs.readFileSync(path.join(repoRoot, 'docker', 'start-tabby-core.sh'), 'utf8');
     assert.ok(startCore.includes('/tmp/pulse/native'), 'start-tabby-core.sh must wait for PulseAudio socket');
   });
+
+  it('enforces trusted proxies, CF-Visitor __Host- cookies, pangolin shared secret, remote setup token, and persisted sessions across restarts', async () => {
+    // 1. Proxied HTTPS (Cloudflare Tunnel): requires setupToken on remote first-run & issues __Host-tabby_session
+    const started = await startTestGateway({
+      authMode: 'hybrid',
+      trustedProxies: ['127.0.0.1/32'],
+      trustCfConnectingIp: true,
+    });
+    gw = started.gw;
+    dir = started.dir;
+
+    const cfHeaders = {
+      'CF-Connecting-IP': '203.0.113.42',
+      'CF-Visitor': '{"scheme":"https"}',
+      'X-Forwarded-Proto': 'https',
+    };
+
+    const remoteStatus = (await fetch(`${started.baseUrl}/api/auth/status`, { headers: cfHeaders }).then((r) =>
+      r.json()
+    )) as { needsSetup: boolean; setupTokenRequired?: boolean };
+    assert.equal(remoteStatus.needsSetup, true);
+    assert.equal(remoteStatus.setupTokenRequired, true, 'Proxied/remote first-run must require setup token');
+
+    // Setup without setupToken must fail (403)
+    const setupDenied = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...cfHeaders },
+      body: JSON.stringify({ username: 'owner', password: 'StrongPassword123!', pin: '9988' }),
+    });
+    assert.equal(setupDenied.status, 403);
+
+    // Setup with valid auto-generated .setup-token succeeds and sets __Host-tabby_session; Secure; HttpOnly
+    const setupToken = fs.readFileSync(path.join(dir, 'config', '.setup-token'), 'utf8').trim();
+    assert.ok(setupToken.length >= 24);
+    const setupOk = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...cfHeaders },
+      body: JSON.stringify({ username: 'owner', password: 'StrongPassword123!', pin: '9988', setupToken }),
+    });
+    assert.equal(setupOk.status, 200);
+    const setCookieHeader = setupOk.headers.get('set-cookie') || '';
+    assert.ok(setCookieHeader.includes('__Host-tabby_session='), 'Proxied HTTPS must use __Host- cookie prefix');
+    assert.ok(setCookieHeader.includes('Secure'), 'Proxied HTTPS cookie must set Secure flag');
+    assert.ok(setCookieHeader.includes('HttpOnly'), 'Session cookie must set HttpOnly flag');
+    const hostCookie = extractCookie(setupOk);
+
+    // Verify response security headers on /api/*
+    const apiRes = await fetch(`${started.baseUrl}/api/files`, { headers: { Cookie: hostCookie, ...cfHeaders } });
+    assert.equal(apiRes.status, 200);
+    assert.equal(apiRes.headers.get('cache-control'), 'private, no-store');
+    assert.equal(apiRes.headers.get('cross-origin-opener-policy'), 'same-origin');
+
+    // Verify session persists across full gateway restart (sessions.json)
+    await gw.close();
+    gw = null;
+    const restarted = createGatewayServer({
+      dataDir: dir,
+      port: 0,
+      host: '127.0.0.1',
+      vncPort: 59999,
+      authMode: 'hybrid',
+      trustedProxies: ['127.0.0.1/32'],
+      trustCfConnectingIp: true,
+    });
+    gw = restarted;
+    await new Promise<void>((resolve) => restarted.server.listen(0, '127.0.0.1', () => resolve()));
+    const restartedPort = (restarted.server.address() as AddressInfo).port;
+    const restartedUrl = `http://127.0.0.1:${restartedPort}`;
+
+    const afterRestart = await fetch(`${restartedUrl}/api/files`, { headers: { Cookie: hostCookie, ...cfHeaders } });
+    assert.equal(afterRestart.status, 200, 'Persisted session cookie must survive gateway restart');
+
+    // 5 wrong PIN unlock attempts must revoke the locked session completely
+    assert.equal(
+      (await fetch(`${restartedUrl}/api/auth/lock`, { method: 'POST', headers: { Cookie: hostCookie, ...cfHeaders } }))
+        .status,
+      200
+    );
+    for (let i = 0; i < 5; i += 1) {
+      const badUnlock = await fetch(`${restartedUrl}/api/auth/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: hostCookie, ...cfHeaders },
+        body: JSON.stringify({ secret: '0000' }),
+      });
+      assert.equal(badUnlock.status, 401);
+    }
+    // Even the correct PIN is now rejected because the session was revoked after 5 failures!
+    const afterRevoke = await fetch(`${restartedUrl}/api/auth/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: hostCookie, ...cfHeaders },
+      body: JSON.stringify({ secret: '9988' }),
+    });
+    assert.equal(afterRevoke.status, 401, 'Locked session must be revoked after 5 failed unlock attempts');
+
+    // Least-privilege .internal-token: allowed on /api/files, DENIED on /api/users and /api/clipboard
+    const internalToken = restarted.auth.getInternalToken();
+    assert.equal(
+      (await fetch(`${restartedUrl}/api/files`, { headers: { 'x-tabby-internal-token': internalToken } })).status,
+      200
+    );
+    assert.equal(
+      (await fetch(`${restartedUrl}/api/users`, { headers: { 'x-tabby-internal-token': internalToken } })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${restartedUrl}/api/clipboard`, { headers: { 'x-tabby-internal-token': internalToken } })).status,
+      401
+    );
+
+    await gw.close();
+    gw = null;
+
+    // 2. Pangolin proxy mode: enforces shared secret + single configured header only
+    const pStarted = await startTestGateway({
+      authMode: 'pangolin',
+      trustedProxies: ['127.0.0.1/32'],
+      proxyAuthHeader: 'remote-user',
+      proxySharedSecret: 'super-proxy-shared-secret-value',
+    });
+    gw = pStarted.gw;
+    const pDir = pStarted.dir;
+    try {
+      // Missing shared secret rejected
+      assert.equal(
+        (await fetch(`${pStarted.baseUrl}/api/files`, { headers: { 'Remote-User': 'alice' } })).status,
+        401
+      );
+      // Wrong header (X-Forwarded-User when Remote-User is configured) rejected even with secret
+      assert.equal(
+        (
+          await fetch(`${pStarted.baseUrl}/api/files`, {
+            headers: { 'X-Forwarded-User': 'alice', 'X-Tabby-Proxy-Secret': 'super-proxy-shared-secret-value' },
+          })
+        ).status,
+        401
+      );
+      // Correct single header + matching shared secret succeeds
+      assert.equal(
+        (
+          await fetch(`${pStarted.baseUrl}/api/files`, {
+            headers: { 'Remote-User': 'alice', 'X-Tabby-Proxy-Secret': 'super-proxy-shared-secret-value' },
+          })
+        ).status,
+        200
+      );
+    } finally {
+      await gw.close();
+      gw = null;
+      fs.rmSync(pDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects missing WS Origin, same-site CSRF, Selkies path traversal, unknown WS paths, and enforces 409 workspace concurrency', async () => {
+    const started = await startTestGateway({ authMode: 'hybrid' });
+    gw = started.gw;
+    dir = started.dir;
+
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+    });
+    const cookie = extractCookie(setupRes);
+
+    // Sec-Fetch-Site: same-site (subdomain CSRF) must be rejected (403)
+    const sameSiteCsrf = await fetch(`${started.baseUrl}/api/auth/lock`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Sec-Fetch-Site': 'same-site' },
+    });
+    assert.equal(sameSiteCsrf.status, 403);
+
+    // WebSocket upgrade WITHOUT Origin header must be rejected
+    await assert.rejects(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`${started.baseUrl.replace('http', 'ws')}/vnc/ws`, ['binary'], {
+            headers: { Cookie: cookie },
+          });
+          ws.on('open', () => resolve());
+          ws.on('error', (err) => reject(err));
+        })
+    );
+
+    // Unknown WebSocket path must cleanly close with HTTP error (404) instead of hanging
+    await assert.rejects(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`${started.baseUrl.replace('http', 'ws')}/unknown/ws`, {
+            headers: { Cookie: cookie, Origin: started.baseUrl },
+          });
+          ws.on('open', () => resolve());
+          ws.on('error', (err) => reject(err));
+        })
+    );
+
+    // Encoded path traversal on /stream/* must return 400
+    const badStream = await fetch(`${started.baseUrl}/stream/..%2fetc/passwd`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(badStream.status, 400);
+
+    // Workspace sync optimistic concurrency (409 on stale baseUpdatedAt) + stack badgeTag/autoStartMailAndChats preservation
+    const baseWorkspace = {
+      version: 1,
+      workspaces: [{ id: 'all', name: 'All Apps', icon: 'grid', order: 0 }],
+      stacks: [
+        { id: 'stack-client-o365', name: 'Client O365', iconKey: 'microsoft-365', accentColor: '#F59E0B', badgeTag: 'CLI', order: 1 },
+      ],
+      services: [
+        {
+          id: 'svc-m365-acme',
+          presetId: 'microsoft-365',
+          name: 'Acme O365',
+          url: 'https://outlook.office.com/mail/',
+          category: 'mail-calendar',
+          workspaceIds: ['all'],
+          accentColor: '#F59E0B',
+          badgeTag: 'AC',
+          stackId: 'stack-client-o365',
+          iconKey: 'microsoft-365',
+          sessionPartition: 'persist:service-svc-m365-acme',
+          muted: false,
+          notificationsEnabled: true,
+          pinned: true,
+          zoomFactor: 1,
+          order: 0,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      activeWorkspaceId: 'all',
+      activeServiceId: 'svc-m365-acme',
+      sidebarCollapsed: true,
+      showTopBar: false,
+      dndEnabled: false,
+      theme: 'dark',
+      keepSessionCookies: true,
+      autoStartMailAndChats: true,
+    };
+
+    const put1 = await fetch(`${started.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({ workspace: baseWorkspace }),
+    });
+    assert.equal(put1.status, 200);
+    const put1Json = (await put1.json()) as { updatedAt: string };
+    assert.ok(put1Json.updatedAt);
+
+    // Stale baseUpdatedAt must return 409 with current server workspace
+    const putConflict = await fetch(`${started.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: started.baseUrl },
+      body: JSON.stringify({ workspace: baseWorkspace, baseUpdatedAt: '2020-01-01T00:00:00.000Z' }),
+    });
+    assert.equal(putConflict.status, 409);
+    const conflictJson = (await putConflict.json()) as {
+      error: string;
+      workspace: { stacks?: Array<{ badgeTag?: string }>; autoStartMailAndChats?: boolean };
+    };
+    assert.equal(conflictJson.workspace.stacks?.[0]?.badgeTag, 'CLI');
+    assert.equal(conflictJson.workspace.autoStartMailAndChats, true);
+  });
+
+  it('enforces Cloudflare audit fixes: cookie crash guard, __Host- HTTPS requirement, lock idempotency, share inode binding, dot-folder block, admin-only workspace & token revocation, malformed multipart, and Docker/CI hardening', async () => {
+    const started = await startTestGateway({
+      authMode: 'hybrid',
+      trustedProxies: ['127.0.0.1/32'],
+      trustCfConnectingIp: true,
+    });
+    gw = started.gw;
+    dir = started.dir;
+
+    // 1. Express cookie-parser JSON cookie (`j:1`) MUST NOT crash with TypeError
+    const jsonCookieRes = await fetch(`${started.baseUrl}/api/auth/status`, {
+      headers: { Cookie: 'tabby_session=j:1' },
+    });
+    assert.equal(jsonCookieRes.status, 200);
+    const jsonCookieFiles = await fetch(`${started.baseUrl}/api/files`, {
+      headers: { Cookie: 'tabby_session=j:1' },
+    });
+    assert.equal(jsonCookieFiles.status, 401);
+
+    // 2. Setup admin locally (plain HTTP), then verify non-__Host- cookie is rejected on HTTPS proxied requests
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', pin: '4321' }),
+    });
+    assert.equal(setupRes.status, 200);
+    const plainCookie = extractCookie(setupRes);
+    assert.ok(plainCookie.startsWith('tabby_session='));
+
+    const cfHttpsHeaders = {
+      'CF-Connecting-IP': '198.51.100.10',
+      'CF-Visitor': '{"scheme":"https"}',
+      'X-Forwarded-Proto': 'https',
+    };
+    const downgradedCookieOnHttps = await fetch(`${started.baseUrl}/api/files`, {
+      headers: { Cookie: plainCookie, ...cfHttpsHeaders },
+    });
+    assert.equal(downgradedCookieOnHttps.status, 401, 'Plain tabby_session cookie must be rejected over HTTPS');
+
+    // 3. Create a non-admin member user; verify member CANNOT PUT /api/workspace (403)
+    const addUserRes = await fetch(`${started.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: plainCookie, Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'member1', password: 'MemberPassword123!', role: 'user' }),
+    });
+    assert.equal(addUserRes.status, 201);
+    const createdMember = (await addUserRes.json()) as { user: { id: string } };
+
+    const memberLogin = await fetch(`${started.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'member1', password: 'MemberPassword123!' }),
+    });
+    assert.equal(memberLogin.status, 200);
+    const memberCookie = extractCookie(memberLogin);
+
+    const memberWsPut = await fetch(`${started.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: memberCookie, Origin: started.baseUrl },
+      body: JSON.stringify({ workspace: { version: 1, workspaces: [], services: [] } }),
+    });
+    assert.equal(memberWsPut.status, 403, 'Non-admin user must be denied PUT /api/workspace');
+
+    // 4. Sync token listing & selective revocation by admin
+    const pairRes = await fetch(`${started.baseUrl}/api/workspace/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!', deviceName: 'Laptop-1' }),
+    });
+    assert.equal(pairRes.status, 200);
+    const pairJson = (await pairRes.json()) as { token: string };
+
+    const listTokensRes = await fetch(`${started.baseUrl}/api/workspace/tokens`, {
+      headers: { Cookie: plainCookie },
+    });
+    assert.equal(listTokensRes.status, 200);
+    const listTokensJson = (await listTokensRes.json()) as { tokens: Array<{ id: string; deviceName: string }> };
+    assert.equal(listTokensJson.tokens.length, 1);
+    assert.equal(listTokensJson.tokens[0].deviceName, 'Laptop-1');
+
+    const delTokenRes = await fetch(`${started.baseUrl}/api/workspace/tokens/${listTokensJson.tokens[0].id}`, {
+      method: 'DELETE',
+      headers: { Cookie: plainCookie, Origin: started.baseUrl },
+    });
+    assert.equal(delTokenRes.status, 200);
+    const afterTokenRevoke = await fetch(`${started.baseUrl}/api/workspace`, {
+      headers: { Authorization: `Bearer ${pairJson.token}` },
+    });
+    assert.equal(afterTokenRevoke.status, 401, 'Revoked sync token must be rejected immediately');
+
+    // 5. Dot-prefixed folder upload & malformed multipart boundary rejection
+    const dotForm = new FormData();
+    dotForm.append('files', new Blob(['secret'], { type: 'text/plain' }), 'a.txt');
+    const dotFolderRes = await fetch(`${started.baseUrl}/api/files/upload?folder=.tabby-staging`, {
+      method: 'POST',
+      headers: { Cookie: plainCookie, Origin: started.baseUrl },
+      body: dotForm,
+    });
+    assert.equal(dotFolderRes.status, 400, 'Dot-prefixed upload folders must be rejected');
+
+    const badBoundaryRes = await fetch(`${started.baseUrl}/api/files/upload?folder=Uploads`, {
+      method: 'POST',
+      headers: {
+        Cookie: plainCookie,
+        Origin: started.baseUrl,
+        'Content-Type': `multipart/form-data; boundary=${'x'.repeat(120)}`,
+      },
+      body: '--xxx--',
+    });
+    assert.equal(badBoundaryRes.status, 400, 'Oversized RFC 2046 multipart boundary must return 400');
+
+    // 6. Share inode binding: replacing a shared file with a different inode invalidates the share; disabling creator revokes their shares
+    const upForm = new FormData();
+    upForm.append('files', new Blob(['original-shared-content'], { type: 'text/plain' }), 'bind-test.txt');
+    const upRes = await fetch(`${started.baseUrl}/api/files/upload?folder=Uploads`, {
+      method: 'POST',
+      headers: { Cookie: memberCookie, Origin: started.baseUrl },
+      body: upForm,
+    });
+    assert.equal(upRes.status, 201);
+    const { files: uploaded } = (await upRes.json()) as { files: Array<{ path: string }> };
+
+    const memberShareRes = await fetch(`${started.baseUrl}/api/shares`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: memberCookie, Origin: started.baseUrl },
+      body: JSON.stringify({ filePath: uploaded[0].path }),
+    });
+    assert.equal(memberShareRes.status, 201);
+    const { share: memberShare } = (await memberShareRes.json()) as { share: { token: string } };
+
+    // Swap file with a brand-new inode at the exact same path -> share must refuse to serve the rebound file!
+    const absSharedPath = path.join(dir, 'shared-files', uploaded[0].path);
+    const tempSwap = `${absSharedPath}.swap`;
+    fs.writeFileSync(tempSwap, 'attacker-replacement-payload');
+    fs.renameSync(tempSwap, absSharedPath);
+
+    const reboundDl = await fetch(`${started.baseUrl}/api/public/share/${memberShare.token}/download`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(reboundDl.status, 404, 'Rebound inode at shared path must invalidate the share (404)');
+
+    // Create another share as member1, then disable member1 -> share must be revoked!
+    const memberShare2Res = await fetch(`${started.baseUrl}/api/shares`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: memberCookie, Origin: started.baseUrl },
+      body: JSON.stringify({ filePath: uploaded[0].path }),
+    });
+    assert.equal(memberShare2Res.status, 201);
+    const { share: memberShare2 } = (await memberShare2Res.json()) as { share: { token: string } };
+    assert.equal((await fetch(`${started.baseUrl}/api/public/share/${memberShare2.token}`)).status, 200);
+
+    const disableRes = await fetch(`${started.baseUrl}/api/users/${createdMember.user.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: plainCookie, Origin: started.baseUrl },
+      body: JSON.stringify({ disabled: true }),
+    });
+    assert.equal(disableRes.status, 200);
+    assert.equal(
+      (await fetch(`${started.baseUrl}/api/public/share/${memberShare2.token}`)).status,
+      404,
+      'Disabling a user must revoke shares they created'
+    );
+
+    // 7. POST /api/auth/lock idempotency: repeated lock MUST NOT reset failedUnlockAttempts counter!
+    assert.equal(
+      (await fetch(`${started.baseUrl}/api/auth/lock`, { method: 'POST', headers: { Cookie: plainCookie, Origin: started.baseUrl } }))
+        .status,
+      200
+    );
+    for (let i = 0; i < 3; i += 1) {
+      const r = await fetch(`${started.baseUrl}/api/auth/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: plainCookie, Origin: started.baseUrl },
+        body: JSON.stringify({ secret: '0000' }),
+      });
+      assert.equal(r.status, 401);
+    }
+    // Re-calling /api/auth/lock must NOT reset the 3 failed attempts!
+    assert.equal(
+      (await fetch(`${started.baseUrl}/api/auth/lock`, { method: 'POST', headers: { Cookie: plainCookie, Origin: started.baseUrl } }))
+        .status,
+      200
+    );
+    for (let i = 0; i < 2; i += 1) {
+      const r = await fetch(`${started.baseUrl}/api/auth/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: plainCookie, Origin: started.baseUrl },
+        body: JSON.stringify({ secret: '0000' }),
+      });
+      assert.equal(r.status, 401);
+    }
+    // 5 total failures -> even the right PIN must fail because the session is revoked!
+    const revokedAfterRelock = await fetch(`${started.baseUrl}/api/auth/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: plainCookie, Origin: started.baseUrl },
+      body: JSON.stringify({ secret: '4321' }),
+    });
+    assert.equal(revokedAfterRelock.status, 401, 'Re-locking a locked session must never reset failed unlock attempts');
+
+    // 8. Static Docker, Unraid & CI supply-chain hardening guards
+    const repoRoot = path.resolve(process.cwd(), '..', '..');
+    const xvfbSh = fs.readFileSync(path.join(repoRoot, 'docker', 'start-xvfb.sh'), 'utf8');
+    assert.ok(xvfbSh.includes('-auth'), 'start-xvfb.sh must use Xauthority -auth');
+    assert.ok(!xvfbSh.includes(' -ac'), 'start-xvfb.sh must not disable X11 access control with -ac');
+
+    const pulsePa = fs.readFileSync(path.join(repoRoot, 'docker', 'pulse-default.pa'), 'utf8');
+    assert.ok(!pulsePa.includes('auth-anonymous=1'), 'pulse-default.pa must not enable auth-anonymous=1');
+
+    const selkiesSh = fs.readFileSync(path.join(repoRoot, 'docker', 'start-selkies.sh'), 'utf8');
+    assert.ok(selkiesSh.includes('--enable-basic-auth=true'), 'start-selkies.sh must enforce per-boot basic auth');
+
+    const unraidCompose = fs.readFileSync(path.join(repoRoot, 'docker-compose.unraid.yml'), 'utf8');
+    assert.ok(!unraidCompose.includes('watchtower.enable=true'), 'docker-compose.unraid.yml must not enable auto Watchtower updates');
+    assert.ok(unraidCompose.includes('TABBY_TRUST_PROXY=false'), 'docker-compose.unraid.yml must default TABBY_TRUST_PROXY=false');
+
+    for (const wf of ['build-windows.yml', 'publish-docker.yml']) {
+      const content = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', wf), 'utf8');
+      const usesMatches = [...content.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
+      assert.ok(usesMatches.length > 0);
+      for (const ref of usesMatches) {
+        assert.match(ref, /@[0-9a-f]{40}$/, `Workflow ${wf} action ${ref} must be pinned to a 40-char commit SHA`);
+      }
+    }
+  });
 });

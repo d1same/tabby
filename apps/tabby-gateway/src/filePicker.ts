@@ -4,6 +4,7 @@ export interface FilePickerOpenEvent {
   requestId: string;
   serviceId: string;
   serviceName: string;
+  origin?: string;
   multiple: boolean;
   accept: string;
 }
@@ -23,7 +24,8 @@ export interface DownloadReadyEvent {
 export type FilePickerHubEvent =
   | { type: 'file-picker'; data: FilePickerOpenEvent }
   | { type: 'file-picker-closed'; data: { requestId: string } }
-  | { type: 'download-ready'; data: DownloadReadyEvent };
+  | { type: 'download-ready'; data: DownloadReadyEvent }
+  | { type: 'clipboard-cleared'; data: { clearedAt: number } };
 
 interface PendingPicker {
   event: FilePickerOpenEvent;
@@ -61,6 +63,7 @@ export class FilePickerHub {
   requestFiles(input: {
     serviceId?: string;
     serviceName?: string;
+    origin?: string;
     multiple?: boolean;
     accept?: string;
     timeoutMs?: number;
@@ -79,10 +82,12 @@ export class FilePickerHub {
     }
 
     const requestId = crypto.randomBytes(16).toString('hex');
+    const cleanOrigin = typeof input.origin === 'string' ? input.origin.trim().slice(0, 200) : '';
     const event: FilePickerOpenEvent = {
       requestId,
       serviceId: String(input.serviceId || '').slice(0, 80),
       serviceName: String(input.serviceName || 'Tabby').slice(0, 80),
+      ...(cleanOrigin ? { origin: cleanOrigin } : {}),
       multiple: Boolean(input.multiple),
       accept: String(input.accept || '').slice(0, 300),
     };
@@ -135,6 +140,10 @@ export class FilePickerHub {
 
   emitDownloadReady(evt: DownloadReadyEvent): void {
     this.broadcast({ type: 'download-ready', data: evt });
+  }
+
+  emitClipboardCleared(): void {
+    this.broadcast({ type: 'clipboard-cleared', data: { clearedAt: Date.now() } });
   }
 
   closeAll(): void {

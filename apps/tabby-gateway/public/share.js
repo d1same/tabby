@@ -42,16 +42,11 @@
     errEl.classList.add('hidden');
     const password = document.getElementById('dl-password').value;
 
-    if (!shareMeta?.hasPassword) {
-      window.location.href = '/api/public/share/' + encodeURIComponent(token) + '/download';
-      return;
-    }
-
     try {
       const res = await fetch('/api/public/share/' + encodeURIComponent(token) + '/download', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify(shareMeta?.hasPassword ? { password } : {}),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -61,7 +56,7 @@
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = shareMeta.fileName;
+      a.download = shareMeta?.fileName || 'download';
       a.style.display = 'none';
       document.body.appendChild(a);
       a.click();

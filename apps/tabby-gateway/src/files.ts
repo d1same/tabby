@@ -1,18 +1,28 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import mime from 'mime-types';
 import type { VaultFileItem } from '@tabby/shared';
 
+export interface VaultFileStat {
+  dev: number;
+  ino: number;
+  size: number;
+}
+
 export class FileVaultManager extends EventEmitter {
   private readonly watchers: fs.FSWatcher[] = [];
   private debounceTimer: NodeJS.Timeout | null = null;
   private readonly realRootDir: string;
+  private readonly stagingDir: string;
 
   constructor(public readonly rootDir: string) {
     super();
     this.ensureDefaultFolders();
     this.realRootDir = fs.realpathSync(this.rootDir);
+    this.stagingDir = path.join(this.realRootDir, '.tabby-staging');
+    this.ensureStagingDir();
     this.startWatching();
   }
 
@@ -20,6 +30,15 @@ export class FileVaultManager extends EventEmitter {
     fs.mkdirSync(this.rootDir, { recursive: true });
     fs.mkdirSync(path.join(this.rootDir, 'Uploads'), { recursive: true });
     fs.mkdirSync(path.join(this.rootDir, 'Downloads'), { recursive: true });
+  }
+
+  private ensureStagingDir(): void {
+    fs.mkdirSync(this.stagingDir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(this.stagingDir, 0o700);
+    } catch {
+      // ignore chmod failure on non-POSIX mounts
+    }
   }
 
   private startWatching(): void {
@@ -66,12 +85,19 @@ export class FileVaultManager extends EventEmitter {
   }
 
   public resolveSafePath(relativePath: string): string {
-    if (relativePath.includes('\0')) {
+    if (typeof relativePath !== 'string' || relativePath.includes('\0')) {
       throw new Error('Invalid path');
     }
     const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const segments = normalized.split('/').filter(Boolean);
+    // Block hidden dotfiles/dot-directories (including .tabby-staging, .git, and ..)
+    for (const seg of segments) {
+      if (seg.startsWith('.')) {
+        throw new Error('Hidden or dot-prefixed paths are not permitted inside File Vault');
+      }
+    }
     const rootResolved = path.resolve(this.rootDir);
-    const target = path.resolve(rootResolved, normalized);
+    const target = path.resolve(rootResolved, segments.join('/'));
     if (target !== rootResolved && !target.startsWith(rootResolved + path.sep)) {
       throw new Error('Path traversal blocked');
     }
@@ -97,11 +123,80 @@ export class FileVaultManager extends EventEmitter {
 
   public sanitizeFilename(rawName: string): string {
     const base = path.basename(rawName || 'file');
+    // Trim whitespace BEFORE stripping leading dots so " .hidden" cannot smuggle a dotfile
     const cleaned = base
       .replace(/[\x00-\x1f<>:"/\\|?*]/g, '_')
+      .trim()
       .replace(/^\.+/, '')
       .trim();
     return cleaned.length > 0 ? cleaned.slice(0, 180) : `file-${Date.now()}`;
+  }
+
+  public createStagedUploadPath(): string {
+    this.ensureStagingDir();
+    for (let attempt = 0; attempt < 32; attempt += 1) {
+      const candidate = path.join(this.stagingDir, `upload-${Date.now()}-${crypto.randomBytes(8).toString('hex')}.part`);
+      try {
+        const fd = fs.openSync(candidate, 'wx', 0o600);
+        fs.closeSync(fd);
+        return candidate;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') continue;
+        throw err;
+      }
+    }
+    throw new Error('Could not allocate staging upload file');
+  }
+
+  public commitStagedFile(
+    stagedPath: string,
+    folder: string,
+    rawFileName: string
+  ): { absPath: string; relPath: string; fileName: string } {
+    const safeFolder = folder.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') || 'Uploads';
+    const folderAbs = this.resolveSafePath(safeFolder);
+    fs.mkdirSync(folderAbs, { recursive: true });
+
+    const cleanName = this.sanitizeFilename(rawFileName);
+    const ext = path.extname(cleanName);
+    const stem = ext ? cleanName.slice(0, -ext.length) : cleanName;
+
+    let candidate = cleanName;
+    let counter = 1;
+    // Atomically link the completed staged file into place so partial uploads are never visible in File Vault
+    for (let attempt = 0; attempt < 10_000; attempt += 1) {
+      const absPath = path.join(folderAbs, candidate);
+      try {
+        fs.linkSync(stagedPath, absPath);
+        try {
+          fs.chmodSync(absPath, 0o644);
+        } catch {
+          // ignore chmod on non-POSIX mounts
+        }
+        try {
+          fs.unlinkSync(stagedPath);
+        } catch {
+          // ignore staging cleanup failure
+        }
+        const relPath = path.relative(this.rootDir, absPath).replace(/\\/g, '/');
+        return { absPath, relPath, fileName: candidate };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EEXIST') {
+          candidate = `${stem} (${counter})${ext}`;
+          counter += 1;
+          continue;
+        }
+        if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP') {
+          // Filesystems without hardlinks: reserve with O_EXCL then replace atomically
+          const allocated = this.allocateUniqueFilePath(safeFolder, rawFileName);
+          fs.renameSync(stagedPath, allocated.absPath);
+          return allocated;
+        }
+        throw err;
+      }
+    }
+    throw new Error('Could not allocate unique upload filename');
   }
 
   public allocateUniqueFilePath(
@@ -191,7 +286,7 @@ export class FileVaultManager extends EventEmitter {
     return results;
   }
 
-  public getFileInfo(relativePath: string): { absPath: string; item: VaultFileItem } | null {
+  public getFileInfo(relativePath: string): { absPath: string; item: VaultFileItem; stat: VaultFileStat } | null {
     const absPath = this.resolveSafePath(relativePath);
     if (!fs.existsSync(absPath)) return null;
     const stat = fs.lstatSync(absPath);
@@ -202,6 +297,11 @@ export class FileVaultManager extends EventEmitter {
     const name = path.basename(absPath);
     return {
       absPath,
+      stat: {
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size,
+      },
       item: {
         path: rel,
         name,

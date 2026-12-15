@@ -23,5 +23,13 @@ const shutdown = async () => {
   process.exit(0);
 };
 
+process.on('unhandledRejection', (reason) => {
+  console.error('[tabby-gateway] Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[tabby-gateway] Uncaught exception:', err);
+});
+
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

@@ -2,12 +2,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ShareLinkRecord } from '@tabby/shared';
-import { hashSecret, verifySecret, MAX_PASSWORD_LENGTH } from './auth.js';
+import { hashSecretAsync, verifySecretAsync, MAX_PASSWORD_LENGTH } from './auth.js';
+import type { VaultFileStat } from './files.js';
 
-interface StoredShare {
+export const MIN_SHARE_PASSWORD_LENGTH = 6;
+
+export interface StoredShare {
   token: string;
   filePath: string;
   fileName: string;
+  createdByUserId?: string | null;
+  fileDev?: number;
+  fileIno?: number;
   createdAt: string;
   expiresAt: string | null;
   maxDownloads: number | null;
@@ -40,8 +46,29 @@ export class ShareManager {
   private save(): void {
     const list = Array.from(this.shares.values());
     const tmp = `${this.storeFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(list, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, this.storeFile);
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(tmp, 'w', 0o600);
+      fs.writeFileSync(fd, JSON.stringify(list, null, 2), 'utf8');
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      fs.renameSync(tmp, this.storeFile);
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   }
 
   private pruneExpired(): void {
@@ -72,18 +99,35 @@ export class ShareManager {
     };
   }
 
-  public createShare(
+  public isMatchingFile(share: StoredShare, currentStat: VaultFileStat | null): boolean {
+    if (!currentStat) return false;
+    if (typeof share.fileIno === 'number' && currentStat.ino !== share.fileIno) {
+      return false;
+    }
+    if (typeof share.fileDev === 'number' && currentStat.dev !== share.fileDev) {
+      return false;
+    }
+    return true;
+  }
+
+  public async createShare(
     options: {
       filePath: string;
       fileName: string;
+      createdByUserId?: string | null;
+      fileStat?: VaultFileStat;
+      verifyStillValid?: () => boolean;
       expiresInMinutes?: number | null;
       maxDownloads?: number | null;
       password?: string;
     },
     baseUrl: string
-  ): ShareLinkRecord {
+  ): Promise<ShareLinkRecord> {
     this.pruneExpired();
     const trimmedPassword = typeof options.password === 'string' ? options.password.trim() : '';
+    if (trimmedPassword.length > 0 && trimmedPassword.length < MIN_SHARE_PASSWORD_LENGTH) {
+      throw new Error(`Share password must be at least ${MIN_SHARE_PASSWORD_LENGTH} characters`);
+    }
     if (trimmedPassword.length > MAX_PASSWORD_LENGTH) {
       throw new Error(`Share password must be at most ${MAX_PASSWORD_LENGTH} characters`);
     }
@@ -97,15 +141,24 @@ export class ShareManager {
     const maxDownloads =
       options.maxDownloads && options.maxDownloads > 0 ? Math.floor(options.maxDownloads) : null;
 
+    const passwordHash = trimmedPassword ? await hashSecretAsync(trimmedPassword) : null;
+
+    // Re-check file identity & caller validity after async scrypt hashing
+    if (options.verifyStillValid && !options.verifyStillValid()) {
+      throw new Error('File or caller session changed while creating share link');
+    }
+
     const record: StoredShare = {
       token,
       filePath: options.filePath,
       fileName: options.fileName,
+      createdByUserId: options.createdByUserId ?? null,
+      ...(options.fileStat ? { fileDev: options.fileStat.dev, fileIno: options.fileStat.ino } : {}),
       createdAt: now.toISOString(),
       expiresAt,
       maxDownloads,
       downloadCount: 0,
-      passwordHash: trimmedPassword ? hashSecret(trimmedPassword) : null,
+      passwordHash,
     };
 
     this.shares.set(token, record);
@@ -125,12 +178,43 @@ export class ShareManager {
     return this.shares.get(token) ?? null;
   }
 
-  public verifyPassword(share: StoredShare, password?: string): boolean {
+  public async verifyPassword(share: StoredShare, password?: string): Promise<boolean> {
     if (!share.passwordHash) return true;
     if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
       return false;
     }
-    return verifySecret(password, share.passwordHash);
+    return verifySecretAsync(password, share.passwordHash);
+  }
+
+  /**
+   * Atomically validates share expiry, remaining download quota, and pinned file inode right before streaming.
+   * Eliminates concurrent maxDownloads TOCTOU races and prevents path-rebound file exposure.
+   */
+  public tryConsumeDownload(token: string, currentStat: VaultFileStat | null): boolean {
+    const share = this.shares.get(token);
+    if (!share) return false;
+    const now = Date.now();
+    if (share.expiresAt && Date.parse(share.expiresAt) <= now) {
+      this.shares.delete(token);
+      this.save();
+      return false;
+    }
+    if (!this.isMatchingFile(share, currentStat)) {
+      this.shares.delete(token);
+      this.save();
+      return false;
+    }
+    if (share.maxDownloads !== null && share.downloadCount >= share.maxDownloads) {
+      this.shares.delete(token);
+      this.save();
+      return false;
+    }
+    share.downloadCount += 1;
+    if (share.maxDownloads !== null && share.downloadCount >= share.maxDownloads) {
+      this.shares.delete(token);
+    }
+    this.save();
+    return true;
   }
 
   public recordDownload(token: string): void {
@@ -153,6 +237,18 @@ export class ShareManager {
     let changed = false;
     for (const [token, share] of this.shares.entries()) {
       if (share.filePath === filePath) {
+        this.shares.delete(token);
+        changed = true;
+      }
+    }
+    if (changed) this.save();
+  }
+
+  public revokeForUser(userId: string): void {
+    if (!userId) return;
+    let changed = false;
+    for (const [token, share] of this.shares.entries()) {
+      if (share.createdByUserId === userId) {
         this.shares.delete(token);
         changed = true;
       }

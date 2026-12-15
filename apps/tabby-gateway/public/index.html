@@ -44,6 +44,10 @@
             <label for="setup-confirm">Confirm Password</label>
             <input id="setup-confirm" type="password" autocomplete="new-password" required minlength="10" maxlength="256" placeholder="Re-enter password" />
           </div>
+          <div id="setup-token-field" class="field hidden">
+            <label for="setup-token">Setup Token (from container logs / .setup-token)</label>
+            <input id="setup-token" type="password" autocomplete="off" maxlength="128" placeholder="Paste first-run setup token" />
+          </div>
           <div class="field">
             <label for="setup-pin">Quick-Lock PIN (optional, 4+ chars)</label>
             <input id="setup-pin" type="password" inputmode="numeric" maxlength="64" placeholder="Optional fast unlock PIN" />
@@ -171,7 +175,7 @@
         </label>
 
         <label class="alerts-check vault-auto-dl">
-          <input id="auto-download-toggle" type="checkbox" checked />
+          <input id="auto-download-toggle" type="checkbox" />
           Auto-save remote downloads straight to this computer
         </label>
 
@@ -319,7 +323,7 @@
         <div class="alerts-controls">
           <button id="enable-os-notif-btn" class="btn btn-primary btn-sm">Enable Windows Notifications</button>
           <label class="alerts-check">
-            <input id="auto-copy-mfa-toggle" type="checkbox" checked />
+            <input id="auto-copy-mfa-toggle" type="checkbox" />
             Auto-copy incoming MFA / 2FA codes to clipboard
           </label>
           <button id="clear-alerts-btn" class="btn btn-ghost btn-sm">Clear</button>

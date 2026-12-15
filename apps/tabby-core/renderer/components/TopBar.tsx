@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { ServiceInstance, ServiceRuntimeStatus } from '@tabby/shared';
+import type { CompanionViewStatus, ServiceInstance, ServiceRuntimeStatus } from '@tabby/shared';
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -14,6 +14,8 @@ import {
 interface Props {
   service: ServiceInstance | null;
   runtime?: ServiceRuntimeStatus;
+  companion?: CompanionViewStatus;
+  partitionPeerCount?: number;
   onAction: (action: string, payload?: unknown) => void;
   onEditService: () => void;
   onOpenVault: () => void;
@@ -43,8 +45,6 @@ function detectSuiteKind(service: ServiceInstance): 'm365' | 'm365-admin' | 'goo
       host.endsWith('.microsoft365.com') ||
       host === 'cloud.microsoft' ||
       host.endsWith('.cloud.microsoft') ||
-      host === 'sharepoint.com' ||
-      host.endsWith('.sharepoint.com') ||
       host === 'teams.microsoft.com' ||
       host === 'outlook.live.com' ||
       service.presetId === 'microsoft-365'
@@ -69,8 +69,17 @@ function detectSuiteKind(service: ServiceInstance): 'm365' | 'm365-admin' | 'goo
   }
 }
 
-export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditService, onOpenVault }) => {
-  const [urlValue, setUrlValue] = useState(service?.url ?? '');
+export const TopBar: React.FC<Props> = ({
+  service,
+  runtime,
+  companion,
+  partitionPeerCount = 1,
+  onAction,
+  onEditService,
+  onOpenVault,
+}) => {
+  const activeUrl = companion?.active && companion?.open && companion.url ? companion.url : runtime?.currentUrl || service?.url || '';
+  const [urlValue, setUrlValue] = useState(activeUrl);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const lastServiceIdRef = useRef<string | undefined>(service?.id);
 
@@ -81,8 +90,8 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
     if (!switchedService && inputRef.current && document.activeElement === inputRef.current) {
       return;
     }
-    setUrlValue(runtime?.currentUrl || service?.url || '');
-  }, [service?.id, service?.url, runtime?.currentUrl]);
+    setUrlValue(activeUrl);
+  }, [service?.id, activeUrl]);
 
   if (!service) {
     return (
@@ -94,9 +103,12 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
     );
   }
 
+  const isSharedPartition = partitionPeerCount > 1 || service.sessionPartition.startsWith('persist:group-');
   const sessionLabel = service.sessionPartition.startsWith('persist:group-')
     ? `Shared: ${service.sessionPartition.replace('persist:group-', '')}`
-    : 'Isolated Session';
+    : isSharedPartition
+      ? `Shared (${partitionPeerCount} apps)`
+      : 'Isolated Session';
   const suiteKind = detectSuiteKind(service);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -112,7 +124,7 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
       <div className="nav-group">
         <button
           className="icon-btn"
-          disabled={!runtime?.canGoBack}
+          disabled={companion?.active ? !companion.canGoBack : !runtime?.canGoBack}
           onClick={() => onAction('back')}
           title="Back"
         >
@@ -120,14 +132,14 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
         </button>
         <button
           className="icon-btn"
-          disabled={!runtime?.canGoForward}
+          disabled={companion?.active ? !companion.canGoForward : !runtime?.canGoForward}
           onClick={() => onAction('forward')}
           title="Forward"
         >
           <ArrowRightIcon size={16} />
         </button>
         <button className="icon-btn" onClick={() => onAction('reload')} title="Reload">
-          <RefreshIcon size={15} className={runtime?.loading ? 'spin' : undefined} />
+          <RefreshIcon size={15} className={(companion?.active ? companion.loading : runtime?.loading) ? 'spin' : undefined} />
         </button>
         <button className="icon-btn" onClick={() => onAction('home')} title="Return to app home URL">
           <HomeIcon size={15} />
@@ -140,6 +152,13 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
           className="url-input"
           value={urlValue}
           onChange={(e) => setUrlValue(e.target.value)}
+          onBlur={() => setUrlValue(activeUrl)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setUrlValue(activeUrl);
+              inputRef.current?.blur();
+            }
+          }}
           aria-label="Current URL"
         />
         <span className="session-pill" title="Services in the same shared group stay logged in together">

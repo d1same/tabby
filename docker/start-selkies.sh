@@ -73,12 +73,27 @@ if [ -n "${TABBY_STUN_HOST:-}" ]; then
   EXTRA_ARGS+=("--stun-host=${TABBY_STUN_HOST}")
 fi
 
+export XAUTHORITY="${XAUTHORITY:-/tmp/runtime-tabby/Xauthority}"
+
 if [ -n "${TABBY_TURN_HOST:-}" ]; then
   EXTRA_ARGS+=("--turn-host=${TABBY_TURN_HOST}" "--turn-port=${TABBY_TURN_PORT:-443}")
+  # Pass TURN credentials via environment variables so they never appear in /proc/<pid>/cmdline
   if [ -n "${TABBY_TURN_SHARED_SECRET:-}" ]; then
-    EXTRA_ARGS+=("--turn-shared-secret=${TABBY_TURN_SHARED_SECRET}")
+    export SELKIES_TURN_SHARED_SECRET="${TABBY_TURN_SHARED_SECRET}"
   elif [ -n "${TABBY_TURN_USERNAME:-}" ]; then
-    EXTRA_ARGS+=("--turn-username=${TABBY_TURN_USERNAME}" "--turn-password=${TABBY_TURN_PASSWORD:-}")
+    export SELKIES_TURN_USERNAME="${TABBY_TURN_USERNAME}"
+    export SELKIES_TURN_PASSWORD="${TABBY_TURN_PASSWORD:-}"
+  fi
+fi
+
+# Require per-boot Basic Auth on internal loopback Selkies so renderer/SSRF cannot connect directly to 127.0.0.1:8081
+SELKIES_AUTH_FLAG="--enable-basic-auth=false"
+if [ -r /tmp/runtime-tabby/.selkies-token ]; then
+  SELKIES_TOKEN="$(cat /tmp/runtime-tabby/.selkies-token)"
+  if [ -n "${SELKIES_TOKEN}" ]; then
+    export SELKIES_BASIC_AUTH_PASSWORD="${SELKIES_TOKEN}"
+    SELKIES_AUTH_FLAG="--enable-basic-auth=true"
+    EXTRA_ARGS+=("--basic-auth-user=tabby")
   fi
 fi
 
@@ -89,7 +104,7 @@ exec /usr/bin/selkies \
   --addr=127.0.0.1 \
   --port="${TABBY_SELKIES_PORT:-8081}" \
   --subfolder=/stream \
-  --enable-basic-auth=false \
+  "${SELKIES_AUTH_FLAG}" \
   --enable-https=false \
   --encoder="${ENCODER}" \
   --video-fullcolor="${FULLCOLOR}" \

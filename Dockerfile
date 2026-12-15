@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     supervisor \
     dbus-x11 \
     xclip \
+    xauth \
     x11-xserver-utils \
     curl \
     ca-certificates \
@@ -62,7 +63,7 @@ RUN groupadd -f render && \
     useradd -m -s /bin/bash -u 1001 -G video,render tabby && \
     mkdir -p /app /data /tmp/.X11-unix /tmp/pulse /tmp/runtime-tabby && \
     chmod 1777 /tmp/.X11-unix && \
-    chmod 700 /tmp/runtime-tabby && \
+    chmod 700 /tmp/pulse /tmp/runtime-tabby && \
     chown -R tabby:tabby /app /data /tmp/pulse /tmp/runtime-tabby
 
 WORKDIR /app
@@ -88,8 +89,9 @@ COPY docker ./docker
 
 RUN npm run build:docker && \
     mkdir -p /data/profiles /data/config /data/shared-files/Uploads /data/shared-files/Downloads && \
-    chmod +x /app/docker/entrypoint.sh /app/docker/start-selkies.sh /app/docker/start-tabby-core.sh && \
-    chown -R tabby:tabby /app /data
+    chmod +x /app/docker/entrypoint.sh /app/docker/start-selkies.sh /app/docker/start-tabby-core.sh /app/docker/start-xvfb.sh && \
+    chown -R root:root /app && chmod -R go-w /app && \
+    chown -R tabby:tabby /data
 
 USER tabby
 

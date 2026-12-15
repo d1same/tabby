@@ -5,7 +5,7 @@
   <Registry>https://ghcr.io/d1same/tabby</Registry>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
-  <ExtraParams>--shm-size=2g --security-opt=no-new-privileges:true --label=com.centurylinklabs.watchtower.enable=true</ExtraParams>
+  <ExtraParams>--hostname=tabby --stop-timeout=20 --shm-size=2g --security-opt=no-new-privileges:true</ExtraParams>
   <Project>https://github.com/d1same/tabby</Project>
   <Overview>Tabby is a self-hosted personal workspace hub for WhatsApp, Telegram, Android SMS, Discord, Gmail, Calendar, X, Home Assistant, custom sites, and File Vault sharing behind Pangolin.</Overview>
   <Category>Productivity: Network:Messenger</Category>
@@ -15,9 +15,12 @@
   <Config Name="Browser Profiles (Persistent Logins)" Target="/data/profiles" Default="/mnt/user/appdata/tabby/profiles" Mode="rw" Type="Path" Display="always" Required="true">/mnt/user/appdata/tabby/profiles</Config>
   <Config Name="Workspace &amp; Auth Config" Target="/data/config" Default="/mnt/user/appdata/tabby/config" Mode="rw" Type="Path" Display="always" Required="true">/mnt/user/appdata/tabby/config</Config>
   <Config Name="Shared File Vault" Target="/data/shared-files" Default="/mnt/user/appdata/tabby/shared-files" Mode="rw" Type="Path" Display="always" Required="true">/mnt/user/appdata/tabby/shared-files</Config>
-  <Config Name="Public Pangolin URL" Target="TABBY_PUBLIC_URL" Default="https://tabby.yourdomain.com" Type="Variable" Display="always" Required="false">https://tabby.yourdomain.com</Config>
+  <Config Name="Public URL (Optional HTTPS domain)" Target="TABBY_PUBLIC_URL" Default="" Type="Variable" Display="always" Required="false"></Config>
   <Config Name="Auth Mode" Target="TABBY_AUTH_MODE" Default="hybrid" Type="Variable" Display="always" Required="true">hybrid</Config>
-  <Config Name="Trust Proxy Headers" Target="TABBY_TRUST_PROXY" Default="true" Type="Variable" Display="always" Required="true">true</Config>
+  <Config Name="Trust Proxy Headers (Enable only behind Pangolin/Cloudflare/reverse proxy)" Target="TABBY_TRUST_PROXY" Default="false" Type="Variable" Display="always" Required="true">false</Config>
+  <Config Name="Trusted Proxy IPs/CIDRs (Pin exact proxy IP when Trust Proxy is true)" Target="TABBY_TRUSTED_PROXIES" Default="" Type="Variable" Display="advanced" Required="false"></Config>
+  <Config Name="Trust Cloudflare Headers (Enable only behind Cloudflare Tunnel)" Target="TABBY_TRUST_CF_CONNECTING_IP" Default="false" Type="Variable" Display="advanced" Required="false">false</Config>
+  <Config Name="First-Run Setup Token (Optional)" Target="TABBY_SETUP_TOKEN" Default="" Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
   <Config Name="Timezone" Target="TZ" Default="America/Los_Angeles" Type="Variable" Display="always" Required="true">America/Los_Angeles</Config>
   <Config Name="Max Upload Size (MB)" Target="TABBY_MAX_UPLOAD_MB" Default="1024" Type="Variable" Display="advanced" Required="false">1024</Config>
   <Config Name="Idle Auto-Lock (Minutes)" Target="TABBY_IDLE_LOCK_MINUTES" Default="60" Type="Variable" Display="advanced" Required="false">60</Config>

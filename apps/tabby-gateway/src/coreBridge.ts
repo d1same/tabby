@@ -9,14 +9,19 @@ export interface CoreFocusNotificationEvent {
   notifId?: string;
 }
 
+export interface CoreWorkspaceUpdatedEvent {
+  updatedAt: string;
+}
+
 export type CoreBridgeEvent =
   | { type: 'drop-files'; data: CoreDropFilesEvent }
-  | { type: 'focus-notification'; data: CoreFocusNotificationEvent };
+  | { type: 'focus-notification'; data: CoreFocusNotificationEvent }
+  | { type: 'workspace-updated'; data: CoreWorkspaceUpdatedEvent };
 
 /**
  * Lightweight internal pub/sub hub allowing tabby-gateway to push real-time
  * RDP-like actions (native drag-and-drop file injection, OS notification click
- * routing) to the internal Electron tabby-core process over loopback SSE.
+ * routing, instant workspace sync signals) to the internal Electron tabby-core process over loopback SSE.
  */
 export class CoreBridge {
   private readonly listeners = new Set<(evt: CoreBridgeEvent) => void>();
@@ -52,6 +57,10 @@ export class CoreBridge {
 
   dispatchFocusNotification(payload: CoreFocusNotificationEvent): boolean {
     return this.broadcast({ type: 'focus-notification', data: payload });
+  }
+
+  dispatchWorkspaceUpdated(updatedAt: string): boolean {
+    return this.broadcast({ type: 'workspace-updated', data: { updatedAt } });
   }
 
   closeAll(): void {

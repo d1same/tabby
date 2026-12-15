@@ -232,14 +232,14 @@ describe('Tabby Core — URL, Protocol & Link Routing Policy (dist-electron/secu
       securityPolicy.isSameAppOrOrigin('https://youtu.be/dQw4w9WgXcQ', 'https://web.telegram.org/k/', 'persist:service-telegram'),
       false
     );
-    // Shared Google partition allows Google Workspace docs/usercontent
+    // Shared Google partition allows Google Workspace docs, but excludes untrusted *.googleusercontent.com
     assert.equal(
       securityPolicy.isSameAppOrOrigin('https://docs.google.com/document/d/1', 'https://mail.google.com', 'persist:group-google'),
       true
     );
     assert.equal(
       securityPolicy.isSameAppOrOrigin('https://lh3.googleusercontent.com/img', 'https://mail.google.com', 'persist:group-google'),
-      true
+      false
     );
     // Non-Google partition does not treat Google links as same-app
     assert.equal(
@@ -312,7 +312,8 @@ describe('Tabby Core — URL, Protocol & Link Routing Policy (dist-electron/secu
       false
     );
 
-    // Microsoft 365 / Office 365 stays locked inside the same tenant session across Admin, Exchange, Entra, Security, Purview, Intune, Teams & SharePoint
+    // Microsoft 365 / Office 365 stays locked inside the same tenant session across Admin, Exchange, Entra, Security, Purview, Intune & Teams
+    // (wildcard *.sharepoint.com is excluded so cross-tenant SharePoint links cannot cross tenant boundaries)
     const m365Targets = [
       'https://admin.cloud.microsoft/',
       'https://admin.microsoft.com/Adminportal/Home',
@@ -322,7 +323,6 @@ describe('Tabby Core — URL, Protocol & Link Routing Policy (dist-electron/secu
       'https://purview.microsoft.com/',
       'https://intune.microsoft.com/',
       'https://teams.microsoft.com/',
-      'https://acme.sharepoint.com/sites/eng',
       'https://m365.cloud.microsoft/',
     ];
     for (const target of m365Targets) {
@@ -338,6 +338,7 @@ describe('Tabby Core — URL, Protocol & Link Routing Policy (dist-electron/secu
         `Non-M365 app must NOT treat ${target} as same-app`
       );
     }
+    assert.equal(securityPolicy.isMicrosoft365Url('https://acme.sharepoint.com/sites/eng'), false);
     assert.equal(
       securityPolicy.isSameAppOrOrigin('https://example.com/news', 'https://outlook.office.com/mail/', 'persist:service-m365-acme'),
       false
@@ -561,10 +562,144 @@ describe('Tabby Core — OTP Extraction, Title Badges, Safe Icons & Path Contain
     assert.deepEqual(securityPolicy.extractBadgeFromTitle('(3) WhatsApp'), { count: 3, hasDot: true });
     assert.deepEqual(securityPolicy.extractBadgeFromTitle('(0) WhatsApp'), { count: 0, hasDot: false });
     assert.deepEqual(securityPolicy.extractBadgeFromTitle('(99+) Messages'), { count: 99, hasDot: true });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('(1,234) Gmail'), { count: 1234, hasDot: true });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('Inbox (1,234) - user@gmail.com - Gmail'), {
+      count: 1234,
+      hasDot: true,
+    });
     assert.deepEqual(securityPolicy.extractBadgeFromTitle('Inbox (12) - Gmail'), { count: 12, hasDot: true });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('3 unread messages — Telegram'), { count: 3, hasDot: true });
+    assert.deepEqual(securityPolicy.extractBadgeFromTitle('1 new message'), { count: 1, hasDot: true });
     assert.deepEqual(securityPolicy.extractBadgeFromTitle('• Discord'), { count: 0, hasDot: true });
     assert.deepEqual(securityPolicy.extractBadgeFromTitle('Annual Report (2026) - Docs'), { count: 0, hasDot: false });
     assert.deepEqual(securityPolicy.extractBadgeFromTitle(''), { count: 0, hasDot: false });
+  });
+
+  it('handles Electron 45 cookie insert causes, excludes OIDC nonce cookies & Proton Pass, and preserves Proton Mail + M365', () => {
+    // Electron 45 uses 'inserted' / 'inserted-no-change-overwrite' / 'inserted-no-value-change-overwrite' (+ legacy 'explicit' when !removed)
+    assert.equal(securityPolicy.isCookieInsertCause('inserted'), true);
+    assert.equal(securityPolicy.isCookieInsertCause('inserted-no-change-overwrite'), true);
+    assert.equal(securityPolicy.isCookieInsertCause('inserted-no-value-change-overwrite'), true);
+    assert.equal(securityPolicy.isCookieInsertCause('explicit'), true);
+    assert.equal(securityPolicy.isCookieInsertCause('overwrite'), false);
+    assert.equal(securityPolicy.isCookieInsertCause('expired'), false);
+    assert.equal(securityPolicy.isCookieInsertCause('evicted'), false);
+
+    const protonMailSvc = {
+      id: 'svc-pm',
+      presetId: 'proton-mail',
+      name: 'Proton Mail',
+      url: 'https://mail.proton.me',
+      category: 'mail-calendar',
+      workspaceIds: ['all', 'mail'],
+      accentColor: '#6D4AFF',
+      iconKey: 'proton',
+      sessionPartition: 'persist:service-svc-pm',
+      muted: false,
+      notificationsEnabled: true,
+      pinned: true,
+      zoomFactor: 1,
+      order: 0,
+      createdAt: '',
+    };
+    const protonPassSvc = {
+      ...protonMailSvc,
+      id: 'svc-pp',
+      presetId: 'custom',
+      name: 'Proton Pass',
+      url: 'https://pass.proton.me',
+      category: 'home-tools',
+      sessionPartition: 'persist:service-svc-pp',
+    };
+    assert.equal(securityPolicy.isVaultService(protonMailSvc), false, 'Proton Mail must NOT be treated as a password vault');
+    assert.equal(securityPolicy.isVaultService(protonPassSvc), true, 'pass.proton.me MUST be treated as a password vault');
+
+    // Transient M365/OIDC cookies must NEVER be promoted; real session cookies ARE promoted
+    const m365Svc = {
+      ...protonMailSvc,
+      id: 'svc-m365',
+      presetId: 'microsoft-365',
+      name: 'Client O365',
+      url: 'https://outlook.cloud.microsoft/mail/',
+      sessionPartition: 'persist:service-svc-m365',
+    };
+    assert.equal(securityPolicy.isMicrosoft365Url('https://outlook.cloud.microsoft/mail/'), true);
+    assert.equal(securityPolicy.isGoogleAuthUrl('https://sub.accounts.google.com/v3/signin'), true);
+
+    const transientPlan = securityPolicy.buildPersistedCookieDetails(
+      {
+        name: 'OpenIdConnect.nonce.xyz',
+        value: 'nonce123',
+        domain: 'outlook.cloud.microsoft',
+        path: '/',
+        secure: true,
+        httpOnly: true,
+        sameSite: 'no_restriction',
+        session: true,
+        hostOnly: true,
+      },
+      m365Svc.sessionPartition,
+      [m365Svc]
+    );
+    assert.equal(transientPlan, null, 'Transient OIDC nonce cookies must not be promoted');
+
+    const m365SessionPlan = securityPolicy.buildPersistedCookieDetails(
+      {
+        name: 'ESTSAUTH',
+        value: 'tok123',
+        domain: '.login.microsoftonline.com',
+        path: '/',
+        secure: true,
+        httpOnly: true,
+        sameSite: 'no_restriction',
+        session: true,
+        hostOnly: false,
+      },
+      m365Svc.sessionPartition,
+      [m365Svc]
+    );
+    assert.ok(m365SessionPlan, 'Real M365 auth session cookies must be promoted');
+
+    // Auto-start & OTP auto-copy eligibility
+    const randomSite = {
+      ...protonMailSvc,
+      id: 'svc-blog',
+      presetId: 'custom',
+      name: 'Random Site',
+      url: 'https://example.org',
+      category: 'custom',
+      sessionPartition: 'persist:service-svc-blog',
+    };
+    assert.equal(securityPolicy.isAutoStartService(m365Svc), true);
+    assert.equal(securityPolicy.isAutoStartService({ ...m365Svc, notificationsEnabled: false }), false);
+    assert.equal(securityPolicy.isAutoStartService(protonPassSvc), false);
+    assert.equal(securityPolicy.isAutoStartService(randomSite), false);
+    assert.equal(securityPolicy.isOtpAutoCopyEligible(m365Svc), true);
+    assert.equal(securityPolicy.isOtpAutoCopyEligible(protonPassSvc), false);
+    assert.equal(securityPolicy.isOtpAutoCopyEligible(randomSite), false);
+
+    // Non-destructive workspace union merge preserves locally added accounts + remote accounts & stacks
+    const localWs = {
+      version: 1,
+      workspaces: [{ id: 'all', name: 'All Apps', icon: 'grid', order: 0 }],
+      stacks: [{ id: 'stack-client-o365', name: 'Client O365', iconKey: 'microsoft-365', accentColor: '#F59E0B', badgeTag: 'CLI', order: 1 }],
+      services: [m365Svc],
+      activeWorkspaceId: 'all',
+      activeServiceId: m365Svc.id,
+      sidebarCollapsed: true,
+      showTopBar: false,
+      dndEnabled: false,
+      theme: 'dark',
+    };
+    const remoteWs = {
+      ...localWs,
+      stacks: [{ id: 'stack-personal-mail', name: 'Personal Mail', iconKey: 'mail', accentColor: '#38BDF8', badgeTag: 'PER', order: 0 }],
+      services: [protonMailSvc],
+      activeServiceId: protonMailSvc.id,
+    };
+    const merged = securityPolicy.mergeWorkspaceStates(localWs, remoteWs);
+    assert.equal(merged.services.length, 2, 'Union merge must keep both local and remote accounts');
+    assert.equal(merged.stacks.length, 2, 'Union merge must keep both custom mail stacks');
   });
 
   it('validates sessionPartition format and custom icon URLs strictly', () => {
@@ -572,13 +707,16 @@ describe('Tabby Core — OTP Extraction, Title Badges, Safe Icons & Path Contain
     assert.equal(securityPolicy.isValidSessionPartition('persist:group-google'), true);
     assert.equal(securityPolicy.isValidSessionPartition('persist:group-tenant-acme'), true);
     assert.equal(securityPolicy.isValidSessionPartition('persist:../escape'), false);
+    assert.equal(securityPolicy.isValidSessionPartition('persist:group-a..b'), false);
     assert.equal(securityPolicy.isValidSessionPartition('persist:foo/bar'), false);
     assert.equal(securityPolicy.isValidSessionPartition('temp:service-whatsapp'), false);
     assert.equal(securityPolicy.isValidSessionPartition('persist:'), false);
+    assert.equal(securityPolicy.isValidSessionPartition('persist:.'), false);
+    assert.equal(securityPolicy.isValidSessionPartition('persist:..'), false);
 
     const safeSvgUrl = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>').toString('base64')}`;
     const foreignObjSvgUrl = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body>hi</body></foreignObject></svg>').toString('base64')}`;
-    assert.equal(securityPolicy.isSafeCustomIconUrl('https://example.com/icon.png'), true);
+    assert.equal(securityPolicy.isSafeCustomIconUrl('https://example.com/icon.png'), false, 'Remote HTTP(S) customIconUrl must be rejected (data URLs only)');
     assert.equal(securityPolicy.isSafeCustomIconUrl(safeSvgUrl), true);
     assert.equal(securityPolicy.isSafeCustomIconUrl(foreignObjSvgUrl), false);
     assert.equal(securityPolicy.isSafeCustomIconUrl('javascript:alert(1)'), false);
@@ -732,7 +870,7 @@ describe('Tabby Core — Structural, Binary & Repo Hygiene Guards', () => {
     assert.deepEqual(unguarded, [], `Unguarded ipcMain.handle channels: ${unguarded.join(', ')}`);
   });
 
-  it('packages valid multi-size Windows icon.ico and valid Windows CI release workflow', () => {
+  it('packages valid multi-size Windows icon.ico and hardened CI & Docker runtime config', () => {
     const icoPath = path.join(REPO_ROOT, 'apps/tabby-core/assets/icon.ico');
     const buf = fs.readFileSync(icoPath);
     assert.equal(buf.readUInt16LE(0), 0, 'ICO reserved header must be 0');
@@ -742,8 +880,22 @@ describe('Tabby Core — Structural, Binary & Repo Hygiene Guards', () => {
 
     const winWorkflow = readRepoFile('.github/workflows/build-windows.yml');
     assert.match(winWorkflow, /latest\.yml/);
-    assert.match(winWorkflow, /\$LASTEXITCODE/);
+    assert.match(winWorkflow, /^permissions:\s*\{\}/m, 'Workflow must default to least-privilege empty permissions');
+    assert.match(winWorkflow, /npm ci/, 'Windows workflow must use locked npm ci');
+    assert.match(winWorkflow, /set -euo pipefail/, 'publish-release step must fail fast');
+    assert.doesNotMatch(winWorkflow, /gh release upload[^\n]*--clobber/, 'Release upload must not use --clobber');
     assert.doesNotMatch(winWorkflow, /^\s+"@$/m, 'Indented PowerShell here-string terminator fails in pwsh');
+
+    const dockerfile = readRepoFile('Dockerfile');
+    assert.match(dockerfile, /chown -R root:root \/app/);
+    assert.match(dockerfile, /chmod -R go-w \/app/);
+
+    const supervisordConf = readRepoFile('docker/supervisord.conf');
+    assert.match(supervisordConf, /stopasgroup=false/);
+    assert.match(supervisordConf, /start-xvfb\.sh/);
+
+    const builderYml = readRepoFile('apps/tabby-core/electron-builder.yml');
+    assert.match(builderYml, /deleteAppDataOnUninstall:\s*false/);
   });
 
   it('contains zero tracked secret files or hardcoded private keys/tokens', () => {
@@ -766,5 +918,169 @@ describe('Tabby Core — Structural, Binary & Repo Hygiene Guards', () => {
       secretMatches = '';
     }
     assert.equal(secretMatches, '', `Found sensitive strings in tracked files:\n${secretMatches}`);
+  });
+});
+
+describe('Tabby Core — Cloudflare Security Audit Hardening Guards', () => {
+  it('enforces strict isSameAppOrOrigin boundaries (blocks HTTPS->HTTP downgrade, port mismatch, multi-tenant PSL, googleusercontent, wildcard sharepoint, and LAN port crossing)', () => {
+    // HTTPS -> HTTP downgrade blocked
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('http://mail.google.com', 'https://mail.google.com', 'persist:group-google'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('http://app.slack.com', 'https://app.slack.com', 'persist:service-slack'),
+      false
+    );
+    // Port mismatch blocked
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://example.com:8443/app', 'https://example.com/app', 'persist:service-ex'),
+      false
+    );
+    // LAN IP & .local require exact origin (scheme + host + port)
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('http://192.168.1.50:8080', 'http://192.168.1.50:8123', 'persist:service-ha'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('http://homeassistant.local:9000', 'http://homeassistant.local:8123', 'persist:service-ha'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('http://192.168.1.50:8123/lovelace', 'http://192.168.1.50:8123', 'persist:service-ha'),
+      true
+    );
+    // Untrusted *.googleusercontent.com excluded from Google suite; wildcard *.sharepoint.com excluded from M365 suite
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://evil-user.googleusercontent.com/', 'https://mail.google.com', 'persist:group-google'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://other-tenant.sharepoint.com/', 'https://outlook.office.com/mail/', 'persist:service-m365'),
+      false
+    );
+    // Multi-tenant PaaS / static hosting PSL isolation
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://attacker.github.io/', 'https://victim.github.io/', 'persist:service-gh'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://evil.pages.dev/', 'https://app.pages.dev/', 'persist:service-cf'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://evil.vercel.app/', 'https://app.vercel.app/', 'persist:service-v'),
+      false
+    );
+    // Legitimate same-tenant M365 & Google Suite still stay inside their isolated partition
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://admin.cloud.microsoft/', 'https://outlook.office.com/mail/', 'persist:service-m365-client1'),
+      true
+    );
+    assert.equal(
+      securityPolicy.isSameAppOrOrigin('https://admin.google.com/', 'https://mail.google.com/', 'persist:group-google'),
+      true
+    );
+  });
+
+  it('blocks 1Password EU/CA, high-privilege admin portals, and CHIPS partitioned cookies from 30-day promotion', () => {
+    const baseCookie = {
+      name: 'session_tok',
+      value: 'abc123',
+      path: '/',
+      secure: true,
+      httpOnly: true,
+      sameSite: 'strict',
+      session: true,
+      hostOnly: true,
+    };
+    assert.equal(
+      securityPolicy.buildPersistedCookieDetails({ ...baseCookie, domain: 'my.1password.eu' }, 'persist:service-1', []),
+      null
+    );
+    assert.equal(
+      securityPolicy.buildPersistedCookieDetails({ ...baseCookie, domain: 'my.1password.ca' }, 'persist:service-1', []),
+      null
+    );
+    assert.equal(
+      securityPolicy.buildPersistedCookieDetails({ ...baseCookie, domain: 'admin.cloud.microsoft' }, 'persist:service-m365', []),
+      null,
+      'M365 Admin session-only cookies must never be promoted to 30-day persistent cookies'
+    );
+    assert.equal(
+      securityPolicy.buildPersistedCookieDetails({ ...baseCookie, domain: 'admin.google.com' }, 'persist:group-google', []),
+      null,
+      'Google Admin session-only cookies must never be promoted'
+    );
+    assert.equal(
+      securityPolicy.buildPersistedCookieDetails({ ...baseCookie, domain: 'entra.microsoft.com' }, 'persist:service-m365', []),
+      null
+    );
+    assert.equal(
+      securityPolicy.buildPersistedCookieDetails(
+        { ...baseCookie, domain: 'web.whatsapp.com', partitionKey: { topLevelSite: 'https://web.whatsapp.com', hasCrossSiteAncestor: false } },
+        'persist:service-whatsapp',
+        []
+      ),
+      null,
+      'CHIPS partitioned cookies must not be promoted via unpartitioned cookies.set()'
+    );
+  });
+
+  it('validates exact trusted OAuth hosts, loopback URLs, mergeWorkspaceStates tombstones & security-policy precedence, Electron fuses, and strict renderer CSP', () => {
+    assert.equal(securityPolicy.isTrustedOAuthHost('https://accounts.google.com/o/oauth2/v2/auth'), true);
+    assert.equal(securityPolicy.isTrustedOAuthHost('https://login.microsoftonline.com/common/oauth2/v2.0/authorize'), true);
+    assert.equal(securityPolicy.isTrustedOAuthHost('https://acme.okta.com/oauth2/default/v1/authorize'), true);
+    assert.equal(securityPolicy.isTrustedOAuthHost('https://evil.example/oauth/authorize'), false);
+    assert.equal(securityPolicy.isTrustedOAuthHost('http://accounts.google.com/o/oauth2/v2/auth'), false);
+
+    assert.equal(securityPolicy.isLoopbackUrl('http://127.0.0.1:8080/api/files'), true);
+    assert.equal(securityPolicy.isLoopbackUrl('http://127.12.34.56:8081/'), true);
+    assert.equal(securityPolicy.isLoopbackUrl('http://localhost:8080/'), true);
+    assert.equal(securityPolicy.isLoopbackUrl('http://[::1]:8080/'), true);
+    assert.equal(securityPolicy.isLoopbackUrl('http://0.0.0.0:8080/'), true);
+    assert.equal(securityPolicy.isLoopbackUrl('http://192.168.1.50:8123/'), false);
+    assert.equal(securityPolicy.isLoopbackUrl('https://mail.google.com/'), false);
+
+    // mergeWorkspaceStates honors tombstones (no resurrection) and stricter security settings
+    const svcKeep = makeService({ id: 'svc-keep', name: 'Keep', url: 'https://mail.google.com', createdAt: '2026-01-01T00:00:00.000Z' });
+    const svcDeleted = makeService({ id: 'svc-del', name: 'Deleted', url: 'https://example.com', createdAt: '2026-01-01T00:00:00.000Z' });
+    const localWs = {
+      version: 1,
+      workspaces: [{ id: 'all', name: 'All', icon: 'grid', order: 0 }],
+      services: [svcKeep],
+      deletedServiceIds: { 'svc-del': new Date().toISOString() },
+      activeWorkspaceId: 'all',
+      activeServiceId: 'svc-keep',
+      sidebarCollapsed: true,
+      dndEnabled: false,
+      theme: 'dark',
+      keepSessionCookies: false,
+      clipboardAutoClearSeconds: 30,
+    };
+    const remoteWs = {
+      ...localWs,
+      services: [svcKeep, svcDeleted],
+      deletedServiceIds: undefined,
+      keepSessionCookies: true,
+      clipboardAutoClearSeconds: 60,
+    };
+    const merged = securityPolicy.mergeWorkspaceStates(localWs, remoteWs);
+    assert.equal(merged.services.some((s) => s.id === 'svc-del'), false, 'Tombstoned service must not be resurrected by merge');
+    assert.equal(merged.keepSessionCookies, false, 'Stricter keepSessionCookies=false must win in merge');
+    assert.equal(merged.clipboardAutoClearSeconds, 30, 'Shorter non-zero clipboardAutoClearSeconds must win in merge');
+
+    // Electron fuses hook wired into both desktop electron-builder configs
+    const fusesHook = readRepoFile('scripts/apply-electron-fuses.cjs');
+    assert.match(fusesHook, /RunAsNode\]:\s*false/);
+    assert.match(fusesHook, /EnableCookieEncryption\]:\s*true/);
+    assert.match(fusesHook, /OnlyLoadAppFromAsar\]:\s*true/);
+    assert.match(readRepoFile('apps/tabby-core/electron-builder.yml'), /afterPack:\s*\.\.\/\.\.\/scripts\/apply-electron-fuses\.cjs/);
+    assert.match(readRepoFile('apps/tabby-desktop/electron-builder.yml'), /afterPack:\s*\.\.\/\.\.\/scripts\/apply-electron-fuses\.cjs/);
+
+    // Renderer CSP restricts img-src strictly to 'self' data: (no remote https:)
+    const indexHtml = readRepoFile('apps/tabby-core/renderer/index.html');
+    assert.match(indexHtml, /img-src 'self' data:;/);
+    assert.doesNotMatch(indexHtml, /img-src[^;]*https:/);
   });
 });

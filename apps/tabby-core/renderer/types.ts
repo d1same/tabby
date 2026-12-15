@@ -4,6 +4,7 @@ import type {
   ServerSyncStatus,
   ServiceInstance,
   ServiceRuntimeStatus,
+  ServiceStack,
   ShareLinkRecord,
   TabbyWorkspaceState,
   VaultFileItem,
@@ -12,9 +13,26 @@ import type {
 export interface TabbyBridgeAPI {
   getState: () => Promise<TabbyWorkspaceState>;
   saveState: (state: TabbyWorkspaceState) => Promise<{ ok: boolean }>;
+  patchState: (patch: Partial<TabbyWorkspaceState>) => Promise<{ ok: boolean; state: TabbyWorkspaceState }>;
   activateService: (serviceId: string | null) => Promise<{ ok: boolean }>;
-  updateService: (service: ServiceInstance) => Promise<TabbyWorkspaceState>;
+  updateService: (
+    payload: ServiceInstance | { service: ServiceInstance; newStack?: ServiceStack }
+  ) => Promise<TabbyWorkspaceState>;
   removeService: (serviceId: string) => Promise<TabbyWorkspaceState>;
+  exportWorkspaceBackup: () => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    fileName?: string;
+    filePath?: string;
+    json?: string;
+  }>;
+  importWorkspaceBackup: (payload?: { json?: string; mode?: 'merge' | 'replace' }) => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    state?: TabbyWorkspaceState;
+    addedCount?: number;
+    totalCount?: number;
+  }>;
   serviceAction: (
     serviceId: string,
     action: string,
@@ -69,6 +87,7 @@ export interface TabbyBridgeAPI {
   onRuntimeUpdate: (cb: (status: ServiceRuntimeStatus) => void) => () => void;
   onCompanionUpdate: (cb: (status: CompanionViewStatus) => void) => () => void;
   onOpenAddToStack: (cb: (stackId: string) => void) => () => void;
+  onOpenSettingsTab: (cb: (tab: string) => void) => () => void;
   onFindResult: (cb: (result: { activeMatchOrdinal: number; matches: number }) => void) => () => void;
   onDownloadComplete: (cb: (info: { fileName: string; path: string; absPath?: string }) => void) => () => void;
   onShortcut: (cb: (shortcut: string) => void) => () => void;

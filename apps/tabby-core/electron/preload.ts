@@ -3,9 +3,13 @@ import { contextBridge, ipcRenderer } from 'electron';
 contextBridge.exposeInMainWorld('tabbyAPI', {
   getState: () => ipcRenderer.invoke('tabby:get-state'),
   saveState: (state: unknown) => ipcRenderer.invoke('tabby:save-state', state),
+  patchState: (patch: unknown) => ipcRenderer.invoke('tabby:patch-state', patch),
   activateService: (serviceId: string) => ipcRenderer.invoke('tabby:activate-service', serviceId),
-  updateService: (service: unknown) => ipcRenderer.invoke('tabby:update-service', service),
+  updateService: (payload: unknown) => ipcRenderer.invoke('tabby:update-service', payload),
   removeService: (serviceId: string) => ipcRenderer.invoke('tabby:remove-service', serviceId),
+  exportWorkspaceBackup: () => ipcRenderer.invoke('tabby:export-workspace-backup'),
+  importWorkspaceBackup: (payload?: { json?: string; mode?: 'merge' | 'replace' }) =>
+    ipcRenderer.invoke('tabby:import-workspace-backup', payload),
   serviceAction: (serviceId: string, action: string, payload?: unknown) =>
     ipcRenderer.invoke('tabby:service-action', { serviceId, action, payload }),
   setContentBounds: (bounds: { x: number; y: number; width: number; height: number; visible: boolean }) =>
@@ -57,6 +61,11 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     const handler = (_e: unknown, stackId: string) => cb(stackId);
     ipcRenderer.on('tabby:open-add-to-stack', handler);
     return () => ipcRenderer.removeListener('tabby:open-add-to-stack', handler);
+  },
+  onOpenSettingsTab: (cb: (tab: string) => void) => {
+    const handler = (_e: unknown, tab: string) => cb(tab);
+    ipcRenderer.on('tabby:open-settings-tab', handler);
+    return () => ipcRenderer.removeListener('tabby:open-settings-tab', handler);
   },
   onFindResult: (cb: (result: { activeMatchOrdinal: number; matches: number }) => void) => {
     const handler = (_e: unknown, result: { activeMatchOrdinal: number; matches: number }) => cb(result);

@@ -12,8 +12,7 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: build-windows-${{ github.ref }}
@@ -22,31 +21,53 @@ concurrency:
 jobs:
   build-windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
+      - name: Verify package version and tag consistency
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw apps/tabby-core/package.json | ConvertFrom-Json
+          $version = $pkg.version
+          if (-not ($version -match '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$')) {
+            throw "Invalid semver version in apps/tabby-core/package.json: $version"
+          }
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF -replace '^refs/tags/', '' } else { "v$version" }
+          if (($env:GITHUB_REF -like 'refs/tags/v*') -and ($tag -ne "v$version")) {
+            throw "Git tag ($tag) does not match apps/tabby-core/package.json version (v$version)"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Cache npm, Electron, and electron-builder downloads
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~\AppData\Local\npm-cache
             ~\AppData\Local\electron\Cache
             ~\AppData\Local\electron-builder\Cache
-          key: win-electron-v2-${{ hashFiles('package.json', 'packages/shared/package.json', 'apps/tabby-core/package.json') }}
+          key: win-electron-v3-${{ hashFiles('package-lock.json') }}
           restore-keys: |
-            win-electron-v2-
+            win-electron-v3-
 
-      - name: Install Windows dependencies (with native win/x64 optional binaries)
+      - name: Install locked Windows dependencies (reproducible lockfile with win/x64 optional binaries)
         shell: pwsh
         run: |
-          if (Test-Path package-lock.json) { Remove-Item -Force package-lock.json }
-          npm install --workspace=@tabby/shared --workspace=@tabby/core --include=optional --prefer-offline --no-audit --no-fund
+          npm ci --workspace=@tabby/shared --workspace=@tabby/core --include=optional --prefer-offline --no-audit --no-fund
 
       - name: Build @tabby/shared, run tests, and package standalone Windows Tabby.exe (Installer + Portable)
         run: |
@@ -57,8 +78,7 @@ jobs:
       - name: Generate SHA-512 latest.yml update manifest
         shell: pwsh
         run: |
-          $pkg = Get-Content -Raw apps/tabby-core/package.json | ConvertFrom-Json
-          $version = $pkg.version
+          $version = "${{ steps.meta.outputs.version }}"
           $setupName = "Tabby-Setup-$version.exe"
           $setupPath = Join-Path "apps/tabby-core/release" $setupName
           if (-not (Test-Path $setupPath)) {
@@ -90,31 +110,50 @@ jobs:
           Get-Content $manifestPath
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tabby-windows-x64
           path: |
             apps/tabby-core/release/*.exe
             apps/tabby-core/release/latest.yml
 
-      - name: Publish GitHub Release for in-app auto-updates
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
-        shell: pwsh
+  publish-release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v') || (inputs.publish_release == true && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tabby-windows-x64
+          path: release-assets
+
+      - name: Publish immutable GitHub Release for in-app auto-updates
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.build-windows.outputs.version }}
+          RELEASE_TAG: ${{ needs.build-windows.outputs.tag }}
         run: |
-          $pkg = Get-Content -Raw apps/tabby-core/package.json | ConvertFrom-Json
-          $version = $pkg.version
-          $tag = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF -replace '^refs/tags/', '' } else { "v$version" }
-          $assets = @(
-            "apps/tabby-core/release/Tabby-Setup-$version.exe",
-            "apps/tabby-core/release/Tabby-Portable-$version.exe",
-            "apps/tabby-core/release/latest.yml"
-          ) | Where-Object { Test-Path $_ }
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @assets --clobber
-          } else {
-            gh release create $tag @assets --title "Tabby $tag" --generate-notes --latest
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          set -euo pipefail
+          ASSETS=()
+          for f in \
+            "release-assets/Tabby-Setup-${RELEASE_VERSION}.exe" \
+            "release-assets/Tabby-Portable-${RELEASE_VERSION}.exe" \
+            "release-assets/latest.yml"; do
+            if [ -f "$f" ]; then
+              ASSETS+=("$f")
+            fi
+          done
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release assets found for v${RELEASE_VERSION}" >&2
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Never overwrite existing immutable release binaries (--clobber intentionally omitted)
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" -R "$GITHUB_REPOSITORY" \
+              --title "Tabby $RELEASE_TAG" --generate-notes --latest
+          fi
