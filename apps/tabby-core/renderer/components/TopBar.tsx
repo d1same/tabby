@@ -153,7 +153,7 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
             {suiteKind === 'm365' ? (
               <button
                 className="topbar-chip suite-chip"
-                onClick={() => onAction('open-popup', 'https://admin.cloud.microsoft/')}
+                onClick={() => onAction('open-companion', 'https://admin.cloud.microsoft/')}
                 title={`Open Microsoft 365 Admin Center in ${service.name}'s isolated session`}
               >
                 M365 Admin
@@ -161,7 +161,7 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
             ) : (
               <button
                 className="topbar-chip suite-chip"
-                onClick={() => onAction('open-popup', 'https://outlook.office.com/mail/')}
+                onClick={() => onAction('open-companion', 'https://outlook.office.com/mail/')}
                 title={`Open Outlook Webmail in ${service.name}'s isolated session`}
               >
                 Mail
@@ -169,14 +169,14 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
             )}
             <button
               className="topbar-chip suite-chip"
-              onClick={() => onAction('open-popup', 'https://admin.exchange.microsoft.com/')}
+              onClick={() => onAction('open-companion', 'https://admin.exchange.microsoft.com/')}
               title={`Open Exchange Admin Center in ${service.name}'s isolated session`}
             >
               Exchange
             </button>
             <button
               className="topbar-chip suite-chip"
-              onClick={() => onAction('open-popup', 'https://entra.microsoft.com/')}
+              onClick={() => onAction('open-companion', 'https://entra.microsoft.com/')}
               title={`Open Microsoft Entra ID in ${service.name}'s isolated session`}
             >
               Entra
@@ -188,7 +188,7 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
             {suiteKind === 'google' ? (
               <button
                 className="topbar-chip suite-chip"
-                onClick={() => onAction('open-popup', 'https://admin.google.com/')}
+                onClick={() => onAction('open-companion', 'https://admin.google.com/')}
                 title={`Open Google Admin Console in ${service.name}'s isolated session`}
               >
                 Google Admin
@@ -196,7 +196,7 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
             ) : (
               <button
                 className="topbar-chip suite-chip"
-                onClick={() => onAction('open-popup', 'https://mail.google.com/')}
+                onClick={() => onAction('open-companion', 'https://mail.google.com/')}
                 title={`Open Gmail in ${service.name}'s isolated session`}
               >
                 Gmail
@@ -204,7 +204,7 @@ export const TopBar: React.FC<Props> = ({ service, runtime, onAction, onEditServ
             )}
             <button
               className="topbar-chip suite-chip"
-              onClick={() => onAction('open-popup', 'https://drive.google.com/')}
+              onClick={() => onAction('open-companion', 'https://drive.google.com/')}
               title={`Open Google Drive in ${service.name}'s isolated session`}
             >
               Drive

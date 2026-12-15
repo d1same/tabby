@@ -1,18 +1,22 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppUpdateStatus,
+  CompanionViewStatus,
   ServerSyncStatus,
   ServiceInstance,
   ServiceRuntimeStatus,
+  ServiceStack,
   TabbyWorkspaceState,
 } from '@tabby/shared';
 import './types';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { StackTabBar } from './components/StackTabBar';
 import { AddServiceModal } from './components/AddServiceModal';
 import { QuickSwitcher } from './components/QuickSwitcher';
 import { FileVaultModal } from './components/FileVaultModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import { buildSidebarEntries, resolveStackMeta } from './stackUtils';
 
 const DEFAULT_SYNC_STATUS: ServerSyncStatus = {
   connected: false,
@@ -37,9 +41,12 @@ const DEFAULT_UPDATE_STATUS: AppUpdateStatus = {
 export const App: React.FC = () => {
   const [state, setState] = useState<TabbyWorkspaceState | null>(null);
   const [runtimeMap, setRuntimeMap] = useState<Record<string, ServiceRuntimeStatus>>({});
+  const [companionMap, setCompanionMap] = useState<Record<string, CompanionViewStatus>>({});
+  const [lastActiveByStack, setLastActiveByStack] = useState<Record<string, string>>({});
   const [syncStatus, setSyncStatus] = useState<ServerSyncStatus>(DEFAULT_SYNC_STATUS);
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>(DEFAULT_UPDATE_STATUS);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [addToStackId, setAddToStackId] = useState<string | null>(null);
   const [editingService, setEditingService] = useState<ServiceInstance | null>(null);
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
   const [showFileVault, setShowFileVault] = useState(false);
@@ -53,11 +60,15 @@ export const App: React.FC = () => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const stateRef = useRef<TabbyWorkspaceState | null>(null);
+  const lastActiveByStackRef = useRef<Record<string, string>>({});
+  const companionMapRef = useRef<Record<string, CompanionViewStatus>>({});
   const showFindBarRef = useRef(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const downloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastedUpdateVersionRef = useRef<string | null>(null);
   stateRef.current = state;
+  lastActiveByStackRef.current = lastActiveByStack;
+  companionMapRef.current = companionMap;
   showFindBarRef.current = showFindBar;
 
   const showToast = useCallback((msg: string) => {
@@ -83,6 +94,35 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.dataset.theme = state?.theme === 'light' ? 'light' : 'dark';
   }, [state?.theme]);
+
+  const activeService = useMemo(
+    () => state?.services.find((s) => s.id === state.activeServiceId) ?? null,
+    [state?.services, state?.activeServiceId]
+  );
+  const activeCompanion = activeService ? companionMap[activeService.id] : undefined;
+  const activeStack = useMemo(() => {
+    if (!state || !activeService?.stackId) return null;
+    return resolveStackMeta(activeService.stackId, state.stacks);
+  }, [state, activeService?.stackId]);
+
+  const activeStackMembers = useMemo(() => {
+    if (!state || !activeStack) return [];
+    return state.services
+      .filter((s) => s.stackId === activeStack.id)
+      .sort((a, b) => a.order - b.order);
+  }, [state, activeStack]);
+
+  const hasStackBar = Boolean(activeStack || (activeCompanion?.active && activeCompanion?.open));
+
+  useEffect(() => {
+    if (activeService?.stackId) {
+      setLastActiveByStack((prev) =>
+        prev[activeService.stackId!] === activeService.id
+          ? prev
+          : { ...prev, [activeService.stackId!]: activeService.id }
+      );
+    }
+  }, [activeService?.id, activeService?.stackId]);
 
   const syncBounds = useCallback(() => {
     const el = stageRef.current;
@@ -119,9 +159,38 @@ export const App: React.FC = () => {
     setShowFindBar(false);
     setFindQuery('');
     setFindMatch(null);
+    const current = stateRef.current;
+    const targetSvc = current?.services.find((s) => s.id === serviceId);
+    if (targetSvc?.stackId) {
+      setLastActiveByStack((prev) => ({ ...prev, [targetSvc.stackId!]: targetSvc.id }));
+    }
+    if (current?.activeServiceId === serviceId && companionMapRef.current[serviceId]?.active) {
+      await window.tabbyAPI.showCompanionInbox(serviceId);
+      return;
+    }
     setState((prev) => (prev ? { ...prev, activeServiceId: serviceId } : prev));
     await window.tabbyAPI.activateService(serviceId);
   }, []);
+
+  const handleSelectStack = useCallback(
+    async (stackId: string, members: ServiceInstance[]) => {
+      if (members.length === 0) return;
+      const current = stateRef.current;
+      const activeMember = members.find((m) => m.id === current?.activeServiceId);
+      if (activeMember) {
+        if (companionMapRef.current[activeMember.id]?.active) {
+          await window.tabbyAPI.showCompanionInbox(activeMember.id);
+        }
+        return;
+      }
+      const rememberedId = lastActiveByStackRef.current[stackId];
+      const target = members.find((m) => m.id === rememberedId) ?? members[0];
+      if (target) {
+        await handleSelectService(target.id);
+      }
+    },
+    [handleSelectService]
+  );
 
   const switchServiceByShortcut = useCallback(
     (action: string) => {
@@ -132,13 +201,32 @@ export const App: React.FC = () => {
         .sort((a, b) => a.order - b.order);
       if (visible.length === 0) return;
 
-      if (action.startsWith('switch-index:')) {
-        const idx = Number(action.slice('switch-index:'.length));
-        if (visible[idx]) {
-          void handleSelectService(visible[idx].id);
+      if (action.startsWith('switch-stack-index:')) {
+        const idx = Number(action.slice('switch-stack-index:'.length));
+        const activeSvc = current.services.find((s) => s.id === current.activeServiceId);
+        if (!activeSvc?.stackId) return;
+        const members = current.services
+          .filter((s) => s.stackId === activeSvc.stackId)
+          .sort((a, b) => a.order - b.order);
+        if (members[idx]) {
+          void handleSelectService(members[idx].id);
         }
         return;
       }
+
+      if (action.startsWith('switch-index:')) {
+        const idx = Number(action.slice('switch-index:'.length));
+        const entries = buildSidebarEntries(visible, current.stacks);
+        const entry = entries[idx];
+        if (!entry) return;
+        if (entry.kind === 'stack') {
+          void handleSelectStack(entry.stack.id, entry.members);
+        } else {
+          void handleSelectService(entry.service.id);
+        }
+        return;
+      }
+
       const currIdx = visible.findIndex((s) => s.id === current.activeServiceId);
       if (action === 'switch-next') {
         const next = visible[(currIdx + 1) % visible.length];
@@ -148,7 +236,7 @@ export const App: React.FC = () => {
         if (prev) void handleSelectService(prev.id);
       }
     },
-    [handleSelectService]
+    [handleSelectService, handleSelectStack]
   );
 
   useEffect(() => {
@@ -161,9 +249,27 @@ export const App: React.FC = () => {
       for (const item of list) map[item.serviceId] = item;
       setRuntimeMap(map);
     });
+    window.tabbyAPI
+      .getCompanionStatuses()
+      .then((list) => {
+        const map: Record<string, CompanionViewStatus> = {};
+        for (const item of list) map[item.serviceId] = item;
+        setCompanionMap(map);
+      })
+      .catch(() => {});
 
     const offRuntime = window.tabbyAPI.onRuntimeUpdate((status) => {
       setRuntimeMap((prev) => ({ ...prev, [status.serviceId]: status }));
+    });
+
+    const offCompanion = window.tabbyAPI.onCompanionUpdate((status) => {
+      setCompanionMap((prev) => ({ ...prev, [status.serviceId]: status }));
+    });
+
+    const offAddToStack = window.tabbyAPI.onOpenAddToStack((stackId) => {
+      setEditingService(null);
+      setAddToStackId(stackId);
+      setShowAddModal(true);
     });
 
     const offFindResult = window.tabbyAPI.onFindResult((result) => {
@@ -230,6 +336,7 @@ export const App: React.FC = () => {
         window.tabbyAPI?.stopFindInPage().catch(() => {});
       }
       setShowAddModal(false);
+      setAddToStackId(null);
       setEditingService(null);
       setShowQuickSwitcher(false);
       setShowFileVault(false);
@@ -253,6 +360,8 @@ export const App: React.FC = () => {
 
     return () => {
       offRuntime();
+      offCompanion();
+      offAddToStack();
       offFindResult();
       offDownload();
       offShortcut();
@@ -275,7 +384,7 @@ export const App: React.FC = () => {
       observer.disconnect();
       window.removeEventListener('resize', syncBounds);
     };
-  }, [syncBounds, state?.sidebarCollapsed, state?.showTopBar, showFindBar, downloadBanner, toast]);
+  }, [syncBounds, state?.sidebarCollapsed, state?.showTopBar, hasStackBar, showFindBar, downloadBanner, toast]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -288,6 +397,7 @@ export const App: React.FC = () => {
         } else if (showAddModal || editingService) {
           e.preventDefault();
           setShowAddModal(false);
+          setAddToStackId(null);
           setEditingService(null);
         } else if (showFileVault) {
           e.preventDefault();
@@ -320,6 +430,9 @@ export const App: React.FC = () => {
       } else if (mod && !e.shiftKey && !e.altKey && /^[1-9]$/.test(key)) {
         e.preventDefault();
         switchServiceByShortcut(`switch-index:${Number(key) - 1}`);
+      } else if (e.altKey && !mod && !e.shiftKey && /^[1-9]$/.test(key)) {
+        e.preventDefault();
+        switchServiceByShortcut(`switch-stack-index:${Number(key) - 1}`);
       } else if (mod && !e.altKey && key === 'tab') {
         e.preventDefault();
         switchServiceByShortcut(e.shiftKey ? 'switch-prev' : 'switch-next');
@@ -347,8 +460,6 @@ export const App: React.FC = () => {
     );
   }
 
-  const activeService = state.services.find((s) => s.id === state.activeServiceId) ?? null;
-
   const persistState = async (next: TabbyWorkspaceState) => {
     const prev = stateRef.current;
     setState(next);
@@ -371,11 +482,38 @@ export const App: React.FC = () => {
     await persistState({ ...state, services: reindexed });
   };
 
-  const handleSaveService = async (svc: ServiceInstance) => {
+  const handleReorderSidebarEntries = async (fromEntryId: string, toEntryId: string) => {
+    const entries = buildSidebarEntries(state.services, state.stacks);
+    const fromIdx = entries.findIndex((e) => e.id === fromEntryId);
+    const toIdx = entries.findIndex((e) => e.id === toEntryId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    const [moved] = entries.splice(fromIdx, 1);
+    entries.splice(toIdx, 0, moved);
+    const flattened: ServiceInstance[] = [];
+    for (const entry of entries) {
+      if (entry.kind === 'stack') {
+        flattened.push(...entry.members);
+      } else {
+        flattened.push(entry.service);
+      }
+    }
+    const reindexed = flattened.map((svc, i) => ({ ...svc, order: i }));
+    await persistState({ ...state, services: reindexed });
+  };
+
+  const handleSaveService = async (svc: ServiceInstance, newStack?: ServiceStack) => {
+    if (newStack) {
+      const nextStacks = [...(state.stacks ?? []).filter((st) => st.id !== newStack.id), newStack];
+      await window.tabbyAPI.saveState({ ...state, stacks: nextStacks });
+    }
     const updatedState = await window.tabbyAPI.updateService(svc);
     setState(updatedState);
     setShowAddModal(false);
+    setAddToStackId(null);
     setEditingService(null);
+    if (svc.stackId) {
+      setLastActiveByStack((prev) => ({ ...prev, [svc.stackId!]: svc.id }));
+    }
     await window.tabbyAPI.activateService(svc.id);
     showToast(`Saved ${svc.name}`);
   };
@@ -408,7 +546,9 @@ export const App: React.FC = () => {
         workspaces={state.workspaces}
         activeWorkspaceId={state.activeWorkspaceId}
         services={state.services}
+        stacks={state.stacks}
         activeServiceId={state.activeServiceId}
+        lastActiveByStack={lastActiveByStack}
         runtimeMap={runtimeMap}
         collapsed={state.sidebarCollapsed}
         dndEnabled={state.dndEnabled}
@@ -417,11 +557,18 @@ export const App: React.FC = () => {
         onToggleCollapse={() => persistState({ ...state, sidebarCollapsed: !state.sidebarCollapsed })}
         onSelectWorkspace={(wsId) => persistState({ ...state, activeWorkspaceId: wsId })}
         onSelectService={handleSelectService}
-        onReorderServices={handleReorderServices}
+        onSelectStack={handleSelectStack}
+        onReorderSidebarEntries={handleReorderSidebarEntries}
         onServiceContextMenu={(serviceId) => {
-          window.tabbyAPI.openServiceContextMenu(serviceId);
+          void window.tabbyAPI.openServiceContextMenu(serviceId);
         }}
-        onOpenAdd={() => setShowAddModal(true)}
+        onStackContextMenu={(stackId) => {
+          void window.tabbyAPI.openStackContextMenu(stackId);
+        }}
+        onOpenAdd={() => {
+          setAddToStackId(null);
+          setShowAddModal(true);
+        }}
         onOpenQuickSwitcher={() => setShowQuickSwitcher(true)}
         onOpenFileVault={() => setShowFileVault(true)}
         onOpenSync={() => setSettingsTab('sync')}
@@ -443,6 +590,39 @@ export const App: React.FC = () => {
             onOpenVault={() => setShowFileVault(true)}
           />
         )}
+
+        <StackTabBar
+          stack={activeStack}
+          members={activeStackMembers}
+          activeService={activeService}
+          runtimeMap={runtimeMap}
+          companion={activeCompanion}
+          onSelectService={handleSelectService}
+          onReorderServices={handleReorderServices}
+          onServiceContextMenu={(serviceId) => {
+            void window.tabbyAPI.openServiceContextMenu(serviceId);
+          }}
+          onAddToStack={(stackId) => {
+            setEditingService(null);
+            setAddToStackId(stackId);
+            setShowAddModal(true);
+          }}
+          onOpenCompanion={(serviceId, url, kind) => {
+            void window.tabbyAPI.openCompanion({ serviceId, url, kind });
+          }}
+          onShowInbox={(serviceId) => {
+            void window.tabbyAPI.showCompanionInbox(serviceId);
+          }}
+          onCloseCompanion={(serviceId) => {
+            void window.tabbyAPI.closeCompanion(serviceId);
+          }}
+          onPopoutCompanion={(serviceId) => {
+            void window.tabbyAPI.popoutCompanion(serviceId);
+          }}
+          onOpenCompanionMenu={(serviceId) => {
+            void window.tabbyAPI.openCompanionMenu(serviceId);
+          }}
+        />
 
         {showFindBar && (
           <div className="utility-strip">
@@ -536,7 +716,13 @@ export const App: React.FC = () => {
               <p>
                 Sign in once to WhatsApp, Telegram, Android SMS, Discord, Gmail, Calendar, X, Home Assistant, or any favorite website — and keep your apps &amp; icons synced effortlessly.
               </p>
-              <button className="btn btn-primary" onClick={() => setShowAddModal(true)}>
+              <button
+                className="btn btn-primary"
+                onClick={() => {
+                  setAddToStackId(null);
+                  setShowAddModal(true);
+                }}
+              >
                 + Add Your First App
               </button>
             </div>
@@ -548,9 +734,12 @@ export const App: React.FC = () => {
         <AddServiceModal
           workspaces={state.workspaces}
           services={state.services}
+          stacks={state.stacks}
+          defaultStackId={addToStackId}
           editingService={editingService}
           onClose={() => {
             setShowAddModal(false);
+            setAddToStackId(null);
             setEditingService(null);
           }}
           onSave={handleSaveService}
@@ -562,7 +751,10 @@ export const App: React.FC = () => {
         <QuickSwitcher
           services={state.services}
           onSelectService={handleSelectService}
-          onOpenAdd={() => setShowAddModal(true)}
+          onOpenAdd={() => {
+            setAddToStackId(null);
+            setShowAddModal(true);
+          }}
           onOpenVault={() => setShowFileVault(true)}
           onOpenSettings={() => setSettingsTab('general')}
           onClose={() => setShowQuickSwitcher(false)}

@@ -24,21 +24,25 @@ import {
 } from 'electron';
 import type {
   AppUpdateStatus,
+  CompanionViewStatus,
   ServerSyncStatus,
   ServiceInstance,
   ServiceRuntimeStatus,
+  ServiceStack,
   TabbyWorkspaceState,
 } from '@tabby/shared';
 import {
   MAX_ICON_BYTES,
   NO_BADGE_PRESETS,
   buildPersistedCookieDetails,
+  detectCompanionKind,
   detectSafeImageMime,
   extractOtpCode,
   isAllowedWebUrl,
   isGoogleAuthUrl,
   isGoogleSessionPartition,
   isGoogleSuiteUrl,
+  isInViewCompanionTarget,
   isMicrosoft365Url,
   isPathContainedIn,
   isPrivateLanHost,
@@ -50,6 +54,7 @@ import {
   isVaultService,
   matchKnownBrandIconKey,
   sanitizeBadgeTag,
+  sanitizeStackId,
   scoreFaviconCandidate,
   shouldUseNativeGoogleUa,
 } from './securityPolicy';
@@ -317,6 +322,61 @@ const runtimeStatuses = new Map<string, ServiceRuntimeStatus>();
 const configuredPartitions = new Set<string>();
 const webContentsToServiceId = new Map<number, string>();
 
+interface CompanionEntry {
+  view: WebContentsView;
+  active: boolean;
+  url: string;
+  kind: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+const companionViews = new Map<string, CompanionEntry>();
+
+function getCompanionStatusSnapshot(serviceId: string): CompanionViewStatus {
+  const entry = companionViews.get(serviceId);
+  if (!entry || entry.view.webContents.isDestroyed()) {
+    return {
+      serviceId,
+      active: false,
+      open: false,
+      url: '',
+      kind: '',
+      title: '',
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    };
+  }
+  return {
+    serviceId,
+    active: entry.active,
+    open: true,
+    url: entry.url,
+    kind: entry.kind,
+    title: entry.title,
+    loading: entry.loading,
+    canGoBack: entry.canGoBack,
+    canGoForward: entry.canGoForward,
+  };
+}
+
+function emitCompanionStatus(serviceId: string): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('tabby:companion-update', getCompanionStatusSnapshot(serviceId));
+  }
+}
+
+function getActiveDisplayView(serviceId: string | null): WebContentsView | undefined {
+  if (!serviceId) return undefined;
+  const comp = companionViews.get(serviceId);
+  if (comp?.active && !comp.view.webContents.isDestroyed()) {
+    return comp.view;
+  }
+  return serviceViews.get(serviceId);
+}
+
 function writeFileAtomic(filePath: string, data: string, mode?: number): void {
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
@@ -340,6 +400,31 @@ function writeWorkspaceFile(next: TabbyWorkspaceState): void {
   }
 }
 
+function sanitizeIncomingStacks(rawStacks: unknown): ServiceStack[] | undefined {
+  if (!Array.isArray(rawStacks)) return undefined;
+  const safe: ServiceStack[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < Math.min(rawStacks.length, 20); i++) {
+    const item = rawStacks[i] as Partial<ServiceStack> | null;
+    if (!item || typeof item !== 'object') continue;
+    const id = sanitizeStackId(item.id);
+    const name = typeof item.name === 'string' ? item.name.trim().slice(0, 32) : '';
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    safe.push({
+      id,
+      name,
+      iconKey: typeof item.iconKey === 'string' && item.iconKey.trim() ? item.iconKey.trim().slice(0, 40) : 'mail',
+      accentColor:
+        typeof item.accentColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(item.accentColor)
+          ? item.accentColor
+          : '#38BDF8',
+      order: Number.isFinite(Number(item.order)) ? Number(item.order) : i,
+    });
+  }
+  return safe.length > 0 ? safe : undefined;
+}
+
 function sanitizeIncomingService(svc: ServiceInstance): ServiceInstance | null {
   if (!svc || typeof svc !== 'object') return null;
   if (!svc.id || typeof svc.id !== 'string') return null;
@@ -348,10 +433,12 @@ function sanitizeIncomingService(svc: ServiceInstance): ServiceInstance | null {
   const customIconUrl =
     svc.customIconUrl && isSafeCustomIconUrl(svc.customIconUrl) ? svc.customIconUrl : undefined;
   const badgeTag = sanitizeBadgeTag(svc.badgeTag);
+  const stackId = sanitizeStackId(svc.stackId);
   return {
     ...svc,
     customIconUrl,
     ...(badgeTag ? { badgeTag } : { badgeTag: undefined }),
+    ...(stackId ? { stackId } : { stackId: undefined }),
     zoomFactor: Number.isFinite(Number(svc.zoomFactor)) ? Math.min(2, Math.max(0.5, Number(svc.zoomFactor))) : 1,
   };
 }
@@ -364,8 +451,10 @@ function loadWorkspaceState(): TabbyWorkspaceState {
         const safeServices = parsed.services
           .map((s) => sanitizeIncomingService(s))
           .filter((s): s is ServiceInstance => s !== null);
+        const safeStacks = sanitizeIncomingStacks(parsed.stacks);
         return {
           ...parsed,
+          ...(safeStacks ? { stacks: safeStacks } : { stacks: undefined }),
           services: safeServices,
           activeServiceId:
             parsed.activeServiceId && safeServices.some((s) => s.id === parsed.activeServiceId)
@@ -1212,7 +1301,7 @@ async function dispatchNativeFileDrop(relPaths: string[], nx: number, ny: number
   if (!IS_DOCKER || !mainWindow || mainWindow.isDestroyed()) return false;
   const targetServiceId = fullscreenServiceId || activeViewServiceId;
   if (!targetServiceId) return false;
-  const view = serviceViews.get(targetServiceId);
+  const view = getActiveDisplayView(targetServiceId);
   if (!view || view.webContents.isDestroyed()) return false;
 
   const wc = view.webContents;
@@ -1286,6 +1375,7 @@ async function dispatchNativeFileDrop(relPaths: string[], nx: number, ny: number
 function handleRemoteNotificationClick(serviceId: string, notifId?: string): void {
   const svc = workspaceState.services.find((s) => s.id === serviceId);
   if (!svc) return;
+  showPrimaryInboxView(svc.id);
   contentVisible = true;
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('tabby:focus-service', svc.id);
@@ -1666,10 +1756,15 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
 
     // Same-app / same-suite links (e.g. Gmail ↔ Google Admin/Drive, M365 ↔ Admin/Exchange/Entra/Teams, Discord sub-views)
     if (isSameAppOrOrigin(url, svc.url, svc.sessionPartition)) {
-      // If a site explicitly opens a new tab inside the same suite (like Outlook opening M365 Admin or Gmail opening Drive),
-      // open in a clearly account-labeled Tabby popup locked to this exact session so we never lose your inbox
+      // If a site explicitly opens a new tab inside the same suite (like Outlook 9-dot waffle opening M365 Admin,
+      // Exchange, Entra, or Gmail opening Google Admin/Drive), open it right inside that account's in-view Companion
+      // switcher so your Inbox stays 1 click away!
       if (disposition === 'foreground-tab' || disposition === 'background-tab') {
-        openPopupWindow(url, svc.sessionPartition, svc.name);
+        if (isInViewCompanionTarget(url, svc.url, svc.sessionPartition)) {
+          openCompanionView(svc.id, url);
+        } else {
+          openPopupWindow(url, svc.sessionPartition, svc.name);
+        }
       } else {
         wc.loadURL(url).catch(() => {});
       }
@@ -1720,7 +1815,7 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
   });
 
   // Intercept Ctrl+K (Quick Switcher), Ctrl+, (Settings), Ctrl+F (Find), Ctrl++/-/0 (Zoom),
-  // Ctrl+1..9 / Ctrl+Tab (Switch Apps), Ctrl+Shift+B (Top Bar), and Ctrl+R / F5 / Ctrl+Shift+R (Reload)
+  // Ctrl+1..9 / Alt+1..9 / Ctrl+Tab (Switch Apps/Stack Tabs), Ctrl+Shift+B (Top Bar), and Ctrl+R / F5 (Reload)
   // Note: ArrowLeft, ArrowRight, Escape, Space are NEVER intercepted so WhatsApp/Telegram image lightboxes work natively!
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
@@ -1749,6 +1844,7 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
         key === '0' ? 1 : Math.round(Math.min(2, Math.max(0.5, currentZoom + (key === '-' ? -0.1 : 0.1))) * 100) / 100;
       svc.zoomFactor = nextZoom;
       wc.setZoomFactor(nextZoom);
+      companionViews.get(svc.id)?.view.webContents.setZoomFactor(nextZoom);
       saveWorkspaceState(workspaceState, { deferDiskWrite: true });
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('tabby:state-updated', workspaceState);
@@ -1758,6 +1854,11 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
     if (mod && !input.alt && !input.shift && /^[1-9]$/.test(key)) {
       event.preventDefault();
       mainWindow?.webContents.send('tabby:shortcut', `switch-index:${Number(key) - 1}`);
+      return;
+    }
+    if (input.alt && !mod && !input.shift && /^[1-9]$/.test(key)) {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', `switch-stack-index:${Number(key) - 1}`);
       return;
     }
     if (mod && !input.alt && key === 'tab') {
@@ -2037,19 +2138,353 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
   return view;
 }
 
+function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: string): boolean {
+  if (!isAllowedWebUrl(targetUrl)) return false;
+  const svc = workspaceState.services.find((s) => s.id === serviceId);
+  if (!svc) return false;
+
+  const kind = explicitKind || detectCompanionKind(targetUrl);
+  const existing = companionViews.get(serviceId);
+  if (existing && !existing.view.webContents.isDestroyed()) {
+    existing.active = true;
+    const currentHost = (() => {
+      try {
+        return new URL(existing.view.webContents.getURL() || existing.url).hostname.toLowerCase();
+      } catch {
+        return '';
+      }
+    })();
+    const desiredHost = (() => {
+      try {
+        return new URL(targetUrl).hostname.toLowerCase();
+      } catch {
+        return '';
+      }
+    })();
+    // Only navigate if switching to a different portal kind/host or page isn't loaded yet;
+    // toggling back to the same Admin portal flips instantaneously without reloading!
+    if (existing.kind !== kind || !currentHost || (desiredHost && currentHost !== desiredHost)) {
+      existing.kind = kind;
+      existing.url = targetUrl;
+      existing.loading = true;
+      configurePartitionSession(svc.sessionPartition, targetUrl);
+      existing.view.webContents.setUserAgent(getUserAgentForPartition(svc.sessionPartition, targetUrl));
+      existing.view.webContents.loadURL(targetUrl).catch(() => {});
+    }
+    emitCompanionStatus(serviceId);
+    layoutActiveView(true);
+    return true;
+  }
+
+  configurePartitionSession(svc.sessionPartition, targetUrl);
+  const view = new WebContentsView({
+    webPreferences: {
+      partition: svc.sessionPartition,
+      preload: path.join(__dirname, 'servicePreload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: true,
+      backgroundThrottling: false,
+    },
+  });
+  view.setBackgroundColor('#0c0f14');
+  const cwc = view.webContents;
+  cwc.setUserAgent(getUserAgentForPartition(svc.sessionPartition, targetUrl));
+  cwc.setAudioMuted(svc.muted);
+  cwc.setZoomFactor(svc.zoomFactor || 1);
+  attachRemoteFilePicker(cwc, svc);
+
+  const entry: CompanionEntry = {
+    view,
+    active: true,
+    url: targetUrl,
+    kind,
+    title: '',
+    loading: true,
+    canGoBack: false,
+    canGoForward: false,
+  };
+  companionViews.set(serviceId, entry);
+
+  const getLiveSvc = () => workspaceState.services.find((s) => s.id === serviceId) ?? svc;
+
+  cwc.on('found-in-page', (_e, result) => {
+    if (activeViewServiceId === serviceId && entry.active && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('tabby:find-result', {
+        activeMatchOrdinal: result.activeMatchOrdinal || 0,
+        matches: result.matches || 0,
+      });
+    }
+  });
+
+  cwc.on('will-navigate', (event, navUrl) => {
+    if (!isAllowedWebUrl(navUrl)) {
+      event.preventDefault();
+    }
+  });
+
+  cwc.setWindowOpenHandler(({ url: childUrl, disposition, features }) => {
+    const live = getLiveSvc();
+    const isBlankPopup = childUrl === 'about:blank' || childUrl === '';
+    if (!isBlankPopup && isSafeExternalProtocol(childUrl)) {
+      openExternalLink(childUrl, live.sessionPartition, live.name);
+      return { action: 'deny' };
+    }
+    if (!isBlankPopup && !isAllowedWebUrl(childUrl)) {
+      return { action: 'deny' };
+    }
+    const isExplicitPopup =
+      isBlankPopup ||
+      disposition === 'new-window' ||
+      /width=|height=|popup/i.test(features || '');
+    const isSameSuiteTab =
+      !isBlankPopup &&
+      !isExplicitPopup &&
+      isSameAppOrOrigin(childUrl, entry.url || live.url, live.sessionPartition);
+    const looksLikeOAuth =
+      !isSameSuiteTab &&
+      (isExplicitPopup ||
+        /\/oauth|\/authorize|accounts\.google\.com|\/gsi\/|login\.microsoftonline\.com|appleid\.apple\.com/i.test(
+          childUrl
+        ));
+    if (looksLikeOAuth) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 560,
+          height: 700,
+          center: true,
+          parent: mainWindow ?? undefined,
+          alwaysOnTop: true,
+          autoHideMenuBar: true,
+          backgroundColor: '#0c0f14',
+          icon: getWindowIconPath(),
+          webPreferences: {
+            partition: live.sessionPartition,
+            preload: path.join(__dirname, 'servicePreload.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        },
+      };
+    }
+    if (isSameAppOrOrigin(childUrl, entry.url || live.url, live.sessionPartition)) {
+      entry.url = childUrl;
+      entry.kind = detectCompanionKind(childUrl);
+      cwc.loadURL(childUrl).catch(() => {});
+      emitCompanionStatus(serviceId);
+      return { action: 'deny' };
+    }
+    openExternalLink(childUrl, live.sessionPartition, live.name);
+    return { action: 'deny' };
+  });
+
+  cwc.on('did-create-window', (childWin) => {
+    const live = getLiveSvc();
+    childWin.webContents.setUserAgent(getUserAgentForPartition(live.sessionPartition, entry.url || live.url));
+    childWin.webContents.on('will-navigate', (event, navUrl) => {
+      if (navUrl !== 'about:blank' && !isAllowedWebUrl(navUrl)) {
+        event.preventDefault();
+      }
+    });
+    childWin.webContents.setWindowOpenHandler(({ url: nestedUrl }) => {
+      if (isAllowedWebUrl(nestedUrl)) {
+        childWin.webContents.loadURL(nestedUrl).catch(() => {});
+      }
+      return { action: 'deny' };
+    });
+  });
+
+  cwc.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const live = getLiveSvc();
+    const mod = input.control || input.meta;
+    const key = input.key.toLowerCase();
+    if (mod && !input.alt && !input.shift && key === 'k') {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', 'quick-switcher');
+      return;
+    }
+    if (mod && !input.alt && !input.shift && key === ',') {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', 'open-settings');
+      return;
+    }
+    if (mod && !input.alt && !input.shift && key === 'f') {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', 'find-in-page');
+      return;
+    }
+    if (mod && !input.alt && (key === '=' || key === '+' || key === '-' || key === '0')) {
+      event.preventDefault();
+      const currentZoom = live.zoomFactor || 1;
+      const nextZoom =
+        key === '0' ? 1 : Math.round(Math.min(2, Math.max(0.5, currentZoom + (key === '-' ? -0.1 : 0.1))) * 100) / 100;
+      live.zoomFactor = nextZoom;
+      cwc.setZoomFactor(nextZoom);
+      serviceViews.get(live.id)?.webContents.setZoomFactor(nextZoom);
+      saveWorkspaceState(workspaceState, { deferDiskWrite: true });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tabby:state-updated', workspaceState);
+      }
+      return;
+    }
+    if (mod && !input.alt && !input.shift && /^[1-9]$/.test(key)) {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', `switch-index:${Number(key) - 1}`);
+      return;
+    }
+    if (input.alt && !mod && !input.shift && /^[1-9]$/.test(key)) {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', `switch-stack-index:${Number(key) - 1}`);
+      return;
+    }
+    if (mod && !input.alt && key === 'tab') {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', input.shift ? 'switch-prev' : 'switch-next');
+      return;
+    }
+    if (mod && input.shift && !input.alt && key === 'b') {
+      event.preventDefault();
+      mainWindow?.webContents.send('tabby:shortcut', 'toggle-topbar');
+      return;
+    }
+    if ((mod && !input.alt && key === 'r') || key === 'f5') {
+      event.preventDefault();
+      if (input.shift) cwc.reloadIgnoringCache();
+      else cwc.reload();
+    }
+  });
+
+  cwc.on('did-start-loading', () => {
+    entry.loading = true;
+    emitCompanionStatus(serviceId);
+  });
+  cwc.on('did-stop-loading', () => {
+    entry.loading = false;
+    const liveUrl = cwc.getURL();
+    if (liveUrl) {
+      entry.url = liveUrl;
+      const detected = detectCompanionKind(liveUrl);
+      if (detected !== 'companion') entry.kind = detected;
+    }
+    entry.canGoBack = cwc.navigationHistory.canGoBack();
+    entry.canGoForward = cwc.navigationHistory.canGoForward();
+    emitCompanionStatus(serviceId);
+  });
+  cwc.on('did-navigate', (_e, navUrl) => {
+    entry.url = navUrl;
+    const detected = detectCompanionKind(navUrl);
+    if (detected !== 'companion') entry.kind = detected;
+    entry.canGoBack = cwc.navigationHistory.canGoBack();
+    entry.canGoForward = cwc.navigationHistory.canGoForward();
+    emitCompanionStatus(serviceId);
+  });
+  cwc.on('did-navigate-in-page', (_e, navUrl) => {
+    entry.url = navUrl;
+    entry.canGoBack = cwc.navigationHistory.canGoBack();
+    entry.canGoForward = cwc.navigationHistory.canGoForward();
+    emitCompanionStatus(serviceId);
+  });
+  cwc.on('page-title-updated', (_e, title) => {
+    entry.title = title || '';
+    emitCompanionStatus(serviceId);
+  });
+
+  cwc.on('context-menu', (_e, params) => {
+    const live = getLiveSvc();
+    const items: Electron.MenuItemConstructorOptions[] = [];
+    items.push(
+      { label: `← Return to ${live.name} Inbox`, click: () => showPrimaryInboxView(serviceId) },
+      { label: 'Pop Out to Separate Window', click: () => popoutCompanionView(serviceId) },
+      { type: 'separator' }
+    );
+    if (params.linkURL && isAllowedWebUrl(params.linkURL)) {
+      if (!IS_DOCKER) {
+        items.push({
+          label: 'Open Link in Default Browser',
+          click: () => void shell.openExternal(params.linkURL).catch(() => {}),
+        });
+      }
+      items.push({ label: 'Copy Link Address', click: () => clipboard.writeText(params.linkURL) });
+      items.push({ type: 'separator' });
+    }
+    if (params.selectionText) items.push({ role: 'copy' });
+    if (params.isEditable) items.push({ role: 'cut' }, { role: 'paste' }, { role: 'selectAll' });
+    items.push(
+      { type: 'separator' },
+      { label: 'Back', enabled: cwc.navigationHistory.canGoBack(), click: () => cwc.navigationHistory.goBack() },
+      { label: 'Forward', enabled: cwc.navigationHistory.canGoForward(), click: () => cwc.navigationHistory.goForward() },
+      { label: 'Reload', click: () => cwc.reload() },
+      { label: 'Copy Page URL', click: () => clipboard.writeText(cwc.getURL() || entry.url) },
+      { label: 'Close Admin View (Free RAM)', click: () => destroyCompanionView(serviceId) }
+    );
+    Menu.buildFromTemplate(items).popup();
+  });
+
+  cwc.loadURL(targetUrl).catch(() => {});
+  emitCompanionStatus(serviceId);
+  layoutActiveView(true);
+  return true;
+}
+
+function showPrimaryInboxView(serviceId: string): void {
+  const entry = companionViews.get(serviceId);
+  if (!entry || !entry.active) return;
+  entry.active = false;
+  emitCompanionStatus(serviceId);
+  if (activeViewServiceId === serviceId) {
+    layoutActiveView(true);
+  }
+}
+
+function destroyCompanionView(serviceId: string): void {
+  const entry = companionViews.get(serviceId);
+  if (!entry) return;
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.contentView.children.includes(entry.view)) {
+    mainWindow.contentView.removeChildView(entry.view);
+  }
+  if (!entry.view.webContents.isDestroyed()) {
+    entry.view.webContents.close();
+  }
+  companionViews.delete(serviceId);
+  emitCompanionStatus(serviceId);
+  if (activeViewServiceId === serviceId) {
+    layoutActiveView(true);
+  }
+}
+
+function popoutCompanionView(serviceId: string): void {
+  const svc = workspaceState.services.find((s) => s.id === serviceId);
+  const entry = companionViews.get(serviceId);
+  if (!svc || !entry) return;
+  const targetUrl =
+    (!entry.view.webContents.isDestroyed() ? entry.view.webContents.getURL() : '') || entry.url;
+  destroyCompanionView(serviceId);
+  if (isAllowedWebUrl(targetUrl)) {
+    openPopupWindow(targetUrl, svc.sessionPartition, svc.name);
+  }
+}
+
 function layoutActiveView(shouldFocus = false): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const [winWidth, winHeight] = mainWindow.getContentSize();
+  const activeBounds = {
+    x: Math.round(contentBounds.x),
+    y: Math.round(contentBounds.y),
+    width: Math.round(contentBounds.width),
+    height: Math.round(contentBounds.height),
+  };
+  const hasVisibleBounds = contentVisible && contentBounds.width > 0 && contentBounds.height > 0;
 
   for (const [id, view] of serviceViews.entries()) {
     const isFullscreenTarget = fullscreenServiceId !== null && id === fullscreenServiceId;
+    const compActive = Boolean(companionViews.get(id)?.active);
     const shouldShow =
       isFullscreenTarget ||
-      (fullscreenServiceId === null &&
-        contentVisible &&
-        id === activeViewServiceId &&
-        contentBounds.width > 0 &&
-        contentBounds.height > 0);
+      (fullscreenServiceId === null && hasVisibleBounds && id === activeViewServiceId && !compActive);
     if (!mainWindow.contentView.children.includes(view)) {
       mainWindow.contentView.addChildView(view);
     }
@@ -2057,12 +2492,7 @@ function layoutActiveView(shouldFocus = false): void {
       if (isFullscreenTarget) {
         view.setBounds({ x: 0, y: 0, width: Math.max(1, winWidth), height: Math.max(1, winHeight) });
       } else {
-        view.setBounds({
-          x: Math.round(contentBounds.x),
-          y: Math.round(contentBounds.y),
-          width: Math.round(contentBounds.width),
-          height: Math.round(contentBounds.height),
-        });
+        view.setBounds(activeBounds);
       }
       view.setVisible(true);
       if (shouldFocus) {
@@ -2070,6 +2500,24 @@ function layoutActiveView(shouldFocus = false): void {
       }
     } else {
       view.setVisible(false);
+    }
+  }
+
+  for (const [id, entry] of companionViews.entries()) {
+    if (entry.view.webContents.isDestroyed()) continue;
+    const shouldShow =
+      fullscreenServiceId === null && hasVisibleBounds && id === activeViewServiceId && entry.active;
+    if (!mainWindow.contentView.children.includes(entry.view)) {
+      mainWindow.contentView.addChildView(entry.view);
+    }
+    if (shouldShow) {
+      entry.view.setBounds(activeBounds);
+      entry.view.setVisible(true);
+      if (shouldFocus) {
+        entry.view.webContents.focus();
+      }
+    } else {
+      entry.view.setVisible(false);
     }
   }
 }
@@ -2118,6 +2566,7 @@ function activateService(serviceId: string | null): void {
 }
 
 function destroyServiceView(serviceId: string): void {
+  destroyCompanionView(serviceId);
   if (fullscreenServiceId === serviceId) {
     fullscreenServiceId = null;
     if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()) {
@@ -2375,9 +2824,9 @@ async function createMainWindow(): Promise<void> {
     mainWindow.on('show', () => layoutActiveView(true));
     mainWindow.on('restore', () => layoutActiveView(true));
     mainWindow.on('focus', () => {
-      // Forward focus into active chat/app so WhatsApp/Telegram lightbox Left/Right arrows & Escape work immediately after Alt-Tab
+      // Forward focus into active chat/app (or active companion view) so keyboard shortcuts work immediately after Alt-Tab
       if (contentVisible && activeViewServiceId) {
-        const activeView = serviceViews.get(activeViewServiceId);
+        const activeView = getActiveDisplayView(activeViewServiceId);
         if (activeView && !activeView.webContents.isDestroyed()) {
           activeView.webContents.focus();
         }
@@ -2385,7 +2834,7 @@ async function createMainWindow(): Promise<void> {
     });
     mainWindow.on('app-command', (_e, cmd) => {
       if (!activeViewServiceId) return;
-      const activeView = serviceViews.get(activeViewServiceId);
+      const activeView = getActiveDisplayView(activeViewServiceId);
       if (!activeView || activeView.webContents.isDestroyed()) return;
       if (cmd === 'browser-backward' && activeView.webContents.navigationHistory.canGoBack()) {
         activeView.webContents.navigationHistory.goBack();
@@ -2436,7 +2885,7 @@ async function createMainWindow(): Promise<void> {
 ipcMain.handle('tabby:find-in-page', (event, payload: { query: string; forward?: boolean; findNext?: boolean }) => {
   assertMainWindowSender(event);
   if (!activeViewServiceId) return { ok: false };
-  const view = serviceViews.get(activeViewServiceId);
+  const view = getActiveDisplayView(activeViewServiceId);
   const query = String(payload?.query ?? '').slice(0, 200);
   if (!view || view.webContents.isDestroyed() || !query.trim()) return { ok: false };
   view.webContents.findInPage(query, {
@@ -2449,7 +2898,7 @@ ipcMain.handle('tabby:find-in-page', (event, payload: { query: string; forward?:
 ipcMain.handle('tabby:stop-find-in-page', (event) => {
   assertMainWindowSender(event);
   if (!activeViewServiceId) return { ok: false };
-  const view = serviceViews.get(activeViewServiceId);
+  const view = getActiveDisplayView(activeViewServiceId);
   if (view && !view.webContents.isDestroyed()) {
     view.webContents.stopFindInPage('clearSelection');
     view.webContents.focus();
@@ -2606,6 +3055,7 @@ ipcMain.on(
           clipboard.writeText(otpCode);
         }
         // Switch sidebar & close any open overlays FIRST so the WebContentsView is immediately visible
+        showPrimaryInboxView(svc.id);
         contentVisible = true;
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('tabby:focus-service', svc.id);
@@ -2686,7 +3136,9 @@ ipcMain.handle('tabby:save-state', (event, nextState: TabbyWorkspaceState) => {
       throw new Error('Invalid custom icon URL');
     }
     svc.badgeTag = sanitizeBadgeTag(svc.badgeTag);
+    svc.stackId = sanitizeStackId(svc.stackId);
   }
+  nextState.stacks = sanitizeIncomingStacks(nextState.stacks);
   saveWorkspaceState(nextState);
   return { ok: true };
 });
@@ -2713,6 +3165,7 @@ ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
     throw new Error('Invalid custom icon URL');
   }
   updated.badgeTag = sanitizeBadgeTag(updated.badgeTag);
+  updated.stackId = sanitizeStackId(updated.stackId);
   const idx = workspaceState.services.findIndex((s) => s.id === updated.id);
   const previous = idx >= 0 ? workspaceState.services[idx] : null;
   const urlChanged = Boolean(previous && previous.url !== updated.url);
@@ -2750,6 +3203,11 @@ ipcMain.handle('tabby:update-service', (event, updated: ServiceInstance) => {
     } else {
       view.webContents.setAudioMuted(updated.muted);
       view.webContents.setZoomFactor(updated.zoomFactor || 1);
+      const comp = companionViews.get(updated.id);
+      if (comp && !comp.view.webContents.isDestroyed()) {
+        comp.view.webContents.setAudioMuted(updated.muted);
+        comp.view.webContents.setZoomFactor(updated.zoomFactor || 1);
+      }
       if (urlChanged) {
         view.webContents.loadURL(updated.url).catch(() => {});
       }
@@ -2792,6 +3250,49 @@ ipcMain.handle(
       return { ok: false };
     }
 
+    if (action === 'open-companion') {
+      if (typeof payload === 'string' && isAllowedWebUrl(payload)) {
+        return { ok: openCompanionView(svc.id, payload) };
+      }
+      return { ok: false };
+    }
+
+    const activeComp = companionViews.get(serviceId);
+    if (activeComp?.active && !activeComp.view.webContents.isDestroyed()) {
+      const cwc = activeComp.view.webContents;
+      switch (action) {
+        case 'reload':
+          cwc.reload();
+          return { ok: true, state: workspaceState };
+        case 'hard-reload':
+          cwc.reloadIgnoringCache();
+          return { ok: true, state: workspaceState };
+        case 'back':
+          if (cwc.navigationHistory.canGoBack()) cwc.navigationHistory.goBack();
+          return { ok: true, state: workspaceState };
+        case 'forward':
+          if (cwc.navigationHistory.canGoForward()) cwc.navigationHistory.goForward();
+          return { ok: true, state: workspaceState };
+        case 'home':
+          showPrimaryInboxView(serviceId);
+          return { ok: true, state: workspaceState };
+        case 'navigate':
+          if (typeof payload === 'string' && payload.trim()) {
+            const target = /^https?:\/\//i.test(payload.trim()) ? payload.trim() : `https://${payload.trim()}`;
+            if (isAllowedWebUrl(target)) {
+              cwc.loadURL(target).catch(() => {});
+            }
+          }
+          return { ok: true, state: workspaceState };
+        case 'devtools':
+          if (cwc.isDevToolsOpened()) cwc.closeDevTools();
+          else cwc.openDevTools({ mode: 'detach' });
+          return { ok: true, state: workspaceState };
+        default:
+          break;
+      }
+    }
+
     const hadView = serviceViews.has(serviceId);
     const view = ensureServiceView(svc);
     const wc = view.webContents;
@@ -2832,12 +3333,14 @@ ipcMain.handle(
           const clamped = Math.min(2, Math.max(0.5, payload));
           svc.zoomFactor = clamped;
           wc.setZoomFactor(clamped);
+          companionViews.get(serviceId)?.view.webContents.setZoomFactor(clamped);
           saveWorkspaceState(workspaceState);
         }
         break;
       case 'toggle-mute':
         svc.muted = !svc.muted;
         wc.setAudioMuted(svc.muted);
+        companionViews.get(serviceId)?.view.webContents.setAudioMuted(svc.muted);
         saveWorkspaceState(workspaceState);
         break;
       default:
@@ -2862,6 +3365,219 @@ ipcMain.handle(
 ipcMain.handle('tabby:get-runtime-statuses', (event) => {
   assertMainWindowSender(event);
   return Array.from(runtimeStatuses.values());
+});
+
+ipcMain.handle('tabby:get-companions', (event) => {
+  assertMainWindowSender(event);
+  return Array.from(companionViews.keys()).map((id) => getCompanionStatusSnapshot(id));
+});
+
+ipcMain.handle(
+  'tabby:companion-open',
+  (event, payload: { serviceId: string; url: string; kind?: string }) => {
+    assertMainWindowSender(event);
+    if (!payload || typeof payload.serviceId !== 'string' || typeof payload.url !== 'string') {
+      return { ok: false };
+    }
+    return { ok: openCompanionView(payload.serviceId, payload.url, payload.kind) };
+  }
+);
+
+ipcMain.handle('tabby:companion-show-inbox', (event, serviceId: string) => {
+  assertMainWindowSender(event);
+  if (typeof serviceId !== 'string') return { ok: false };
+  showPrimaryInboxView(serviceId);
+  return { ok: true };
+});
+
+ipcMain.handle('tabby:companion-close', (event, serviceId: string) => {
+  assertMainWindowSender(event);
+  if (typeof serviceId !== 'string') return { ok: false };
+  destroyCompanionView(serviceId);
+  return { ok: true };
+});
+
+ipcMain.handle('tabby:companion-popout', (event, serviceId: string) => {
+  assertMainWindowSender(event);
+  if (typeof serviceId !== 'string') return { ok: false };
+  popoutCompanionView(serviceId);
+  return { ok: true };
+});
+
+ipcMain.handle('tabby:companion-menu', (event, serviceId: string) => {
+  assertMainWindowSender(event);
+  const svc = workspaceState.services.find((s) => s.id === serviceId);
+  if (!svc || !mainWindow || mainWindow.isDestroyed()) return { ok: false };
+  const comp = companionViews.get(svc.id);
+  const isM365 =
+    isMicrosoft365Url(svc.url) || svc.presetId === 'microsoft-365' || svc.presetId === 'microsoft-365-admin';
+  const isGoogle =
+    isGoogleSuiteUrl(svc.url) || isGoogleSessionPartition(svc.sessionPartition) || svc.presetId === 'google-admin';
+
+  const items: Electron.MenuItemConstructorOptions[] = [
+    { label: `${svc.name}  •  Isolated Portals`, enabled: false },
+    { type: 'separator' },
+  ];
+
+  if (isM365) {
+    items.push(
+      {
+        label: 'Microsoft 365 Admin Center',
+        click: () => openCompanionView(svc.id, 'https://admin.cloud.microsoft/', 'm365-admin'),
+      },
+      {
+        label: 'Exchange Admin Center',
+        click: () => openCompanionView(svc.id, 'https://admin.exchange.microsoft.com/', 'exchange'),
+      },
+      {
+        label: 'Microsoft Entra ID (Azure AD)',
+        click: () => openCompanionView(svc.id, 'https://entra.microsoft.com/', 'entra'),
+      },
+      {
+        label: 'Microsoft Defender (Security)',
+        click: () => openCompanionView(svc.id, 'https://security.microsoft.com/', 'security'),
+      },
+      {
+        label: 'Microsoft Purview (Compliance)',
+        click: () => openCompanionView(svc.id, 'https://purview.microsoft.com/', 'purview'),
+      },
+      {
+        label: 'Microsoft Intune',
+        click: () => openCompanionView(svc.id, 'https://intune.microsoft.com/', 'intune'),
+      },
+      { type: 'separator' },
+      {
+        label: 'Microsoft Teams',
+        click: () => openCompanionView(svc.id, 'https://teams.microsoft.com/', 'teams'),
+      },
+      {
+        label: 'Microsoft 365 Apps Home',
+        click: () => openCompanionView(svc.id, 'https://m365.cloud.microsoft/', 'm365-home'),
+      }
+    );
+  } else if (isGoogle) {
+    items.push(
+      {
+        label: 'Google Admin Console',
+        click: () => openCompanionView(svc.id, 'https://admin.google.com/', 'google-admin'),
+      },
+      {
+        label: 'Google Drive',
+        click: () => openCompanionView(svc.id, 'https://drive.google.com/', 'drive'),
+      },
+      {
+        label: 'Google Calendar',
+        click: () => openCompanionView(svc.id, 'https://calendar.google.com/', 'calendar'),
+      }
+    );
+  }
+
+  if (comp && !comp.view.webContents.isDestroyed()) {
+    items.push(
+      { type: 'separator' },
+      {
+        label: 'Reload Active Portal',
+        click: () => comp.view.webContents.reload(),
+      },
+      {
+        label: 'Pop Out to Separate Window',
+        click: () => popoutCompanionView(svc.id),
+      },
+      {
+        label: 'Close Admin View (Free RAM)',
+        click: () => destroyCompanionView(svc.id),
+      }
+    );
+  }
+
+  Menu.buildFromTemplate(items).popup({ window: mainWindow });
+  return { ok: true };
+});
+
+ipcMain.handle('tabby:stack-context-menu', (event, stackId: string) => {
+  assertMainWindowSender(event);
+  if (typeof stackId !== 'string' || !mainWindow || mainWindow.isDestroyed()) return { ok: false };
+  const members = workspaceState.services
+    .filter((s) => s.stackId === stackId)
+    .sort((a, b) => a.order - b.order);
+  const stackMeta = workspaceState.stacks?.find((st) => st.id === stackId);
+  const stackName = stackMeta?.name || (stackId === 'stack-mail' ? 'Mail' : stackId.replace(/^stack-/, ''));
+
+  const syncStateToRenderer = () => {
+    saveWorkspaceState(workspaceState);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('tabby:state-updated', workspaceState);
+    }
+  };
+
+  const items: Electron.MenuItemConstructorOptions[] = [
+    { label: `${stackName} Stack  •  ${members.length} Isolated Accounts`, enabled: false },
+    { type: 'separator' },
+    {
+      label: `+ Add Account to ${stackName}…`,
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tabby:open-add-to-stack', stackId);
+        }
+      },
+    },
+    ...(members.length > 0
+      ? [
+          {
+            label: 'Jump to Account',
+            submenu: members.map((m) => {
+              const unread = runtimeStatuses.get(m.id)?.unreadCount || 0;
+              return {
+                label: `${m.badgeTag ? `[${m.badgeTag}] ` : ''}${m.name}${unread > 0 ? ` (${unread})` : ''}`,
+                click: () => {
+                  if (mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('tabby:focus-service', m.id);
+                  }
+                  activateService(m.id);
+                },
+              };
+            }),
+          },
+        ]
+      : []),
+    { type: 'separator' },
+    {
+      label: 'Reload Active Account in Stack',
+      enabled: members.some((m) => m.id === activeViewServiceId),
+      click: () => {
+        const active = members.find((m) => m.id === activeViewServiceId);
+        if (!active) return;
+        const view = ensureServiceView(active);
+        reloadServiceView(active, view.webContents, false);
+      },
+    },
+    {
+      label: 'Sleep Inactive Accounts in Stack (Free RAM)',
+      enabled: members.some((m) => m.id !== activeViewServiceId && serviceViews.has(m.id)),
+      click: () => {
+        for (const m of members) {
+          if (m.id !== activeViewServiceId) {
+            destroyServiceView(m.id);
+          }
+        }
+      },
+    },
+    { type: 'separator' },
+    {
+      label: `Ungroup "${stackName}" (Restore Separate Sidebar Icons)`,
+      click: () => {
+        for (const svc of workspaceState.services) {
+          if (svc.stackId === stackId) {
+            svc.stackId = undefined;
+          }
+        }
+        syncStateToRenderer();
+      },
+    },
+  ];
+
+  Menu.buildFromTemplate(items).popup({ window: mainWindow });
+  return { ok: true };
 });
 
 ipcMain.handle('tabby:copy-text', (event, text: string) => {
@@ -2891,7 +3607,17 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
     const clamped = Math.round(Math.min(2, Math.max(0.5, nextZoom)) * 100) / 100;
     svc.zoomFactor = clamped;
     serviceViews.get(svc.id)?.webContents.setZoomFactor(clamped);
+    companionViews.get(svc.id)?.view.webContents.setZoomFactor(clamped);
     syncStateToRenderer();
+  };
+  const openAccountPortalInView = (targetUrl: string, kind: string) => {
+    if (activeViewServiceId !== svc.id) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tabby:focus-service', svc.id);
+      }
+      activateService(svc.id);
+    }
+    openCompanionView(svc.id, targetUrl, kind);
   };
 
   const sessionTag = svc.sessionPartition.startsWith('persist:group-')
@@ -2906,40 +3632,41 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
       submenu: [
         {
           label: 'Microsoft 365 Admin Center',
-          click: () => openPopupWindow('https://admin.cloud.microsoft/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://admin.cloud.microsoft/', 'm365-admin'),
         },
         {
           label: 'Exchange Admin Center',
-          click: () => openPopupWindow('https://admin.exchange.microsoft.com/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://admin.exchange.microsoft.com/', 'exchange'),
         },
         {
           label: 'Microsoft Entra ID (Azure AD)',
-          click: () => openPopupWindow('https://entra.microsoft.com/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://entra.microsoft.com/', 'entra'),
         },
         {
           label: 'Microsoft Defender (Security)',
-          click: () => openPopupWindow('https://security.microsoft.com/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://security.microsoft.com/', 'security'),
         },
         {
           label: 'Microsoft Purview (Compliance)',
-          click: () => openPopupWindow('https://purview.microsoft.com/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://purview.microsoft.com/', 'purview'),
         },
         {
           label: 'Microsoft Intune',
-          click: () => openPopupWindow('https://intune.microsoft.com/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://intune.microsoft.com/', 'intune'),
         },
         { type: 'separator' },
         {
-          label: 'Outlook Webmail',
-          click: () => openPopupWindow('https://outlook.office.com/mail/', svc.sessionPartition, svc.name),
-        },
-        {
           label: 'Microsoft Teams',
-          click: () => openPopupWindow('https://teams.microsoft.com/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://teams.microsoft.com/', 'teams'),
         },
         {
           label: 'Microsoft 365 Apps Home',
-          click: () => openPopupWindow('https://m365.cloud.microsoft/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://m365.cloud.microsoft/', 'm365-home'),
+        },
+        { type: 'separator' },
+        {
+          label: 'Open M365 Admin in Separate Window',
+          click: () => openPopupWindow('https://admin.cloud.microsoft/', svc.sessionPartition, svc.name),
         },
       ],
     });
@@ -2953,29 +3680,64 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
       submenu: [
         {
           label: 'Google Admin Console',
-          click: () => openPopupWindow('https://admin.google.com/', svc.sessionPartition, svc.name),
-        },
-        { type: 'separator' },
-        {
-          label: 'Gmail',
-          click: () => openPopupWindow('https://mail.google.com/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://admin.google.com/', 'google-admin'),
         },
         {
           label: 'Google Drive',
-          click: () => openPopupWindow('https://drive.google.com/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://drive.google.com/', 'drive'),
         },
         {
           label: 'Google Calendar',
-          click: () => openPopupWindow('https://calendar.google.com/', svc.sessionPartition, svc.name),
+          click: () => openAccountPortalInView('https://calendar.google.com/', 'calendar'),
+        },
+        { type: 'separator' },
+        {
+          label: 'Open Google Admin in Separate Window',
+          click: () => openPopupWindow('https://admin.google.com/', svc.sessionPartition, svc.name),
         },
       ],
     });
+  }
+
+  const isMailLike = (s: ServiceInstance) =>
+    ['gmail', 'microsoft-365', 'outlook', 'proton-mail'].includes(s.presetId);
+  const unstackedMailCount = workspaceState.services.filter((s) => isMailLike(s) && !s.stackId).length;
+  const stackMenuItems: Electron.MenuItemConstructorOptions[] = [];
+  if (svc.stackId) {
+    stackMenuItems.push({
+      label: 'Move Out of Stack (Separate Sidebar Icon)',
+      click: () => {
+        svc.stackId = undefined;
+        syncStateToRenderer();
+      },
+    });
+  } else {
+    stackMenuItems.push({
+      label: 'Group into Mail Stack (Single Sidebar Icon + Top Tabs)',
+      click: () => {
+        svc.stackId = 'stack-mail';
+        syncStateToRenderer();
+      },
+    });
+    if (isMailLike(svc) && unstackedMailCount >= 2) {
+      stackMenuItems.push({
+        label: `Group All ${unstackedMailCount} Mailboxes into 1 Mail Icon`,
+        click: () => {
+          for (const item of workspaceState.services) {
+            if (isMailLike(item)) item.stackId = 'stack-mail';
+          }
+          syncStateToRenderer();
+        },
+      });
+    }
   }
 
   const menu = Menu.buildFromTemplate([
     { label: `${svc.name}${svc.badgeTag ? ` [${svc.badgeTag}]` : ''}  •  ${sessionTag}`, enabled: false },
     { type: 'separator' },
     ...(suiteMenuItems.length > 0 ? [...suiteMenuItems, { type: 'separator' as const }] : []),
+    ...stackMenuItems,
+    { type: 'separator' },
     {
       label: 'Reload',
       accelerator: 'CmdOrCtrl+R',
@@ -3030,6 +3792,7 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
     {
       label: 'Go to App Home URL',
       click: () => {
+        showPrimaryInboxView(svc.id);
         if (isAllowedWebUrl(svc.url)) getOrCreateWc().loadURL(svc.url).catch(() => {});
       },
     },
@@ -3041,6 +3804,7 @@ ipcMain.handle('tabby:service-context-menu', (event, serviceId: string) => {
       click: () => {
         svc.muted = !svc.muted;
         serviceViews.get(svc.id)?.webContents.setAudioMuted(svc.muted);
+        companionViews.get(svc.id)?.view.webContents.setAudioMuted(svc.muted);
         syncStateToRenderer();
       },
     },
@@ -3336,8 +4100,10 @@ function applyRemoteWorkspace(remote: TabbyWorkspaceState): void {
         ? remote.activeServiceId
         : safeServices[0]?.id ?? null;
 
+  const safeStacks = sanitizeIncomingStacks(remote.stacks);
   const merged: TabbyWorkspaceState = {
     ...remote,
+    ...(safeStacks ? { stacks: safeStacks } : { stacks: undefined }),
     services: safeServices,
     activeServiceId: keepActiveId,
     sidebarCollapsed: workspaceState.sidebarCollapsed,

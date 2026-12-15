@@ -353,6 +353,49 @@ describe('Tabby Core — URL, Protocol & Link Routing Policy (dist-electron/secu
     assert.equal(securityPolicy.sanitizeBadgeTag('o365'), 'O36');
     assert.equal(securityPolicy.sanitizeBadgeTag('  ---  '), undefined);
     assert.equal(securityPolicy.sanitizeBadgeTag(undefined), undefined);
+
+    // Sidebar stackId sanitization
+    assert.equal(securityPolicy.sanitizeStackId(' Stack-Mail! '), 'stack-mail');
+    assert.equal(securityPolicy.sanitizeStackId('stack_clients_01'), 'stack_clients_01');
+    assert.equal(securityPolicy.sanitizeStackId('   '), undefined);
+    assert.equal(securityPolicy.sanitizeStackId(null), undefined);
+
+    // In-view companion routing (M365 Admin/Exchange/Entra/Security/Purview/Intune/Teams & Google Admin/Drive)
+    assert.equal(securityPolicy.detectCompanionKind('https://admin.cloud.microsoft/'), 'm365-admin');
+    assert.equal(securityPolicy.detectCompanionKind('https://admin.exchange.microsoft.com/'), 'exchange');
+    assert.equal(securityPolicy.detectCompanionKind('https://entra.microsoft.com/'), 'entra');
+    assert.equal(securityPolicy.detectCompanionKind('https://security.microsoft.com/'), 'security');
+    assert.equal(securityPolicy.detectCompanionKind('https://purview.microsoft.com/'), 'purview');
+    assert.equal(securityPolicy.detectCompanionKind('https://intune.microsoft.com/'), 'intune');
+    assert.equal(securityPolicy.detectCompanionKind('https://teams.microsoft.com/'), 'teams');
+    assert.equal(securityPolicy.detectCompanionKind('https://admin.google.com/'), 'google-admin');
+    assert.equal(securityPolicy.detectCompanionKind('https://drive.google.com/'), 'drive');
+    assert.equal(securityPolicy.detectCompanionKind('https://example.com/'), 'companion');
+
+    assert.equal(
+      securityPolicy.isInViewCompanionTarget('https://admin.cloud.microsoft/', 'https://outlook.office.com/mail/', 'persist:service-m365-1'),
+      true
+    );
+    assert.equal(
+      securityPolicy.isInViewCompanionTarget('https://admin.exchange.microsoft.com/', 'https://outlook.office.com/mail/', 'persist:service-m365-1'),
+      true
+    );
+    assert.equal(
+      securityPolicy.isInViewCompanionTarget('https://outlook.office.com/mail/id/123', 'https://outlook.office.com/mail/', 'persist:service-m365-1'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isInViewCompanionTarget('https://admin.google.com/ac/home', 'https://mail.google.com/', 'persist:service-gmail-2'),
+      true
+    );
+    assert.equal(
+      securityPolicy.isInViewCompanionTarget('https://admin.cloud.microsoft/', 'https://web.whatsapp.com/', 'persist:service-whatsapp'),
+      false
+    );
+    assert.equal(
+      securityPolicy.isInViewCompanionTarget('https://example.com/', 'https://outlook.office.com/mail/', 'persist:service-m365-1'),
+      false
+    );
   });
 });
 

@@ -1,5 +1,6 @@
 import type {
   AppUpdateStatus,
+  CompanionViewStatus,
   ServerSyncStatus,
   ServiceInstance,
   ServiceRuntimeStatus,
@@ -35,6 +36,13 @@ export interface TabbyBridgeAPI {
   }) => Promise<{ ok: boolean; share: ShareLinkRecord }>;
   copyText: (text: string) => Promise<{ ok: boolean }>;
   openServiceContextMenu: (serviceId: string) => Promise<{ ok: boolean }>;
+  openStackContextMenu: (stackId: string) => Promise<{ ok: boolean }>;
+  openCompanion: (payload: { serviceId: string; url: string; kind?: string }) => Promise<{ ok: boolean }>;
+  showCompanionInbox: (serviceId: string) => Promise<{ ok: boolean }>;
+  closeCompanion: (serviceId: string) => Promise<{ ok: boolean }>;
+  popoutCompanion: (serviceId: string) => Promise<{ ok: boolean }>;
+  openCompanionMenu: (serviceId: string) => Promise<{ ok: boolean }>;
+  getCompanionStatuses: () => Promise<CompanionViewStatus[]>;
   syncGetStatus: () => Promise<ServerSyncStatus>;
   syncConnect: (payload: {
     serverUrl: string;
@@ -59,6 +67,8 @@ export interface TabbyBridgeAPI {
   stopFindInPage: () => Promise<{ ok: boolean }>;
   revealDownload: (filePath: string) => Promise<{ ok: boolean }>;
   onRuntimeUpdate: (cb: (status: ServiceRuntimeStatus) => void) => () => void;
+  onCompanionUpdate: (cb: (status: CompanionViewStatus) => void) => () => void;
+  onOpenAddToStack: (cb: (stackId: string) => void) => () => void;
   onFindResult: (cb: (result: { activeMatchOrdinal: number; matches: number }) => void) => () => void;
   onDownloadComplete: (cb: (info: { fileName: string; path: string; absPath?: string }) => void) => () => void;
   onShortcut: (cb: (shortcut: string) => void) => () => void;

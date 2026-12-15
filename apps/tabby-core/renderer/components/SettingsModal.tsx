@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import type { AppUpdateStatus, ServerSyncStatus, TabbyWorkspaceState } from '@tabby/shared';
+import { MAIL_STACK_ID, isMailboxService } from '../stackUtils';
 import {
   CloseIcon,
   CloudCheckIcon,
@@ -27,16 +28,17 @@ interface Props {
 }
 
 const SHORTCUT_ITEMS: Array<{ keys: string; desc: string }> = [
-  { keys: 'Ctrl + 1 … 9', desc: 'Jump directly to app #1 – #9 in sidebar' },
+  { keys: 'Ctrl + 1 … 9', desc: 'Jump directly to sidebar slot #1 – #9 (including Mail stack)' },
+  { keys: 'Alt + 1 … 9', desc: 'Switch between account tabs #1 – #9 inside the active Mail stack' },
   { keys: 'Ctrl + Tab', desc: 'Cycle to next app (Shift for previous)' },
-  { keys: 'Ctrl + F', desc: 'Find text inside current chat, email, or page' },
-  { keys: 'Ctrl + K', desc: 'Open Quick Switcher' },
+  { keys: 'Ctrl + F', desc: 'Find text inside current chat, email, or Admin page' },
+  { keys: 'Ctrl + K', desc: 'Open Quick Switcher (search by name, URL, or 2-letter tag)' },
   { keys: 'Ctrl + ,', desc: 'Open Tabby Settings' },
   { keys: 'Ctrl + + / - / 0', desc: 'Zoom in, zoom out, or reset zoom in active app' },
   { keys: 'Ctrl + Shift + B', desc: 'Show or hide top address bar' },
-  { keys: 'Ctrl + R / F5', desc: 'Reload current app (Shift = hard reload)' },
+  { keys: 'Ctrl + R / F5', desc: 'Reload current app or Admin view (Shift = hard reload)' },
   { keys: 'Alt + Shift + T', desc: 'Show or hide Tabby window globally (Windows)' },
-  { keys: 'Right-click app / link', desc: 'Open in Browser/Popup, Spellcheck, Zoom, Mute, Reset Login' },
+  { keys: 'Right-click app / tab', desc: 'Open M365/Google Admin, Group into Mail Stack, Zoom, Mute, Reset Login' },
 ];
 
 export const SettingsModal: React.FC<Props> = ({
@@ -466,6 +468,58 @@ export const SettingsModal: React.FC<Props> = ({
                   <span className="toggle-track" />
                 </label>
               </div>
+
+              <div className="settings-divider" />
+
+              {(() => {
+                const mailboxes = state.services.filter((s) => isMailboxService(s));
+                const stackedMailCount = mailboxes.filter((s) => s.stackId === MAIL_STACK_ID).length;
+                const unstackedMailCount = mailboxes.length - stackedMailCount;
+                return (
+                  <div className="setting-row">
+                    <div>
+                      <div className="setting-title">Single Mail Icon (Container Tabs)</div>
+                      <div className="setting-desc">
+                        {mailboxes.length === 0
+                          ? 'Add Gmail or Microsoft 365 accounts and group them under 1 sidebar icon with top account tabs.'
+                          : stackedMailCount > 0 && unstackedMailCount === 0
+                            ? `${stackedMailCount} mailbox${stackedMailCount === 1 ? '' : 'es'} grouped cleanly under 1 Mail sidebar icon.`
+                            : `Collapse all ${mailboxes.length} mailboxes into 1 Mail sidebar icon with top isolated tabs & 1-click Admin.`}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                      {unstackedMailCount > 0 && (
+                        <button
+                          className="btn btn-primary"
+                          onClick={() => {
+                            const nextServices = state.services.map((s) =>
+                              isMailboxService(s) ? { ...s, stackId: MAIL_STACK_ID } : s
+                            );
+                            onUpdateState({ ...state, services: nextServices });
+                            onToast(`Grouped ${mailboxes.length} mailboxes into 1 Mail icon`);
+                          }}
+                        >
+                          Group All ({mailboxes.length})
+                        </button>
+                      )}
+                      {stackedMailCount > 0 && (
+                        <button
+                          className="btn btn-secondary"
+                          onClick={() => {
+                            const nextServices = state.services.map((s) =>
+                              s.stackId === MAIL_STACK_ID ? { ...s, stackId: undefined } : s
+                            );
+                            onUpdateState({ ...state, services: nextServices });
+                            onToast('Restored mailboxes to separate sidebar icons');
+                          }}
+                        >
+                          Ungroup
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="settings-divider" />
 

@@ -16,6 +16,14 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     ipcRenderer.invoke('tabby:vault-share', payload),
   copyText: (text: string) => ipcRenderer.invoke('tabby:copy-text', text),
   openServiceContextMenu: (serviceId: string) => ipcRenderer.invoke('tabby:service-context-menu', serviceId),
+  openStackContextMenu: (stackId: string) => ipcRenderer.invoke('tabby:stack-context-menu', stackId),
+  openCompanion: (payload: { serviceId: string; url: string; kind?: string }) =>
+    ipcRenderer.invoke('tabby:companion-open', payload),
+  showCompanionInbox: (serviceId: string) => ipcRenderer.invoke('tabby:companion-show-inbox', serviceId),
+  closeCompanion: (serviceId: string) => ipcRenderer.invoke('tabby:companion-close', serviceId),
+  popoutCompanion: (serviceId: string) => ipcRenderer.invoke('tabby:companion-popout', serviceId),
+  openCompanionMenu: (serviceId: string) => ipcRenderer.invoke('tabby:companion-menu', serviceId),
+  getCompanionStatuses: () => ipcRenderer.invoke('tabby:get-companions'),
   syncGetStatus: () => ipcRenderer.invoke('tabby:sync-get-status'),
   syncConnect: (payload: { serverUrl: string; username: string; password: string }) =>
     ipcRenderer.invoke('tabby:sync-connect', payload),
@@ -39,6 +47,16 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     const handler = (_e: unknown, status: unknown) => cb(status);
     ipcRenderer.on('tabby:runtime-update', handler);
     return () => ipcRenderer.removeListener('tabby:runtime-update', handler);
+  },
+  onCompanionUpdate: (cb: (status: unknown) => void) => {
+    const handler = (_e: unknown, status: unknown) => cb(status);
+    ipcRenderer.on('tabby:companion-update', handler);
+    return () => ipcRenderer.removeListener('tabby:companion-update', handler);
+  },
+  onOpenAddToStack: (cb: (stackId: string) => void) => {
+    const handler = (_e: unknown, stackId: string) => cb(stackId);
+    ipcRenderer.on('tabby:open-add-to-stack', handler);
+    return () => ipcRenderer.removeListener('tabby:open-add-to-stack', handler);
   },
   onFindResult: (cb: (result: { activeMatchOrdinal: number; matches: number }) => void) => {
     const handler = (_e: unknown, result: { activeMatchOrdinal: number; matches: number }) => cb(result);

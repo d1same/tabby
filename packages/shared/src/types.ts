@@ -38,6 +38,8 @@ export interface ServiceInstance {
   customIconUrl?: string;
   /** Optional 1-3 character badge overlaid on the sidebar icon to distinguish multiple accounts (e.g., "AC", "PR", "WK") */
   badgeTag?: string;
+  /** Optional sidebar stack ID (e.g. "stack-mail") to collapse multiple accounts under 1 sidebar icon with top Container Tabs */
+  stackId?: string;
   /** Partition key: "persist:group-<name>" for shared login or "persist:service-<id>" for isolated session */
   sessionPartition: string;
   muted: boolean;
@@ -47,6 +49,14 @@ export interface ServiceInstance {
   hibernated?: boolean;
   order: number;
   createdAt: string;
+}
+
+export interface ServiceStack {
+  id: string;
+  name: string;
+  iconKey: string;
+  accentColor: string;
+  order: number;
 }
 
 export interface Workspace {
@@ -60,6 +70,8 @@ export interface TabbyWorkspaceState {
   version: number;
   workspaces: Workspace[];
   services: ServiceInstance[];
+  /** Optional named sidebar stacks (e.g. "Mail") that group multiple accounts under one sidebar icon */
+  stacks?: ServiceStack[];
   activeWorkspaceId: string;
   activeServiceId: string | null;
   sidebarCollapsed: boolean;
@@ -114,6 +126,20 @@ export interface ServiceRuntimeStatus {
   canGoBack: boolean;
   canGoForward: boolean;
   faviconUrl?: string;
+}
+
+export interface CompanionViewStatus {
+  serviceId: string;
+  /** True when the in-view companion (e.g. M365 Admin) is currently displayed instead of the primary inbox */
+  active: boolean;
+  /** True when a companion WebContentsView is loaded in memory for instant toggling */
+  open: boolean;
+  url: string;
+  kind: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
 }
 
 export interface VaultFileItem {

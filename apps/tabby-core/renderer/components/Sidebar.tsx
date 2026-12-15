@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import type { ServiceInstance, ServiceRuntimeStatus, Workspace } from '@tabby/shared';
+import type { ServiceInstance, ServiceRuntimeStatus, ServiceStack, Workspace } from '@tabby/shared';
 import { ServiceIcon } from './ServiceIcon';
+import { buildSidebarEntries } from '../stackUtils';
 import {
   BellIcon,
   BellOffIcon,
@@ -18,7 +19,9 @@ interface Props {
   workspaces: Workspace[];
   activeWorkspaceId: string;
   services: ServiceInstance[];
+  stacks?: ServiceStack[];
   activeServiceId: string | null;
+  lastActiveByStack: Record<string, string>;
   runtimeMap: Record<string, ServiceRuntimeStatus>;
   collapsed: boolean;
   dndEnabled: boolean;
@@ -27,8 +30,10 @@ interface Props {
   onToggleCollapse: () => void;
   onSelectWorkspace: (wsId: string) => void;
   onSelectService: (serviceId: string) => void;
-  onReorderServices: (fromServiceId: string, toServiceId: string) => void;
+  onSelectStack: (stackId: string, members: ServiceInstance[]) => void;
+  onReorderSidebarEntries: (fromEntryId: string, toEntryId: string) => void;
   onServiceContextMenu: (serviceId: string) => void;
+  onStackContextMenu: (stackId: string) => void;
   onOpenAdd: () => void;
   onOpenQuickSwitcher: () => void;
   onOpenFileVault: () => void;
@@ -58,7 +63,9 @@ export const Sidebar: React.FC<Props> = ({
   workspaces,
   activeWorkspaceId,
   services,
+  stacks,
   activeServiceId,
+  lastActiveByStack,
   runtimeMap,
   collapsed,
   dndEnabled,
@@ -67,8 +74,10 @@ export const Sidebar: React.FC<Props> = ({
   onToggleCollapse,
   onSelectWorkspace,
   onSelectService,
-  onReorderServices,
+  onSelectStack,
+  onReorderSidebarEntries,
   onServiceContextMenu,
+  onStackContextMenu,
   onOpenAdd,
   onOpenQuickSwitcher,
   onOpenFileVault,
@@ -82,6 +91,8 @@ export const Sidebar: React.FC<Props> = ({
   const visibleServices = services
     .filter((s) => activeWorkspaceId === 'all' || s.workspaceIds.includes(activeWorkspaceId))
     .sort((a, b) => a.order - b.order);
+
+  const sidebarEntries = buildSidebarEntries(visibleServices, stacks);
 
   return (
     <aside className={`sidebar ${collapsed ? 'collapsed' : ''}`}>
@@ -121,44 +132,132 @@ export const Sidebar: React.FC<Props> = ({
       </div>
 
       <div className="service-list">
-        {visibleServices.map((svc, idx) => {
+        {sidebarEntries.map((entry, idx) => {
+          const shortcutHint = idx < 9 ? ` (Ctrl+${idx + 1})` : '';
+          const isDragOver = dragOverId === entry.id && draggingId !== entry.id;
+
+          if (entry.kind === 'stack') {
+            const { stack, members } = entry;
+            const activeMember =
+              members.find((m) => m.id === activeServiceId) ||
+              members.find((m) => m.id === lastActiveByStack[stack.id]) ||
+              members[0];
+            const isActive = members.some((m) => m.id === activeServiceId);
+            const totalUnread = members.reduce((sum, m) => sum + (runtimeMap[m.id]?.unreadCount || 0), 0);
+            const anyUnreadDot = members.some((m) => Boolean(runtimeMap[m.id]?.hasUnreadDot));
+            const stackPillText =
+              isActive && activeMember?.badgeTag ? activeMember.badgeTag : String(members.length);
+            const stackPillColor =
+              isActive && activeMember?.badgeTag ? activeMember.accentColor || stack.accentColor : stack.accentColor;
+
+            return (
+              <button
+                key={entry.id}
+                draggable
+                onDragStart={(e) => {
+                  setDraggingId(entry.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', entry.id);
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverId !== entry.id) setDragOverId(entry.id);
+                }}
+                onDragLeave={() => {
+                  if (dragOverId === entry.id) setDragOverId(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const fromId = draggingId || e.dataTransfer.getData('text/plain');
+                  setDraggingId(null);
+                  setDragOverId(null);
+                  if (fromId && fromId !== entry.id) {
+                    onReorderSidebarEntries(fromId, entry.id);
+                  }
+                }}
+                onDragEnd={() => {
+                  setDraggingId(null);
+                  setDragOverId(null);
+                }}
+                className={`service-item stack-entry ${isActive ? 'active' : ''} ${draggingId === entry.id ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''}`}
+                onClick={() => onSelectStack(stack.id, members)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onStackContextMenu(stack.id);
+                }}
+                title={`${stack.name} (${members.length} isolated accounts${shortcutHint}) — Click to open tabs, right-click for Stack options`}
+              >
+                <span className="service-icon-wrap stack-icon-wrap">
+                  <ServiceIcon
+                    iconKey={stack.iconKey}
+                    accentColor={stack.accentColor}
+                    name={stack.name}
+                    size={collapsed ? 28 : 22}
+                  />
+                  <span
+                    className="service-tag-badge"
+                    style={{
+                      backgroundColor: stackPillColor,
+                      color: getBadgeTextColor(stackPillColor),
+                    }}
+                  >
+                    {stackPillText}
+                  </span>
+                </span>
+                <span className="service-label">
+                  {stack.name}
+                  <span className="service-meta-tag">
+                    {members.length} {members.length === 1 ? 'account' : 'accounts'}
+                    {isActive && activeMember ? ` · ${activeMember.name}` : ''}
+                  </span>
+                </span>
+                {totalUnread > 0 ? (
+                  <span className="unread-badge">{totalUnread > 99 ? '99+' : totalUnread}</span>
+                ) : anyUnreadDot ? (
+                  <span className="unread-dot" />
+                ) : null}
+              </button>
+            );
+          }
+
+          const svc = entry.service;
           const rt = runtimeMap[svc.id];
           const isActive = activeServiceId === svc.id;
           const groupLabel = formatPartitionLabel(svc.sessionPartition);
-          const shortcutHint = idx < 9 ? ` (Ctrl+${idx + 1})` : '';
           const tagHint = svc.badgeTag ? ` [${svc.badgeTag}]` : '';
-          const isDragOver = dragOverId === svc.id && draggingId !== svc.id;
+
           return (
             <button
-              key={svc.id}
+              key={entry.id}
               draggable
               onDragStart={(e) => {
-                setDraggingId(svc.id);
+                setDraggingId(entry.id);
                 e.dataTransfer.effectAllowed = 'move';
-                e.dataTransfer.setData('text/plain', svc.id);
+                e.dataTransfer.setData('text/plain', entry.id);
               }}
               onDragOver={(e) => {
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'move';
-                if (dragOverId !== svc.id) setDragOverId(svc.id);
+                if (dragOverId !== entry.id) setDragOverId(entry.id);
               }}
               onDragLeave={() => {
-                if (dragOverId === svc.id) setDragOverId(null);
+                if (dragOverId === entry.id) setDragOverId(null);
               }}
               onDrop={(e) => {
                 e.preventDefault();
                 const fromId = draggingId || e.dataTransfer.getData('text/plain');
                 setDraggingId(null);
                 setDragOverId(null);
-                if (fromId && fromId !== svc.id) {
-                  onReorderServices(fromId, svc.id);
+                if (fromId && fromId !== entry.id) {
+                  onReorderSidebarEntries(fromId, entry.id);
                 }
               }}
               onDragEnd={() => {
                 setDraggingId(null);
                 setDragOverId(null);
               }}
-              className={`service-item ${isActive ? 'active' : ''} ${draggingId === svc.id ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''}`}
+              className={`service-item ${isActive ? 'active' : ''} ${draggingId === entry.id ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''}`}
               onClick={() => onSelectService(svc.id)}
               onContextMenu={(e) => {
                 e.preventDefault();

@@ -122,6 +122,66 @@ export function sanitizeBadgeTag(raw: unknown): string | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+export function sanitizeStackId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 48);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+export function detectCompanionKind(rawUrl: string): string {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    if (host === 'admin.cloud.microsoft' || host === 'admin.microsoft.com') return 'm365-admin';
+    if (host === 'admin.exchange.microsoft.com') return 'exchange';
+    if (host === 'entra.microsoft.com' || host === 'portal.azure.com') return 'entra';
+    if (host === 'security.microsoft.com' || host === 'defender.microsoft.com') return 'security';
+    if (host === 'purview.microsoft.com' || host === 'compliance.microsoft.com') return 'purview';
+    if (host === 'intune.microsoft.com' || host === 'endpoint.microsoft.com') return 'intune';
+    if (host === 'teams.microsoft.com' || host === 'admin.teams.microsoft.com') return 'teams';
+    if (host === 'm365.cloud.microsoft' || host === 'www.office.com' || host === 'office.com') return 'm365-home';
+    if (host === 'admin.google.com') return 'google-admin';
+    if (host === 'drive.google.com' || host === 'docs.google.com') return 'drive';
+    if (host === 'calendar.google.com') return 'calendar';
+    return 'companion';
+  } catch {
+    return 'companion';
+  }
+}
+
+/**
+ * Determines whether a new-tab link opened from an email/suite service (e.g. Microsoft 365 9-dot waffle -> Admin)
+ * should open inside that account's in-view Companion switcher (keeping Inbox 1 click away) rather than spawning
+ * an external popup window.
+ */
+export function isInViewCompanionTarget(targetUrl: string, serviceUrl: string, partition: string): boolean {
+  try {
+    const tHost = new URL(targetUrl).hostname.toLowerCase();
+    const sHost = new URL(serviceUrl).hostname.toLowerCase();
+    if (tHost === sHost) return false;
+    const kind = detectCompanionKind(targetUrl);
+    if (kind === 'companion') return false;
+    if (
+      isMicrosoft365Url(serviceUrl) &&
+      ['m365-admin', 'exchange', 'entra', 'security', 'purview', 'intune', 'teams', 'm365-home'].includes(kind)
+    ) {
+      return true;
+    }
+    if (
+      (isGoogleSuiteUrl(serviceUrl) || isGoogleSessionPartition(partition)) &&
+      ['google-admin', 'drive', 'calendar'].includes(kind)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function isAllowedWebUrl(raw: string): boolean {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > 4096) return false;
   try {

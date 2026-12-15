@@ -793,6 +793,7 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
             { id: 'all', name: 'All', icon: 'grid', order: 0 },
             { id: 'ws-clients', name: 'Clients', icon: 'folder', order: 1 },
           ],
+          stacks: [{ id: 'stack-mail', name: 'Mail', iconKey: 'mail', accentColor: '#38BDF8', order: 0 }],
           services: [
             {
               id: 'svc-unraid',
@@ -821,6 +822,7 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
               workspaceIds: ['all', 'ws-clients'],
               accentColor: '#38BDF8',
               badgeTag: ' ac! ',
+              stackId: ' Stack-Mail! ',
               iconKey: 'microsoft-365',
               sessionPartition: 'persist:group-tenant-acme',
               muted: false,
@@ -848,13 +850,16 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
     const synced = (await getRes.json()) as {
       workspace: {
         workspaces: Array<{ id: string; name: string }>;
-        services: Array<{ name: string; customIconUrl?: string; badgeTag?: string; sessionPartition: string }>;
+        stacks?: Array<{ id: string; name: string }>;
+        services: Array<{ name: string; customIconUrl?: string; badgeTag?: string; stackId?: string; sessionPartition: string }>;
       };
     };
     assert.equal(synced.workspace.services[0].name, 'Unraid');
     assert.equal(synced.workspace.services[0].customIconUrl, validPng);
     assert.equal(synced.workspace.services[1].badgeTag, 'AC');
+    assert.equal(synced.workspace.services[1].stackId, 'stack-mail');
     assert.equal(synced.workspace.services[1].sessionPartition, 'persist:group-tenant-acme');
+    assert.equal(synced.workspace.stacks?.some((st) => st.id === 'stack-mail'), true);
     assert.equal(synced.workspace.workspaces.some((w) => w.id === 'ws-clients'), true);
 
     // Changing user password MUST immediately revoke the sync token

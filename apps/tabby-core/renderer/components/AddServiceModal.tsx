@@ -1,14 +1,30 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { SERVICE_CATALOG, type ServiceCategory, type ServiceInstance, type ServicePreset, type Workspace } from '@tabby/shared';
+import {
+  SERVICE_CATALOG,
+  type ServiceCategory,
+  type ServiceInstance,
+  type ServicePreset,
+  type ServiceStack,
+  type Workspace,
+} from '@tabby/shared';
 import { ServiceIcon } from './ServiceIcon';
 import { CloseIcon, GlobeIcon, PlusIcon, RefreshIcon } from './UiIcons';
+import {
+  MAIL_STACK_ID,
+  MAILBOX_PRESET_IDS,
+  isMailboxService,
+  listAvailableStacks,
+  slugifyStackId,
+} from '../stackUtils';
 
 interface Props {
   workspaces: Workspace[];
   services: ServiceInstance[];
+  stacks?: ServiceStack[];
+  defaultStackId?: string | null;
   editingService: ServiceInstance | null;
   onClose: () => void;
-  onSave: (service: ServiceInstance) => Promise<void> | void;
+  onSave: (service: ServiceInstance, newStack?: ServiceStack) => Promise<void> | void;
   onDelete?: (serviceId: string) => void;
 }
 
@@ -73,6 +89,8 @@ function isValidHttpUrlInput(raw: string): boolean {
 export const AddServiceModal: React.FC<Props> = ({
   workspaces,
   services,
+  stacks,
+  defaultStackId = null,
   editingService,
   onClose,
   onSave,
@@ -80,7 +98,9 @@ export const AddServiceModal: React.FC<Props> = ({
 }) => {
   const [step, setStep] = useState<'catalog' | 'form'>(editingService ? 'form' : 'catalog');
   const [query, setQuery] = useState('');
-  const [activeCat, setActiveCat] = useState<'all' | ServiceCategory>('all');
+  const [activeCat, setActiveCat] = useState<'all' | ServiceCategory>(
+    !editingService && defaultStackId === MAIL_STACK_ID ? 'mail-calendar' : 'all'
+  );
   const [quickUrl, setQuickUrl] = useState('');
 
   const [presetId, setPresetId] = useState(editingService?.presetId ?? 'custom');
@@ -106,6 +126,12 @@ export const AddServiceModal: React.FC<Props> = ({
     : 'isolated';
   const [sessionMode, setSessionMode] = useState(initialSessionMode);
   const [customProfileName, setCustomProfileName] = useState('');
+  const [stackSelection, setStackSelection] = useState<string>(
+    editingService?.stackId ?? defaultStackId ?? 'none'
+  );
+  const [newStackName, setNewStackName] = useState('');
+
+  const availableStacks = useMemo(() => listAvailableStacks(services, stacks), [services, stacks]);
 
   const existingCustomProfiles = useMemo(() => {
     const discovered = new Set<string>();
@@ -218,12 +244,29 @@ export const AddServiceModal: React.FC<Props> = ({
     setIconHint(null);
     setCategory(preset.category);
     setCustomProfileName('');
-    // If the user already has a Gmail / Outlook account in the default shared group, default the new one to Isolated
+    // If adding into a stack or the user already has a Gmail/Outlook account, default to Isolated
     // so adding a 2nd/3rd/7th email account never collides with the first account's login cookies!
     const alreadyHasMailPreset =
-      (preset.id === 'gmail' || preset.id === 'outlook') &&
-      services.some((s) => s.presetId === preset.id && s.sessionPartition === `persist:group-${preset.defaultSessionGroup}`);
+      Boolean(defaultStackId) ||
+      ((preset.id === 'gmail' || preset.id === 'outlook') &&
+        services.some(
+          (s) => s.presetId === preset.id && s.sessionPartition === `persist:group-${preset.defaultSessionGroup}`
+        ));
     setSessionMode(alreadyHasMailPreset ? 'isolated' : (preset.defaultSessionGroup ?? 'isolated'));
+
+    // Auto-default mailboxes into the single Mail icon stack if opened from a stack OR if user already has another mailbox
+    if (defaultStackId) {
+      setStackSelection(defaultStackId);
+    } else if (
+      MAILBOX_PRESET_IDS.has(preset.id) &&
+      (services.some((s) => s.stackId === MAIL_STACK_ID) || services.some((s) => isMailboxService(s)))
+    ) {
+      setStackSelection(MAIL_STACK_ID);
+    } else {
+      setStackSelection('none');
+    }
+    setNewStackName('');
+
     const ws =
       preset.category === 'messaging'
         ? ['all', 'chats']
@@ -252,6 +295,8 @@ export const AddServiceModal: React.FC<Props> = ({
     setCategory('custom');
     setSessionMode('isolated');
     setCustomProfileName('');
+    setStackSelection(defaultStackId ?? 'none');
+    setNewStackName('');
     setSelectedWorkspaces(['all', ...(workspaces.some((w) => w.id === 'home') ? ['home'] : [])]);
     setStep('form');
     if (raw) {
@@ -289,6 +334,29 @@ export const AddServiceModal: React.FC<Props> = ({
       }
     }
 
+    let resolvedStackId: string | undefined;
+    let createdStack: ServiceStack | undefined;
+    if (stackSelection === '__new_stack__') {
+      const label = newStackName.trim().slice(0, 32);
+      const slug = slugifyStackId(label);
+      if (!label || !slug) {
+        setFormError('Enter a name for the new sidebar stack (e.g. Mail, Work Mail, AI Tools).');
+        return;
+      }
+      resolvedStackId = slug;
+      if (!availableStacks.some((st) => st.id === slug)) {
+        createdStack = {
+          id: slug,
+          name: label,
+          iconKey: category === 'mail-calendar' ? 'mail' : iconKey || 'globe',
+          accentColor,
+          order: (stacks?.length ?? 0) + 1,
+        };
+      }
+    } else if (stackSelection && stackSelection !== 'none') {
+      resolvedStackId = stackSelection;
+    }
+
     const id = editingService?.id ?? `svc-${presetId}-${Date.now().toString(36)}`;
     const sessionPartition =
       resolvedGroupSlug === 'isolated' ? `persist:service-${id}` : `persist:group-${resolvedGroupSlug}`;
@@ -304,6 +372,7 @@ export const AddServiceModal: React.FC<Props> = ({
       workspaceIds: Array.from(new Set(['all', ...selectedWorkspaces])),
       accentColor,
       badgeTag: cleanBadgeTag || undefined,
+      stackId: resolvedStackId,
       iconKey,
       customIconUrl,
       sessionPartition,
@@ -316,7 +385,7 @@ export const AddServiceModal: React.FC<Props> = ({
     };
     setSaving(true);
     try {
-      await onSave(instance);
+      await onSave(instance, createdStack);
     } catch (err) {
       if (mountedRef.current) {
         setFormError(err instanceof Error ? err.message : 'Failed to save app');
@@ -555,6 +624,42 @@ export const AddServiceModal: React.FC<Props> = ({
                 {sessionMode !== '__new__' && (
                   <p className="form-hint">
                     Use <strong>Isolated Account</strong> for each separate email account (right-click its icon anytime to open its own M365 Admin or Google Admin), or create a <strong>Custom Named Profile</strong> to link Mail + Admin + Teams icons for the same tenant.
+                  </p>
+                )}
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="svc-stack">Sidebar Grouping (Single Icon + Top Account Tabs)</label>
+                <select id="svc-stack" value={stackSelection} onChange={(e) => setStackSelection(e.target.value)}>
+                  <option value="none">Separate Sidebar Icon (standalone)</option>
+                  {availableStacks.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      Group inside &ldquo;{st.name}&rdquo; (1 sidebar icon + top tabs)
+                    </option>
+                  ))}
+                  <option value="__new_stack__">+ Create New Sidebar Stack (e.g. Work Mail, AI Tools)…</option>
+                </select>
+                {stackSelection === '__new_stack__' && (
+                  <div style={{ marginTop: 8 }}>
+                    <input
+                      id="svc-new-stack-name"
+                      value={newStackName}
+                      maxLength={32}
+                      onChange={(e) => {
+                        setNewStackName(e.target.value);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder="e.g., Work Mail, Clients, AI Tools"
+                      autoFocus
+                    />
+                    <p className="form-hint">
+                      Every app placed in this stack collapses into 1 sidebar icon with top account tabs and combined unread count.
+                    </p>
+                  </div>
+                )}
+                {stackSelection !== '__new_stack__' && (
+                  <p className="form-hint">
+                    Put all your Gmail &amp; Office 365 accounts into <strong>Mail</strong> so your sidebar stays clean with 1 Mail icon and a top account switcher bar.
                   </p>
                 )}
               </div>

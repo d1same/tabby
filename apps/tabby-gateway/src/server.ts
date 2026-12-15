@@ -434,6 +434,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       if (customIconUrl === null) return null;
 
       const badgeTagRaw = typeof s.badgeTag === 'string' ? s.badgeTag.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3) : '';
+      const stackIdRaw = typeof s.stackId === 'string' ? s.stackId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 48) : '';
 
       services.push({
         id,
@@ -448,6 +449,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
         iconKey: String(s.iconKey ?? 'globe').trim().slice(0, 40),
         ...(customIconUrl ? { customIconUrl } : {}),
         ...(badgeTagRaw ? { badgeTag: badgeTagRaw } : {}),
+        ...(stackIdRaw ? { stackId: stackIdRaw } : {}),
         sessionPartition: partition,
         muted: Boolean(s.muted),
         notificationsEnabled: s.notificationsEnabled !== false,
@@ -457,6 +459,23 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
         createdAt: typeof s.createdAt === 'string' ? s.createdAt.slice(0, 64) : new Date().toISOString(),
       });
     }
+
+    const stacks = Array.isArray(input.stacks)
+      ? input.stacks
+          .filter((st): st is NonNullable<TabbyWorkspaceState['stacks']>[number] => Boolean(st && typeof st === 'object'))
+          .slice(0, 20)
+          .map((st, idx) => ({
+            id: String(st.id ?? '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 48),
+            name: String(st.name ?? '').trim().slice(0, 32),
+            iconKey: String(st.iconKey ?? 'mail').trim().slice(0, 40) || 'mail',
+            accentColor:
+              typeof st.accentColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(st.accentColor)
+                ? st.accentColor
+                : '#38BDF8',
+            order: Number.isFinite(Number(st.order)) ? Number(st.order) : idx,
+          }))
+          .filter((st) => st.id && st.name)
+      : undefined;
 
     const allowedSleep = new Set([0, 30, 60, 120]);
     const autoSleepMinutes = allowedSleep.has(Number(input.autoSleepMinutes))
@@ -469,6 +488,7 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
       version: 1,
       workspaces,
       services,
+      ...(stacks && stacks.length > 0 ? { stacks } : {}),
       activeWorkspaceId: typeof input.activeWorkspaceId === 'string' ? input.activeWorkspaceId.slice(0, 64) : 'all',
       activeServiceId: typeof input.activeServiceId === 'string' ? input.activeServiceId.slice(0, 96) : services[0]?.id ?? null,
       sidebarCollapsed: input.sidebarCollapsed !== false,
