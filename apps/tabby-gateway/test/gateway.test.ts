@@ -1776,4 +1776,96 @@ describe('Tabby Gateway — Security Audit & Regression Suite', () => {
       }
     }
   });
+
+  it('allows direct private-LAN origins and native sync clients alongside pinned TABBY_PUBLIC_URL while blocking forged public hosts and proxied mismatches', async () => {
+    const started = await startTestGateway({
+      authMode: 'hybrid',
+      publicUrl: 'https://tabby.example.com',
+      trustProxy: true,
+      trustedProxies: ['127.0.0.1/8', '::1/128'],
+    });
+    gw = started.gw;
+    dir = started.dir;
+
+    // 1. Direct LAN setup/login with matching LAN Origin succeeds even when TABBY_PUBLIC_URL is set
+    const setupRes = await fetch(`${started.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'lanadmin', password: 'LanPassword!9876', pin: '4321' }),
+    });
+    assert.equal(setupRes.status, 200, 'Direct private-LAN browser request must be allowed alongside TABBY_PUBLIC_URL');
+
+    // 2. Native desktop Server Sync (no Origin header) succeeds against TABBY_PUBLIC_URL server
+    const nativePairRes = await fetch(`${started.baseUrl}/api/workspace/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'lanadmin', password: 'LanPassword!9876', deviceName: 'Windows-PC' }),
+    });
+    assert.equal(nativePairRes.status, 200, 'Native Server Sync without Origin must pair successfully');
+    const nativePairJson = (await nativePairRes.json()) as { token: string };
+    assert.ok(nativePairJson.token);
+
+    // 3. Direct LAN Server Sync WITH matching LAN Origin also succeeds
+    const lanOriginPairRes = await fetch(`${started.baseUrl}/api/workspace/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: started.baseUrl },
+      body: JSON.stringify({ username: 'lanadmin', password: 'LanPassword!9876', deviceName: 'LAN-Browser' }),
+    });
+    assert.equal(lanOriginPairRes.status, 200, 'Direct private-LAN Origin must be allowed alongside TABBY_PUBLIC_URL');
+
+    // 4. Pinned TABBY_PUBLIC_URL origin itself is allowed
+    const publicOriginPairRes = await fetch(`${started.baseUrl}/api/workspace/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://tabby.example.com' },
+      body: JSON.stringify({ username: 'lanadmin', password: 'LanPassword!9876', deviceName: 'Public-Browser' }),
+    });
+    assert.equal(publicOriginPairRes.status, 200, 'Pinned TABBY_PUBLIC_URL origin must be allowed');
+
+    // 5. Cross-origin attacker is blocked
+    const evilOriginRes = await fetch(`${started.baseUrl}/api/workspace/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.attacker.example' },
+      body: JSON.stringify({ username: 'lanadmin', password: 'LanPassword!9876' }),
+    });
+    assert.equal(evilOriginRes.status, 403, 'Cross-origin attacker must still be blocked');
+
+    // 6. Proxied request (X-Forwarded-For present) with LAN Origin is NOT treated as direct LAN and is blocked
+    const proxiedLanOriginRes = await fetch(`${started.baseUrl}/api/workspace/pair`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.42',
+        Origin: started.baseUrl,
+      },
+      body: JSON.stringify({ username: 'lanadmin', password: 'LanPassword!9876' }),
+    });
+    assert.equal(proxiedLanOriginRes.status, 403, 'Proxied request with non-publicUrl Origin must be blocked');
+
+    // 7. DNS-rebinding / forged public Host header with matching public Origin is blocked
+    const dnsRebindStatus = await new Promise<number>((resolve, reject) => {
+      const target = new URL(started.baseUrl);
+      const body = JSON.stringify({ username: 'lanadmin', password: 'LanPassword!9876' });
+      const req = http.request(
+        {
+          hostname: target.hostname,
+          port: Number(target.port),
+          path: '/api/workspace/pair',
+          method: 'POST',
+          headers: {
+            Host: `evil.attacker.example:${target.port}`,
+            Origin: `http://evil.attacker.example:${target.port}`,
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        }
+      );
+      req.on('error', reject);
+      req.end(body);
+    });
+    assert.equal(dnsRebindStatus, 403, 'Forged public Host + Origin (DNS rebinding) must be blocked when TABBY_PUBLIC_URL is set');
+  });
 });

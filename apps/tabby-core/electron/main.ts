@@ -6364,7 +6364,6 @@ async function pushWorkspaceToServer(throwOnError = false, isConflictRetry = fal
   const activeConfig = syncConfig;
   const token = decryptSyncToken(activeConfig);
   if (!token) return;
-  const origin = new URL(activeConfig.serverUrl).origin;
 
   syncInProgress = true;
   pendingPushAfterSync = false;
@@ -6377,7 +6376,6 @@ async function pushWorkspaceToServer(throwOnError = false, isConflictRetry = fal
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
-        Origin: origin,
       },
       body: JSON.stringify({
         workspace: workspaceState,
@@ -6542,7 +6540,6 @@ ipcMain.handle(
   async (event, payload: { serverUrl: string; username: string; password: string; allowLanHttp?: boolean }) => {
     assertMainWindowSender(event);
     const serverUrl = normalizeServerBaseUrl(payload.serverUrl, Boolean(payload.allowLanHttp));
-    const origin = new URL(serverUrl).origin;
 
     syncInProgress = true;
     syncLastError = null;
@@ -6554,7 +6551,6 @@ ipcMain.handle(
         redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
-          Origin: origin,
         },
         body: JSON.stringify({
           username: payload.username,
@@ -6640,11 +6636,10 @@ ipcMain.handle('tabby:sync-disconnect', async (event) => {
     const token = decryptSyncToken(oldConfig);
     if (token) {
       try {
-        const origin = new URL(oldConfig.serverUrl).origin;
         const res = await fetch(`${oldConfig.serverUrl}/api/workspace/unpair`, {
           method: 'POST',
           redirect: 'manual',
-          headers: { Authorization: `Bearer ${token}`, Origin: origin },
+          headers: { Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(8000),
         });
         if (!res.ok) {

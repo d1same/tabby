@@ -4,7 +4,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { AuthManager } from './auth.js';
 import type { GatewayConfig } from './config.js';
-import { isProxiedHttps, isTrustedProxyIp } from './ipUtils.js';
+import { isPrivateOrLoopbackIp, isProxiedHttps, isProxiedRequest, isTrustedProxyIp } from './ipUtils.js';
 
 interface TrackedSocket {
   ws: WebSocket;
@@ -17,6 +17,29 @@ interface TrackedSocket {
 }
 
 const SAFE_HOST_RE = /^[a-z0-9.\[\]-]+(?::\d{1,5})?$/i;
+const SAFE_LAN_DNS_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
+function extractHostHeaderHostname(rawHost: string): string {
+  const host = rawHost.trim().toLowerCase();
+  if (!host || !SAFE_HOST_RE.test(host)) return '';
+  if (host.startsWith('[')) {
+    const closeIdx = host.indexOf(']');
+    if (closeIdx <= 1) return '';
+    return host.slice(1, closeIdx);
+  }
+  const colonIdx = host.indexOf(':');
+  return colonIdx >= 0 ? host.slice(0, colonIdx) : host;
+}
+
+function isPrivateLanHostHeader(rawHost: string): boolean {
+  const hostname = extractHostHeaderHostname(rawHost);
+  if (!hostname) return false;
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+  if (hostname.endsWith('.local') || hostname.endsWith('.lan')) {
+    return SAFE_LAN_DNS_RE.test(hostname);
+  }
+  return isPrivateOrLoopbackIp(hostname);
+}
 
 export function isAllowedFetchSite(req: IncomingMessage): boolean {
   const raw = req.headers['sec-fetch-site'];
@@ -28,25 +51,40 @@ export function isAllowedFetchSite(req: IncomingMessage): boolean {
 
 function buildAllowedOrigins(req: IncomingMessage, config: GatewayConfig): Set<string> {
   const allowed = new Set<string>();
-
-  // When TABBY_PUBLIC_URL is explicitly pinned, strictly allow only that origin (prevents Host header reflection)
-  if (config.publicUrl) {
-    try {
-      const pub = new URL(config.publicUrl);
-      allowed.add(pub.origin.toLowerCase());
-      return allowed;
-    } catch {
-      // fall through if publicUrl is malformed
-    }
-  }
-
   const expectedProto = isProxiedHttps(req, config) ? 'https:' : 'http:';
 
   const addHost = (rawHost: string | string[] | undefined) => {
     const val = (Array.isArray(rawHost) ? rawHost[0] : rawHost || '').split(',')[0].trim().toLowerCase();
     if (!val || !SAFE_HOST_RE.test(val)) return;
-    allowed.add(`${expectedProto}//${val}`);
+    try {
+      allowed.add(new URL(`${expectedProto}//${val}`).origin.toLowerCase());
+    } catch {
+      // ignore malformed host header
+    }
   };
+
+  // When TABBY_PUBLIC_URL is explicitly pinned, strictly allow that origin (prevents public Host header reflection /
+  // DNS rebinding), while still permitting direct non-proxied private-LAN access to a private IP / localhost / .local
+  // host so servers behind a public domain remain usable directly on the local network.
+  if (config.publicUrl) {
+    try {
+      const pub = new URL(config.publicUrl);
+      allowed.add(pub.origin.toLowerCase());
+      const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host || '';
+      const cleanedHost = rawHost.split(',')[0].trim().toLowerCase();
+      if (
+        cleanedHost &&
+        isPrivateOrLoopbackIp(req.socket?.remoteAddress) &&
+        !isProxiedRequest(req, config) &&
+        isPrivateLanHostHeader(cleanedHost)
+      ) {
+        addHost(cleanedHost);
+      }
+      return allowed;
+    } catch {
+      // fall through if publicUrl is malformed
+    }
+  }
 
   addHost(req.headers.host);
 
