@@ -1082,5 +1082,16 @@ describe('Tabby Core — Cloudflare Security Audit Hardening Guards', () => {
     const indexHtml = readRepoFile('apps/tabby-core/renderer/index.html');
     assert.match(indexHtml, /img-src 'self' data:;/);
     assert.doesNotMatch(indexHtml, /img-src[^;]*https:/);
+
+    // Server Sync URL policy: HTTPS & localhost allowed by default; private LAN HTTP requires explicit opt-in; public HTTP always blocked
+    assert.equal(securityPolicy.normalizeSyncServerUrl('https://tabby.example.com/'), 'https://tabby.example.com');
+    assert.equal(securityPolicy.normalizeSyncServerUrl('http://127.0.0.1:8080/'), 'http://127.0.0.1:8080');
+    assert.equal(securityPolicy.normalizeSyncServerUrl('http://localhost:8080'), 'http://localhost:8080');
+    assert.throws(() => securityPolicy.normalizeSyncServerUrl('http://10.1.20.2:8088'), /Allow HTTP on private LAN/i);
+    assert.throws(() => securityPolicy.normalizeSyncServerUrl('http://192.168.1.50:8080', false), /Allow HTTP on private LAN/i);
+    assert.equal(securityPolicy.normalizeSyncServerUrl('http://10.1.20.2:8088/', true), 'http://10.1.20.2:8088');
+    assert.equal(securityPolicy.normalizeSyncServerUrl('http://192.168.1.50:8080', true), 'http://192.168.1.50:8080');
+    assert.throws(() => securityPolicy.normalizeSyncServerUrl('http://example.com:8088', true), /HTTPS is required/i);
+    assert.throws(() => securityPolicy.normalizeSyncServerUrl('http://1.1.1.1:8088', true), /HTTPS is required/i);
   });
 });

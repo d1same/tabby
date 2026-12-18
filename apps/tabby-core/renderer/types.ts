@@ -66,6 +66,7 @@ export interface TabbyBridgeAPI {
     serverUrl: string;
     username: string;
     password: string;
+    allowLanHttp?: boolean;
   }) => Promise<{ ok: boolean; status: ServerSyncStatus; state: TabbyWorkspaceState }>;
   syncDisconnect: () => Promise<{ ok: boolean; status: ServerSyncStatus }>;
   syncPull: () => Promise<{ ok: boolean; status: ServerSyncStatus; state: TabbyWorkspaceState }>;

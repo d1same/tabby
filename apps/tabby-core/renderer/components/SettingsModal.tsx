@@ -73,6 +73,7 @@ export const SettingsModal: React.FC<Props> = ({
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [serverUrl, setServerUrl] = useState(syncStatus.serverUrl || '');
+  const [allowLanHttp, setAllowLanHttp] = useState(false);
   const [username, setUsername] = useState(syncStatus.username || '');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -89,6 +90,11 @@ export const SettingsModal: React.FC<Props> = ({
   const [editStackColor, setEditStackColor] = useState('#38BDF8');
   const [pendingImportMode, setPendingImportMode] = useState<'merge' | 'replace'>('merge');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const formatIpcError = (err: unknown, fallback: string): string => {
+    if (!(err instanceof Error) || !err.message) return fallback;
+    return err.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '');
+  };
 
   useEffect(() => {
     setSyncError(syncStatus.lastError);
@@ -379,13 +385,14 @@ export const SettingsModal: React.FC<Props> = ({
         serverUrl: serverUrl.trim(),
         username: username.trim(),
         password,
+        allowLanHttp,
       });
       setPassword('');
       onSyncStatusUpdated(res.status);
       onSyncStateReplaced(res.state);
       onToast('Connected & merged workspace with your Tabby server');
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Failed to connect to Tabby server');
+      setSyncError(formatIpcError(err, 'Failed to connect to Tabby server'));
     } finally {
       setBusy(false);
     }
@@ -400,7 +407,7 @@ export const SettingsModal: React.FC<Props> = ({
       onSyncStateReplaced(res.state);
       onToast('Pulled latest apps & icons from server');
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Pull failed');
+      setSyncError(formatIpcError(err, 'Pull failed'));
     } finally {
       setBusy(false);
     }
@@ -414,7 +421,7 @@ export const SettingsModal: React.FC<Props> = ({
       onSyncStatusUpdated(res.status);
       onToast('Pushed this PC workspace to server');
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Push failed');
+      setSyncError(formatIpcError(err, 'Push failed'));
     } finally {
       setBusy(false);
     }
@@ -428,7 +435,7 @@ export const SettingsModal: React.FC<Props> = ({
       onSyncStatusUpdated(res.status);
       onToast('Disconnected from server sync');
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Disconnect failed');
+      setSyncError(formatIpcError(err, 'Disconnect failed'));
     } finally {
       setBusy(false);
     }
@@ -1124,8 +1131,34 @@ export const SettingsModal: React.FC<Props> = ({
                           required
                           value={serverUrl}
                           onChange={(e) => setServerUrl(e.target.value)}
-                          placeholder="https://tabby.yourdomain.com or http://192.168.1.x:8080"
+                          placeholder="https://tabby.yourdomain.com or http://10.x.x.x:8080"
                         />
+                        <label
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            marginTop: 8,
+                            fontSize: 12,
+                            fontWeight: 500,
+                            color: serverUrl.trim().toLowerCase().startsWith('http://')
+                              ? '#fbbf24'
+                              : 'var(--text-muted)',
+                            cursor: 'pointer',
+                            textTransform: 'none',
+                            letterSpacing: 0,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={allowLanHttp}
+                            onChange={(e) => setAllowLanHttp(e.target.checked)}
+                            style={{ width: 14, height: 14, accentColor: '#f59e0b', margin: 0 }}
+                          />
+                          <span>
+                            Allow HTTP on private LAN (10.x / 192.168.x / 172.16–31.x / .local) — HTTPS is still required for public internet servers
+                          </span>
+                        </label>
                       </div>
                       <div className="form-grid-2">
                         <div className="form-field">

@@ -29,7 +29,7 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
   openCompanionMenu: (serviceId: string) => ipcRenderer.invoke('tabby:companion-menu', serviceId),
   getCompanionStatuses: () => ipcRenderer.invoke('tabby:get-companions'),
   syncGetStatus: () => ipcRenderer.invoke('tabby:sync-get-status'),
-  syncConnect: (payload: { serverUrl: string; username: string; password: string }) =>
+  syncConnect: (payload: { serverUrl: string; username: string; password: string; allowLanHttp?: boolean }) =>
     ipcRenderer.invoke('tabby:sync-connect', payload),
   syncDisconnect: () => ipcRenderer.invoke('tabby:sync-disconnect'),
   syncPull: () => ipcRenderer.invoke('tabby:sync-pull'),

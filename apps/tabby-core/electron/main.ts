@@ -63,6 +63,7 @@ import {
   isVaultService,
   matchKnownBrandIconKey,
   mergeWorkspaceStates,
+  normalizeSyncServerUrl,
   sanitizeBadgeTag,
   sanitizeStackId,
   scoreFaviconCandidate,
@@ -6116,17 +6117,8 @@ let syncLastError: string | null = null;
 let syncPushTimer: ReturnType<typeof setTimeout> | null = null;
 let syncPollTimer: ReturnType<typeof setInterval> | null = null;
 
-function normalizeServerBaseUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-  const parsed = new URL(withProto);
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Server URL must start with http:// or https://');
-  }
-  if (parsed.protocol === 'http:' && !isLoopbackUrl(parsed.toString())) {
-    throw new Error('HTTPS is required for Server Sync (HTTP is only allowed for localhost/127.0.0.1).');
-  }
-  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+function normalizeServerBaseUrl(raw: string, allowLanHttp = false): string {
+  return normalizeSyncServerUrl(raw, allowLanHttp);
 }
 
 function encryptSyncToken(plainToken: string): { encrypted: boolean; tokenData: string } {
@@ -6547,9 +6539,9 @@ ipcMain.handle('tabby:sync-get-status', (event) => {
 
 ipcMain.handle(
   'tabby:sync-connect',
-  async (event, payload: { serverUrl: string; username: string; password: string }) => {
+  async (event, payload: { serverUrl: string; username: string; password: string; allowLanHttp?: boolean }) => {
     assertMainWindowSender(event);
-    const serverUrl = normalizeServerBaseUrl(payload.serverUrl);
+    const serverUrl = normalizeServerBaseUrl(payload.serverUrl, Boolean(payload.allowLanHttp));
     const origin = new URL(serverUrl).origin;
 
     syncInProgress = true;

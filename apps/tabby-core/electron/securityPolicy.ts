@@ -364,6 +364,30 @@ export function isLoopbackUrl(rawUrl: string): boolean {
   }
 }
 
+export function normalizeSyncServerUrl(raw: string, allowLanHttp = false): string {
+  const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    throw new Error('Enter your Tabby Server URL');
+  }
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const parsed = new URL(withProto);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Server URL must start with http:// or https://');
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackUrl(parsed.toString())) {
+    if (isPrivateLanHost(parsed.toString())) {
+      if (!allowLanHttp) {
+        throw new Error(
+          'HTTPS is required by default. For a private LAN server (e.g. 10.x / 192.168.x), check "Allow HTTP on private LAN" below or use your HTTPS URL.'
+        );
+      }
+    } else {
+      throw new Error('HTTPS is required for remote internet servers (HTTP is only allowed for localhost or opted-in private LAN addresses).');
+    }
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+}
+
 export function isGoogleSessionPartition(partition: string): boolean {
   return (
     partition === 'persist:group-google' ||
