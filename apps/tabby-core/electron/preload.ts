@@ -38,6 +38,7 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     ipcRenderer.invoke('tabby:preview-site-icon', payload),
   refreshAllIcons: () => ipcRenderer.invoke('tabby:refresh-all-icons'),
   sleepInactiveTabs: () => ipcRenderer.invoke('tabby:sleep-inactive-tabs'),
+  getMemoryStats: () => ipcRenderer.invoke('tabby:get-memory-stats'),
   setStartOnLogin: (enabled: boolean) => ipcRenderer.invoke('tabby:set-start-on-login', enabled),
   updateGetStatus: () => ipcRenderer.invoke('tabby:update-get-status'),
   updateCheck: () => ipcRenderer.invoke('tabby:update-check'),

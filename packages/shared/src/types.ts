@@ -58,6 +58,8 @@ export interface ServiceStack {
   accentColor: string;
   /** Optional 1-3 character badge overlaid on the collapsed sidebar stack icon (e.g., "PER", "CLI") */
   badgeTag?: string;
+  /** When false, accounts in this stack load on-demand and auto-sleep when idle instead of staying awake in RAM */
+  keepAlive?: boolean;
   order: number;
 }
 
@@ -146,6 +148,26 @@ export interface CompanionViewStatus {
   loading: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
+}
+
+export interface ServiceMemoryUsage {
+  serviceId: string;
+  name: string;
+  stackId?: string;
+  loaded: boolean;
+  active: boolean;
+  memoryMb: number;
+  companionMemoryMb: number;
+  hasCompanion: boolean;
+  protectedFromSleep: boolean;
+}
+
+export interface TabbyMemorySnapshot {
+  totalMemoryMb: number;
+  processCount: number;
+  loadedTabCount: number;
+  loadedCompanionCount: number;
+  services: ServiceMemoryUsage[];
 }
 
 export interface VaultFileItem {

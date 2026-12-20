@@ -541,6 +541,37 @@ describe('Tabby Core — Vault Isolation, Cookie Persistence & Auto-Sleep (dist-
     );
     assert.equal(securityPolicy.isProtectedFromAutoSleep(youtubeSvc), false);
     assert.equal(securityPolicy.isProtectedFromAutoSleep(makeService({ presetId: 'custom', category: 'custom' })), false);
+
+    // Muted mail/chat accounts and On-Demand (keepAlive: false) stacks can auto-sleep & skip startup preload
+    const mutedMail = makeService({
+      presetId: 'microsoft-365',
+      category: 'mail-calendar',
+      notificationsEnabled: false,
+    });
+    assert.equal(securityPolicy.isProtectedFromAutoSleep(mutedMail), false);
+    assert.equal(securityPolicy.isAutoStartService(mutedMail), false);
+    assert.equal(securityPolicy.isOtpAutoCopyEligible(mutedMail), true);
+
+    const stacks = [
+      { id: 'stack-personal-mail', name: 'Personal Mail', iconKey: 'mail', accentColor: '#38BDF8', order: 1 },
+      { id: 'stack-client-o365', name: 'Client O365', iconKey: 'microsoft-365', accentColor: '#F59E0B', keepAlive: false, order: 2 },
+    ];
+    const personalMail = makeService({ presetId: 'gmail', category: 'mail-calendar', stackId: 'stack-personal-mail' });
+    const clientO365 = makeService({ presetId: 'microsoft-365', category: 'mail-calendar', stackId: 'stack-client-o365' });
+    assert.equal(securityPolicy.isProtectedFromAutoSleep(personalMail, stacks), true);
+    assert.equal(securityPolicy.isAutoStartService(personalMail, stacks), true);
+    assert.equal(securityPolicy.isProtectedFromAutoSleep(clientO365, stacks), false);
+    assert.equal(securityPolicy.isAutoStartService(clientO365, stacks), false);
+    assert.equal(securityPolicy.isOtpAutoCopyEligible(clientO365), true);
+
+    // Structural RAM-efficiency guards: keep Chromium backgrounding / Efficiency Mode enabled & prevent zombie unload leaks
+    const mainSrc = fs.readFileSync(path.join(CORE_DIR, 'electron', 'main.ts'), 'utf8');
+    assert.equal(mainSrc.includes("appendSwitch('disable-background-timer-throttling')"), false);
+    assert.equal(mainSrc.includes("appendSwitch('disable-backgrounding-occluded-windows')"), false);
+    assert.equal(mainSrc.includes("appendSwitch('disable-renderer-backgrounding')"), false);
+    assert.ok(mainSrc.includes("will-prevent-unload"), 'forceCloseWebContents must bypass beforeunload to avoid zombie renderers');
+    assert.ok(mainSrc.includes("mainWindow.on('hide'"), 'mainWindow must hide active views when sent to tray');
+    assert.ok(mainSrc.includes("mainWindow.on('minimize'"), 'mainWindow must hide active views when minimized');
   });
 });
 

@@ -777,13 +777,14 @@ export function createGatewayServer(overrides: Partial<GatewayConfig> = {}): Gat
                   ? st.accentColor
                   : '#38BDF8',
               ...(stBadgeTag ? { badgeTag: stBadgeTag } : {}),
+              ...(st.keepAlive === false ? { keepAlive: false } : {}),
               order: Number.isFinite(Number(st.order)) ? Number(st.order) : idx,
             };
           })
           .filter((st) => st.id && st.name)
       : undefined;
 
-    const allowedSleep = new Set([0, 30, 60, 120]);
+    const allowedSleep = new Set([0, 15, 30, 60, 120]);
     const autoSleepMinutes = allowedSleep.has(Number(input.autoSleepMinutes))
       ? Number(input.autoSleepMinutes)
       : 60;

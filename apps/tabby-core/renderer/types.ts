@@ -6,6 +6,7 @@ import type {
   ServiceRuntimeStatus,
   ServiceStack,
   ShareLinkRecord,
+  TabbyMemorySnapshot,
   TabbyWorkspaceState,
   VaultFileItem,
 } from '@tabby/shared';
@@ -77,6 +78,7 @@ export interface TabbyBridgeAPI {
   }) => Promise<{ iconDataUrl: string | null; brandIconKey: string | null }>;
   refreshAllIcons: () => Promise<{ ok: boolean; count: number; state: TabbyWorkspaceState }>;
   sleepInactiveTabs: () => Promise<{ ok: boolean; slept: number }>;
+  getMemoryStats: () => Promise<TabbyMemorySnapshot>;
   setStartOnLogin: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean }>;
   updateGetStatus: () => Promise<AppUpdateStatus>;
   updateCheck: () => Promise<AppUpdateStatus>;

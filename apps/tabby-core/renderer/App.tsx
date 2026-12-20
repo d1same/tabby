@@ -28,7 +28,7 @@ const DEFAULT_SYNC_STATUS: ServerSyncStatus = {
 };
 
 const DEFAULT_UPDATE_STATUS: AppUpdateStatus = {
-  currentVersion: '1.3.8',
+  currentVersion: '1.3.9',
   latestVersion: null,
   status: 'idle',
   progress: 0,

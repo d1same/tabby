@@ -659,9 +659,27 @@ if (!isGoogleAuthHost()) {
   }
 }
 
+function isSupportedWebmailHost(): boolean {
+  try {
+    const host = (window.location?.hostname || '').toLowerCase();
+    return (
+      host === 'mail.google.com' ||
+      host === 'outlook.office.com' ||
+      host === 'outlook.office365.com' ||
+      host === 'outlook.cloud.microsoft' ||
+      host === 'outlook.live.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
 function startTitleReporting() {
   reportTitle();
-  probeWebmailInboxUnread();
+  const trackWebmailDom = isSupportedWebmailHost();
+  if (trackWebmailDom) {
+    probeWebmailInboxUnread();
+  }
   let titleObserver: MutationObserver | null = null;
   const attachTitleObserver = () => {
     titleObserver?.disconnect();
@@ -679,8 +697,30 @@ function startTitleReporting() {
     });
     headObserver.observe(document.head, { childList: true });
   }
-  setInterval(reportTitle, 3000);
-  setInterval(probeWebmailInboxUnread, 4000);
+  // MutationObserver catches real-time title updates immediately; keep a gentle fallback timer only when visible
+  setInterval(() => {
+    if (!document.hidden) reportTitle();
+  }, 15_000);
+
+  if (trackWebmailDom) {
+    let hiddenTick = 0;
+    setInterval(() => {
+      if (document.hidden) {
+        hiddenTick = (hiddenTick + 1) % 4;
+        if (hiddenTick !== 0) return;
+      } else {
+        hiddenTick = 0;
+      }
+      probeWebmailInboxUnread();
+    }, 6000);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      reportTitle();
+      if (trackWebmailDom) probeWebmailInboxUnread();
+    }
+  });
 }
 
 if (document.readyState === 'loading') {

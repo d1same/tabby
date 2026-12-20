@@ -30,8 +30,10 @@ import type {
   CompanionViewStatus,
   ServerSyncStatus,
   ServiceInstance,
+  ServiceMemoryUsage,
   ServiceRuntimeStatus,
   ServiceStack,
+  TabbyMemorySnapshot,
   TabbyWorkspaceState,
 } from '@tabby/shared';
 import {
@@ -131,9 +133,8 @@ if (IS_DOCKER) {
   app.commandLine.appendSwitch('disable-smooth-scrolling');
   app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 }
-app.commandLine.appendSwitch('disable-background-timer-throttling');
-app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
-app.commandLine.appendSwitch('disable-renderer-backgrounding');
+// Keep Chromium renderer backgrounding, V8 MemoryReducer, and Windows Efficiency Mode (EcoQoS) enabled so
+// hidden tabs release GPU surfaces & compact JS heaps automatically; WebSocket/Push notifications still wake tabs.
 
 // Capture Electron's genuine unmodified User-Agent before any per-session customization.
 // Measured in 2026 Electron testing (stablyai/orca#11518): laundering the UA to byte-match stock
@@ -473,8 +474,36 @@ interface CompanionEntry {
   loading: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
+  lastActiveAt: number;
 }
 const companionViews = new Map<string, CompanionEntry>();
+const preloadThrottleTimers = new Map<string, NodeJS.Timeout>();
+
+function clearPreloadThrottleTimer(serviceId: string): void {
+  const timer = preloadThrottleTimers.get(serviceId);
+  if (timer) {
+    clearTimeout(timer);
+    preloadThrottleTimers.delete(serviceId);
+  }
+}
+
+function forceCloseWebContents(wc: Electron.WebContents): void {
+  if (wc.isDestroyed()) return;
+  // Bypass page beforeunload prompts when intentionally sleeping or destroying a tab so Chromium
+  // never leaves orphaned zombie renderer processes consuming RAM after Tabby drops the view.
+  wc.once('will-prevent-unload', (ev) => {
+    ev.preventDefault();
+  });
+  try {
+    wc.close({ waitForBeforeUnload: false });
+  } catch {
+    try {
+      wc.close();
+    } catch {
+      // ignore
+    }
+  }
+}
 
 function getCompanionStatusSnapshot(serviceId: string): CompanionViewStatus {
   const entry = companionViews.get(serviceId);
@@ -636,6 +665,7 @@ function sanitizeIncomingStacks(rawStacks: unknown): ServiceStack[] | undefined 
           ? item.accentColor
           : '#38BDF8',
       ...(badgeTag ? { badgeTag } : {}),
+      ...(item.keepAlive === false ? { keepAlive: false } : {}),
       order: Number.isFinite(Number(item.order)) ? Number(item.order) : i,
     });
   }
@@ -2899,11 +2929,15 @@ function isSafeDownloadMediaUrl(rawUrl: string): boolean {
   return isAllowedWebUrl(rawUrl) || rawUrl.startsWith('blob:') || rawUrl.startsWith('data:');
 }
 
-function ensureServiceView(initialService: ServiceInstance): WebContentsView {
+function ensureServiceView(
+  initialService: ServiceInstance,
+  options?: { backgroundPreload?: boolean }
+): WebContentsView {
   const existing = serviceViews.get(initialService.id);
   if (existing) return existing;
 
   const serviceId = initialService.id;
+  const isBackgroundPreload = Boolean(options?.backgroundPreload);
   const getLiveService = () => workspaceState.services.find((s) => s.id === serviceId) ?? initialService;
 
   configurePartitionSession(initialService.sessionPartition, initialService.url);
@@ -2916,7 +2950,9 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
-      backgroundThrottling: false,
+      // Keep backgroundThrottling enabled so hidden tabs compact V8 heaps & enter Windows Efficiency Mode;
+      // background-preloaded tabs get a brief unthrottled hydration window before switching to throttled mode.
+      backgroundThrottling: !isBackgroundPreload,
     },
   });
 
@@ -2927,6 +2963,28 @@ function ensureServiceView(initialService: ServiceInstance): WebContentsView {
   wc.setZoomFactor(initialService.zoomFactor || 1);
   attachRemoteFilePicker(wc, initialService);
 
+  if (isBackgroundPreload) {
+    const enableThrottling = () => {
+      clearPreloadThrottleTimer(serviceId);
+      if (!wc.isDestroyed()) {
+        try {
+          wc.setBackgroundThrottling(true);
+        } catch {
+          // ignore if webContents already closing
+        }
+      }
+    };
+    const fallbackTimer = setTimeout(enableThrottling, 20_000);
+    preloadThrottleTimers.set(serviceId, fallbackTimer);
+    wc.once('did-finish-load', () => {
+      clearPreloadThrottleTimer(serviceId);
+      const settleTimer = setTimeout(enableThrottling, 6_000);
+      preloadThrottleTimers.set(serviceId, settleTimer);
+    });
+    wc.once('destroyed', () => clearPreloadThrottleTimer(serviceId));
+  }
+
+  serviceLastActiveAt.set(serviceId, Date.now());
   webContentsToServiceId.set(wc.id, serviceId);
   const status = getOrCreateRuntimeStatus(initialService);
   status.loaded = true;
@@ -3472,6 +3530,7 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
       existing.view.webContents.setUserAgent(getUserAgentForPartition(svc.sessionPartition, targetUrl));
       existing.view.webContents.loadURL(targetUrl).catch(() => {});
     }
+    existing.lastActiveAt = Date.now();
     emitCompanionStatus(serviceId);
     layoutActiveView(true);
     return true;
@@ -3486,7 +3545,7 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
-      backgroundThrottling: false,
+      backgroundThrottling: true,
     },
   });
   view.setBackgroundColor('#0c0f14');
@@ -3509,6 +3568,7 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
     loading: true,
     canGoBack: false,
     canGoForward: false,
+    lastActiveAt: Date.now(),
   };
   companionViews.set(serviceId, entry);
 
@@ -3762,6 +3822,7 @@ function showPrimaryInboxView(serviceId: string): void {
   const entry = companionViews.get(serviceId);
   if (!entry || !entry.active) return;
   entry.active = false;
+  entry.lastActiveAt = Date.now();
   emitCompanionStatus(serviceId);
   if (activeViewServiceId === serviceId) {
     layoutActiveView(true);
@@ -3776,7 +3837,7 @@ function destroyCompanionView(serviceId: string): void {
   }
   if (!entry.view.webContents.isDestroyed()) {
     companionWebContentsToServiceId.delete(entry.view.webContents.id);
-    entry.view.webContents.close();
+    forceCloseWebContents(entry.view.webContents);
   }
   companionViews.delete(serviceId);
   emitCompanionStatus(serviceId);
@@ -3812,10 +3873,11 @@ function layoutActiveView(shouldFocus = false): void {
     width: Math.round(contentBounds.width),
     height: Math.round(contentBounds.height),
   };
-  const hasVisibleBounds = contentVisible && contentBounds.width > 0 && contentBounds.height > 0;
+  const windowShowing = IS_DOCKER || (!mainWindow.isMinimized() && mainWindow.isVisible());
+  const hasVisibleBounds = windowShowing && contentVisible && contentBounds.width > 0 && contentBounds.height > 0;
 
   for (const [id, view] of serviceViews.entries()) {
-    const isFullscreenTarget = fullscreenServiceId !== null && id === fullscreenServiceId;
+    const isFullscreenTarget = windowShowing && fullscreenServiceId !== null && id === fullscreenServiceId;
     const compActive = Boolean(companionViews.get(id)?.active);
     const shouldShow =
       isFullscreenTarget ||
@@ -3868,11 +3930,22 @@ function runIdleTabAutoSleep(): void {
   const sleepMinutes = workspaceState.autoSleepMinutes ?? 60;
   if (sleepMinutes <= 0) return;
   const thresholdMs = sleepMinutes * 60_000;
+  const companionThresholdMs = Math.min(15, sleepMinutes) * 60_000;
   const now = Date.now();
+
+  // Auto-sleep hidden Admin/Companion views aggressively (max 15m idle) — logins stay persisted in the cookie jar
+  for (const [id, entry] of Array.from(companionViews.entries())) {
+    const isVisibleCompanion = id === activeViewServiceId && entry.active;
+    if (isVisibleCompanion) continue;
+    if (entry.lastActiveAt > 0 && now - entry.lastActiveAt >= companionThresholdMs) {
+      destroyCompanionView(id);
+    }
+  }
+
   for (const id of Array.from(serviceViews.keys())) {
     if (id === activeViewServiceId) continue;
     const svc = workspaceState.services.find((s) => s.id === id);
-    if (!svc || isProtectedFromAutoSleep(svc)) continue;
+    if (!svc || isProtectedFromAutoSleep(svc, workspaceState.stacks)) continue;
     const lastActive = serviceLastActiveAt.get(id) ?? 0;
     if (lastActive > 0 && now - lastActive >= thresholdMs) {
       destroyServiceView(id);
@@ -3890,8 +3963,13 @@ function scheduleLayoutActiveView(): void {
 }
 
 function activateService(serviceId: string | null): void {
+  const now = Date.now();
   if (activeViewServiceId) {
-    serviceLastActiveAt.set(activeViewServiceId, Date.now());
+    serviceLastActiveAt.set(activeViewServiceId, now);
+    const prevComp = companionViews.get(activeViewServiceId);
+    if (prevComp && prevComp.active) {
+      prevComp.lastActiveAt = now;
+    }
   }
   activeViewServiceId = serviceId;
   workspaceState.activeServiceId = serviceId;
@@ -3902,7 +3980,11 @@ function activateService(serviceId: string | null): void {
   }
 
   if (serviceId) {
-    serviceLastActiveAt.set(serviceId, Date.now());
+    serviceLastActiveAt.set(serviceId, now);
+    const nextComp = companionViews.get(serviceId);
+    if (nextComp && nextComp.active) {
+      nextComp.lastActiveAt = now;
+    }
     const svc = workspaceState.services.find((s) => s.id === serviceId);
     if (svc) {
       ensureServiceView(svc);
@@ -3913,6 +3995,7 @@ function activateService(serviceId: string | null): void {
 
 function destroyServiceView(serviceId: string): void {
   destroyCompanionView(serviceId);
+  clearPreloadThrottleTimer(serviceId);
   if (fullscreenServiceId === serviceId) {
     fullscreenServiceId = null;
     if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()) {
@@ -3930,7 +4013,7 @@ function destroyServiceView(serviceId: string): void {
     mainWindow.contentView.removeChildView(view);
   }
   webContentsToServiceId.delete(view.webContents.id);
-  view.webContents.close();
+  forceCloseWebContents(view.webContents);
   serviceViews.delete(serviceId);
   const status = runtimeStatuses.get(serviceId);
   if (status) {
@@ -4251,7 +4334,7 @@ function scheduleStartupBackgroundPreload(initialDelayMs = 2500): void {
     startupPreloadRunning = true;
 
     const queue = workspaceState.services
-      .filter((svc) => isAutoStartService(svc) && !serviceViews.has(svc.id))
+      .filter((svc) => isAutoStartService(svc, workspaceState.stacks) && !serviceViews.has(svc.id))
       .sort((a, b) => a.order - b.order)
       .map((s) => s.id);
 
@@ -4274,8 +4357,8 @@ function scheduleStartupBackgroundPreload(initialDelayMs = 2500): void {
 
       const nextId = queue[index++];
       const liveSvc = workspaceState.services.find((s) => s.id === nextId);
-      if (liveSvc && isAutoStartService(liveSvc) && !serviceViews.has(liveSvc.id)) {
-        ensureServiceView(liveSvc);
+      if (liveSvc && isAutoStartService(liveSvc, workspaceState.stacks) && !serviceViews.has(liveSvc.id)) {
+        ensureServiceView(liveSvc, { backgroundPreload: true });
         layoutActiveView(false);
       }
 
@@ -4418,6 +4501,8 @@ async function createMainWindow(): Promise<void> {
     });
     mainWindow.on('show', () => layoutActiveView(true));
     mainWindow.on('restore', () => layoutActiveView(true));
+    mainWindow.on('hide', () => layoutActiveView(false));
+    mainWindow.on('minimize', () => layoutActiveView(false));
     mainWindow.on('focus', () => {
       // Forward focus into active chat/app (or active companion view) so keyboard shortcuts work immediately after Alt-Tab
       if (contentVisible && activeViewServiceId) {
@@ -6713,7 +6798,72 @@ ipcMain.handle('tabby:sleep-inactive-tabs', (event) => {
       slept += 1;
     }
   }
+  for (const [id, entry] of Array.from(companionViews.entries())) {
+    if (id !== activeViewServiceId || !entry.active) {
+      destroyCompanionView(id);
+      slept += 1;
+    }
+  }
   return { ok: true, slept };
+});
+
+ipcMain.handle('tabby:get-memory-stats', (event): TabbyMemorySnapshot => {
+  assertMainWindowSender(event);
+  const metrics = app.getAppMetrics();
+  const memMbByPid = new Map<number, number>();
+  let totalKb = 0;
+  for (const m of metrics) {
+    const kb = Math.max(0, Number(m.memory?.workingSetSize) || 0);
+    totalKb += kb;
+    memMbByPid.set(m.pid, Math.round(kb / 1024));
+  }
+
+  const services: ServiceMemoryUsage[] = workspaceState.services
+    .map((svc) => {
+      const view = serviceViews.get(svc.id);
+      const comp = companionViews.get(svc.id);
+      const loaded = Boolean(view && !view.webContents.isDestroyed());
+      const hasCompanion = Boolean(comp && !comp.view.webContents.isDestroyed());
+      let memoryMb = 0;
+      let companionMemoryMb = 0;
+      if (loaded && view) {
+        try {
+          const pid = view.webContents.getOSProcessId();
+          memoryMb = memMbByPid.get(pid) ?? 0;
+        } catch {
+          memoryMb = 0;
+        }
+      }
+      if (hasCompanion && comp) {
+        try {
+          const cpid = comp.view.webContents.getOSProcessId();
+          companionMemoryMb = memMbByPid.get(cpid) ?? 0;
+        } catch {
+          companionMemoryMb = 0;
+        }
+      }
+      return {
+        serviceId: svc.id,
+        name: svc.name,
+        ...(svc.stackId ? { stackId: svc.stackId } : {}),
+        loaded,
+        active: svc.id === activeViewServiceId,
+        memoryMb,
+        companionMemoryMb,
+        hasCompanion,
+        protectedFromSleep: isProtectedFromAutoSleep(svc, workspaceState.stacks),
+      };
+    })
+    .filter((item) => item.loaded || item.hasCompanion)
+    .sort((a, b) => (b.memoryMb + b.companionMemoryMb) - (a.memoryMb + a.companionMemoryMb));
+
+  return {
+    totalMemoryMb: Math.round(totalKb / 1024),
+    processCount: metrics.length,
+    loadedTabCount: serviceViews.size,
+    loadedCompanionCount: companionViews.size,
+    services,
+  };
 });
 
 ipcMain.handle('tabby:set-start-on-login', (event, enabled: boolean) => {

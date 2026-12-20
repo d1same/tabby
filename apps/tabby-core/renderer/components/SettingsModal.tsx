@@ -1,5 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
-import type { AppUpdateStatus, ServerSyncStatus, ServiceStack, TabbyWorkspaceState } from '@tabby/shared';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  AppUpdateStatus,
+  ServerSyncStatus,
+  ServiceStack,
+  TabbyMemorySnapshot,
+  TabbyWorkspaceState,
+} from '@tabby/shared';
 import { MAIL_STACK_ID, isMailboxService, listAvailableStacks, slugifyStackId } from '../stackUtils';
 import { ServiceIcon } from './ServiceIcon';
 import {
@@ -89,7 +95,26 @@ export const SettingsModal: React.FC<Props> = ({
   const [editStackIcon, setEditStackIcon] = useState('mail');
   const [editStackColor, setEditStackColor] = useState('#38BDF8');
   const [pendingImportMode, setPendingImportMode] = useState<'merge' | 'replace'>('merge');
+  const [memoryStats, setMemoryStats] = useState<TabbyMemorySnapshot | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const refreshMemoryStats = useCallback(async () => {
+    try {
+      const snap = await window.tabbyAPI.getMemoryStats();
+      setMemoryStats(snap);
+    } catch {
+      // ignore if IPC unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'general') return;
+    void refreshMemoryStats();
+    const timer = window.setInterval(() => {
+      void refreshMemoryStats();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [tab, refreshMemoryStats]);
 
   const formatIpcError = (err: unknown, fallback: string): string => {
     if (!(err instanceof Error) || !err.message) return fallback;
@@ -165,10 +190,31 @@ export const SettingsModal: React.FC<Props> = ({
       iconKey: 'microsoft-365',
       accentColor: '#F59E0B',
       badgeTag: 'CLI',
+      keepAlive: false,
       order: 2,
     });
     void onPatchState({ stacks: existing });
-    onToast('Created "Personal Mail [PER]" and "Client O365 [CLI]" stacks — right-click any mailbox to move it!');
+    onToast('Created "Personal Mail [PER]" and "Client O365 [CLI]" (On-Demand Low RAM) stacks!');
+  };
+
+  const handleToggleStackKeepAlive = (st: ServiceStack) => {
+    const currentlyKeepAlive = st.keepAlive !== false;
+    const nextKeepAlive = !currentlyKeepAlive;
+    const baseList = [...(state.stacks || [])];
+    const idx = baseList.findIndex((x) => x.id === st.id);
+    const updated: ServiceStack = {
+      ...(idx >= 0 ? baseList[idx] : st),
+      ...(nextKeepAlive ? { keepAlive: undefined } : { keepAlive: false }),
+    };
+    if (nextKeepAlive) delete updated.keepAlive;
+    if (idx >= 0) baseList[idx] = updated;
+    else baseList.push(updated);
+    void onPatchState({ stacks: baseList });
+    onToast(
+      nextKeepAlive
+        ? `"${st.name}" will stay awake in background for instant notifications`
+        : `"${st.name}" set to On-Demand — accounts load when clicked & auto-sleep when idle`
+    );
   };
 
   const handleCreateStack = (e: React.FormEvent) => {
@@ -210,12 +256,14 @@ export const SettingsModal: React.FC<Props> = ({
     const cleanTag = sanitizeStackTagInput(editStackTag);
     const baseList = [...(state.stacks || [])];
     const idx = baseList.findIndex((st) => st.id === stackId);
+    const existingKeepAlive = idx >= 0 ? baseList[idx].keepAlive : undefined;
     const updated: ServiceStack = {
       id: stackId,
       name: label,
       iconKey: editStackIcon,
       accentColor: editStackColor,
       ...(cleanTag ? { badgeTag: cleanTag } : {}),
+      ...(existingKeepAlive === false ? { keepAlive: false } : {}),
       order: idx >= 0 ? baseList[idx].order : baseList.length,
     };
     if (idx >= 0) baseList[idx] = updated;
@@ -323,9 +371,34 @@ export const SettingsModal: React.FC<Props> = ({
   const handleSleepInactive = async () => {
     try {
       const res = await window.tabbyAPI.sleepInactiveTabs();
-      onToast(res.slept > 0 ? `Put ${res.slept} inactive tab${res.slept === 1 ? '' : 's'} to sleep` : 'No inactive tabs running');
+      onToast(
+        res.slept > 0
+          ? `Put ${res.slept} inactive view${res.slept === 1 ? '' : 's'} to sleep`
+          : 'No inactive tabs running'
+      );
+      window.setTimeout(() => void refreshMemoryStats(), 350);
     } catch {
       onToast('Could not sleep inactive tabs');
+    }
+  };
+
+  const handleSleepSingleService = async (serviceId: string, name: string) => {
+    try {
+      await window.tabbyAPI.serviceAction(serviceId, 'hibernate');
+      onToast(`Put "${name}" to sleep (login kept)`);
+      window.setTimeout(() => void refreshMemoryStats(), 350);
+    } catch {
+      onToast(`Could not sleep "${name}"`);
+    }
+  };
+
+  const handleCloseSingleCompanion = async (serviceId: string, name: string) => {
+    try {
+      await window.tabbyAPI.closeCompanion(serviceId);
+      onToast(`Closed Admin view for "${name}"`);
+      window.setTimeout(() => void refreshMemoryStats(), 350);
+    } catch {
+      onToast(`Could not close Admin view for "${name}"`);
     }
   };
 
@@ -648,12 +721,13 @@ export const SettingsModal: React.FC<Props> = ({
                 <div>
                   <div className="setting-title">Auto-Sleep Idle Tabs</div>
                   <div className="setting-desc">
-                    Frees RAM on idle websites while keeping logins. Never sleeps chat or email apps.
+                    Frees RAM on idle websites, hidden Admin portals (15m), muted accounts, and On-Demand stacks while keeping logins.
                   </div>
                 </div>
                 <div className="segmented-control">
                   {[
                     { value: 0, label: 'Off' },
+                    { value: 15, label: '15m' },
                     { value: 30, label: '30m' },
                     { value: 60, label: '1h' },
                     { value: 120, label: '2h' },
@@ -794,7 +868,23 @@ export const SettingsModal: React.FC<Props> = ({
                                 {count} {count === 1 ? 'account' : 'accounts'}
                               </span>
                             </div>
-                            <div style={{ display: 'flex', gap: 6 }}>
+                            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="utility-mini-btn"
+                                style={{
+                                  borderColor: st.keepAlive === false ? 'rgba(56, 189, 248, 0.45)' : 'rgba(34, 197, 94, 0.45)',
+                                  color: st.keepAlive === false ? '#7dd3fc' : '#86efac',
+                                }}
+                                onClick={() => handleToggleStackKeepAlive(st)}
+                                title={
+                                  st.keepAlive === false
+                                    ? 'On-Demand (Low RAM): accounts load only when clicked and auto-sleep when idle. Click to keep awake for background notifications.'
+                                    : 'Keep Awake: accounts auto-start and stay running for instant notifications. Click to switch to On-Demand to save RAM.'
+                                }
+                              >
+                                {st.keepAlive === false ? 'On-Demand (Low RAM)' : 'Keep Awake'}
+                              </button>
                               <button
                                 type="button"
                                 className="utility-mini-btn"
@@ -997,7 +1087,11 @@ export const SettingsModal: React.FC<Props> = ({
               <div className="setting-row">
                 <div>
                   <div className="setting-title">Memory &amp; Website Icons</div>
-                  <div className="setting-desc">Free RAM by sleeping unused tabs (keeps logins) or re-fetch site favicons.</div>
+                  <div className="setting-desc">
+                    {memoryStats
+                      ? `Live usage: ${memoryStats.totalMemoryMb} MB across ${memoryStats.processCount} processes (${memoryStats.loadedTabCount} loaded tab${memoryStats.loadedTabCount === 1 ? '' : 's'}${memoryStats.loadedCompanionCount > 0 ? ` · ${memoryStats.loadedCompanionCount} Admin view${memoryStats.loadedCompanionCount === 1 ? '' : 's'}` : ''}).`
+                      : 'Free RAM by sleeping unused tabs (keeps logins) or re-fetch site favicons.'}
+                  </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                   <button className="btn btn-secondary" onClick={handleSleepInactive}>
@@ -1010,6 +1104,73 @@ export const SettingsModal: React.FC<Props> = ({
                   </button>
                 </div>
               </div>
+
+              {memoryStats && memoryStats.services.length > 0 && (
+                <div className="workspace-manager-card" style={{ marginTop: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div className="setting-title" style={{ fontSize: 12 }}>
+                      Loaded Tabs RAM Breakdown (Top Memory Users)
+                    </div>
+                    <button
+                      type="button"
+                      className="utility-mini-btn"
+                      onClick={() => void refreshMemoryStats()}
+                      title="Refresh live memory readout"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                  <div className="stack-manager-list" style={{ maxHeight: 190, overflowY: 'auto' }}>
+                    {memoryStats.services.map((item) => {
+                      const combinedMb = item.memoryMb + item.companionMemoryMb;
+                      return (
+                        <div key={item.serviceId} className="stack-manage-row" style={{ padding: '6px 10px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                            <span style={{ fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {item.name}
+                            </span>
+                            {item.active && (
+                              <span className="stack-tab-tag" style={{ backgroundColor: '#22c55e', color: '#0b0f17' }}>
+                                ACTIVE
+                              </span>
+                            )}
+                            {item.hasCompanion && (
+                              <span className="stack-tab-tag" style={{ backgroundColor: '#f59e0b', color: '#0b0f17' }}>
+                                +ADMIN
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                            <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, opacity: 0.9 }}>
+                              {combinedMb > 0 ? `${combinedMb} MB` : '—'}
+                            </span>
+                            {item.hasCompanion && (
+                              <button
+                                type="button"
+                                className="utility-mini-btn"
+                                onClick={() => void handleCloseSingleCompanion(item.serviceId, item.name)}
+                                title="Close Admin companion view to free RAM"
+                              >
+                                Close Admin
+                              </button>
+                            )}
+                            {!item.active && item.loaded && (
+                              <button
+                                type="button"
+                                className="utility-mini-btn"
+                                onClick={() => void handleSleepSingleService(item.serviceId, item.name)}
+                                title="Sleep this tab to free RAM (keeps login)"
+                              >
+                                Sleep
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div className="settings-divider" />
 

@@ -688,23 +688,38 @@ export function isMailOrChatUrl(rawUrl: string): boolean {
   }
 }
 
-export function isProtectedFromAutoSleep(svc: ServiceInstance): boolean {
+export function isMailOrChatService(svc: ServiceInstance): boolean {
   return (
     svc.category === 'messaging' ||
     svc.category === 'mail-calendar' ||
     NEVER_AUTO_SLEEP_PRESETS.has(svc.presetId) ||
     svc.stackId === 'stack-mail' ||
-    isMailOrChatUrl(svc.url) ||
-    isVaultService(svc)
+    isMailOrChatUrl(svc.url)
   );
 }
 
-export function isAutoStartService(svc: ServiceInstance): boolean {
-  return isProtectedFromAutoSleep(svc) && svc.notificationsEnabled !== false && !isVaultService(svc);
+export function isProtectedFromAutoSleep(
+  svc: ServiceInstance,
+  stacks?: readonly ServiceStack[]
+): boolean {
+  if (isVaultService(svc)) return true;
+  if (svc.notificationsEnabled === false) return false;
+  if (svc.stackId && stacks) {
+    const stack = stacks.find((st) => st.id === svc.stackId);
+    if (stack && stack.keepAlive === false) return false;
+  }
+  return isMailOrChatService(svc);
+}
+
+export function isAutoStartService(
+  svc: ServiceInstance,
+  stacks?: readonly ServiceStack[]
+): boolean {
+  return isProtectedFromAutoSleep(svc, stacks) && svc.notificationsEnabled !== false && !isVaultService(svc);
 }
 
 export function isOtpAutoCopyEligible(svc: ServiceInstance): boolean {
-  return !isVaultService(svc) && isProtectedFromAutoSleep(svc);
+  return !isVaultService(svc) && isMailOrChatService(svc);
 }
 
 const TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
