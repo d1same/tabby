@@ -78,6 +78,8 @@ export interface TabbyBridgeAPI {
   }) => Promise<{ iconDataUrl: string | null; brandIconKey: string | null }>;
   refreshAllIcons: () => Promise<{ ok: boolean; count: number; state: TabbyWorkspaceState }>;
   sleepInactiveTabs: () => Promise<{ ok: boolean; slept: number }>;
+  trimMemory: () => Promise<{ ok: boolean; trimmed: number }>;
+  testNotification: () => Promise<{ ok: boolean; supported: boolean; code: string }>;
   getMemoryStats: () => Promise<TabbyMemorySnapshot>;
   setStartOnLogin: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean }>;
   updateGetStatus: () => Promise<AppUpdateStatus>;
@@ -99,6 +101,9 @@ export interface TabbyBridgeAPI {
   onSyncStatus: (cb: (status: ServerSyncStatus) => void) => () => void;
   onUpdateStatus: (cb: (status: AppUpdateStatus) => void) => () => void;
   onFocusService: (cb: (serviceId: string) => void) => () => void;
+  onOtpDetected: (
+    cb: (info: { code: string; serviceId: string; accountLabel: string; preview: string }) => void
+  ) => () => void;
 }
 
 declare global {

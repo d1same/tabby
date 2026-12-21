@@ -38,6 +38,8 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     ipcRenderer.invoke('tabby:preview-site-icon', payload),
   refreshAllIcons: () => ipcRenderer.invoke('tabby:refresh-all-icons'),
   sleepInactiveTabs: () => ipcRenderer.invoke('tabby:sleep-inactive-tabs'),
+  trimMemory: () => ipcRenderer.invoke('tabby:trim-memory'),
+  testNotification: () => ipcRenderer.invoke('tabby:test-notification'),
   getMemoryStats: () => ipcRenderer.invoke('tabby:get-memory-stats'),
   setStartOnLogin: (enabled: boolean) => ipcRenderer.invoke('tabby:set-start-on-login', enabled),
   updateGetStatus: () => ipcRenderer.invoke('tabby:update-get-status'),
@@ -107,5 +109,15 @@ contextBridge.exposeInMainWorld('tabbyAPI', {
     const handler = (_e: unknown, serviceId: string) => cb(serviceId);
     ipcRenderer.on('tabby:focus-service', handler);
     return () => ipcRenderer.removeListener('tabby:focus-service', handler);
+  },
+  onOtpDetected: (
+    cb: (info: { code: string; serviceId: string; accountLabel: string; preview: string }) => void
+  ) => {
+    const handler = (
+      _e: unknown,
+      info: { code: string; serviceId: string; accountLabel: string; preview: string }
+    ) => cb(info);
+    ipcRenderer.on('tabby:otp-detected', handler);
+    return () => ipcRenderer.removeListener('tabby:otp-detected', handler);
   },
 });

@@ -832,14 +832,17 @@ export function extractOtpCode(title: string, body: string): string | null {
   if (prefixed) return prefixed[1];
 
   const hasContext =
-    /\b(code|otp|pin|passcode|verif(?:y|ication)|2fa|mfa|security|login|sign[\s-]?in|confirm(?:ation)?|token|one[\s-]?time|auth(?:entication)?)\b/i.test(
+    /\b(code|otp|pin|passcode|verif(?:y|ication)|2fa|mfa|security|login|sign[\s-]?in|confirm(?:ation)?|token|one[\s-]?time|single[\s-]?use|temporary|secret|auth(?:entication)?)\b/i.test(
       combined
     );
   if (!hasContext) return null;
 
-  // Match 6-digit split codes like "123-456" or "123 456" (avoiding currency/phone prefixes)
-  const hyphenated = combined.match(/(?<![\d+$€£¥])(\d{3})[-\s](\d{3})(?!\d|\.\d)/);
-  if (hyphenated) return `${hyphenated[1]}${hyphenated[2]}`;
+  // Match 6-digit split codes ("123-456" / "123 456") and 8-digit split codes ("1234-5678" / "1234 5678")
+  const split6 = combined.match(/(?<![\d+$€£¥])(\d{3})[-\s](\d{3})(?!\d|\.\d)/);
+  if (split6) return `${split6[1]}${split6[2]}`;
+
+  const split8 = combined.match(/(?<![\d+$€£¥])(\d{4})[-\s](\d{4})(?!\d|\.\d)/);
+  if (split8) return `${split8[1]}${split8[2]}`;
 
   // Match contiguous 4–8 digit codes, skipping currency, phone '+', decimals, and plausible 4-digit years
   const digitMatches = [...combined.matchAll(/(?<![\d+$€£¥])(?<!\d\.)(\d{4,8})(?!\d|\.\d)/g)];

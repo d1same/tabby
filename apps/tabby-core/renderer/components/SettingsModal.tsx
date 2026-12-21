@@ -402,6 +402,33 @@ export const SettingsModal: React.FC<Props> = ({
     }
   };
 
+  const handleTrimMemory = async () => {
+    try {
+      const res = await window.tabbyAPI.trimMemory();
+      onToast(
+        res.trimmed > 0
+          ? `Trimmed Blink caches on ${res.trimmed} background view${res.trimmed === 1 ? '' : 's'} (all accounts kept awake)`
+          : 'No background tabs to trim'
+      );
+      window.setTimeout(() => void refreshMemoryStats(), 500);
+    } catch {
+      onToast('Could not trim memory caches');
+    }
+  };
+
+  const handleTestNotification = async () => {
+    try {
+      const res = await window.tabbyAPI.testNotification();
+      if (!res.supported) {
+        onToast('OS notifications are disabled or unsupported on this system');
+      } else {
+        onToast(`Sent Windows test popup · sample code ${res.code} copied to clipboard`);
+      }
+    } catch {
+      onToast('Could not send test notification');
+    }
+  };
+
   const handleRefreshIcons = async () => {
     setBusy(true);
     try {
@@ -1094,10 +1121,26 @@ export const SettingsModal: React.FC<Props> = ({
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={handleTrimMemory}
+                    title="Clears Blink image/font caches on hidden tabs to free RAM while keeping all accounts awake for notifications"
+                  >
+                    <span>Trim RAM (Keep Awake)</span>
+                  </button>
                   <button className="btn btn-secondary" onClick={handleSleepInactive}>
                     <MoonIcon size={14} />
                     <span>Sleep Inactive Tabs</span>
                   </button>
+                  {!updateStatus.isDocker && (
+                    <button
+                      className="btn btn-secondary"
+                      onClick={handleTestNotification}
+                      title="Send a test Windows popup notification and verify 2FA/OTP auto-copy"
+                    >
+                      <span>Test Popup &amp; 2FA Copy</span>
+                    </button>
+                  )}
                   <button className="btn btn-secondary" disabled={busy} onClick={handleRefreshIcons}>
                     <RefreshIcon size={14} />
                     <span>{busy ? 'Refreshing…' : 'Refresh Site Icons'}</span>

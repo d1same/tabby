@@ -579,6 +579,7 @@ describe('Tabby Core — OTP Extraction, Title Badges, Safe Icons & Path Contain
   it('extracts 2FA/OTP codes accurately without false positives on prices, years, or phone prefixes', () => {
     assert.equal(securityPolicy.extractOtpCode('Google', 'G-482913 is your Google verification code.'), '482913');
     assert.equal(securityPolicy.extractOtpCode('Login Code', 'Use 739-204 to sign in'), '739204');
+    assert.equal(securityPolicy.extractOtpCode('Microsoft', 'Your single-use code is 4829-1384'), '48291384');
     assert.equal(securityPolicy.extractOtpCode('Security', 'Your one-time passcode is 849201'), '849201');
     assert.equal(
       securityPolicy.extractOtpCode('Alert', 'Security alert (2026): Your verification code is 849201'),
@@ -587,6 +588,14 @@ describe('Tabby Core — OTP Extraction, Title Badges, Safe Icons & Path Contain
     assert.equal(securityPolicy.extractOtpCode('Bank', 'Payment $1200 verification code 559281'), '559281');
     assert.equal(securityPolicy.extractOtpCode('Receipt', 'Your order total is $1299.99 in 2026'), null);
     assert.equal(securityPolicy.extractOtpCode('Chat', 'Meet me at 1234 Main Street'), null);
+
+    // Verify V8 optimize-for-size, aggressive-cache-discard, Blink cache trim, and webmail DOM OTP watcher are present
+    const mainSrc = fs.readFileSync(path.join(CORE_DIR, 'electron', 'main.ts'), 'utf8');
+    assert.ok(mainSrc.includes("'--optimize-for-size --max-semi-space-size=4'"));
+    assert.ok(mainSrc.includes("appendSwitch('aggressive-cache-discard')"));
+    const preloadSrc = fs.readFileSync(path.join(CORE_DIR, 'electron', 'servicePreload.ts'), 'utf8');
+    assert.ok(preloadSrc.includes('webFrame.clearCache()'));
+    assert.ok(preloadSrc.includes('scanWebmailNewEmails'));
   });
 
   it('parses unread title badges accurately without false positives on (0) or years', () => {

@@ -135,6 +135,9 @@ if (IS_DOCKER) {
 }
 // Keep Chromium renderer backgrounding, V8 MemoryReducer, and Windows Efficiency Mode (EcoQoS) enabled so
 // hidden tabs release GPU surfaces & compact JS heaps automatically; WebSocket/Push notifications still wake tabs.
+// Tune V8 and Blink cache eviction so running 10+ isolated mail & chat partitions uses substantially less RAM.
+app.commandLine.appendSwitch('js-flags', '--optimize-for-size --max-semi-space-size=4');
+app.commandLine.appendSwitch('aggressive-cache-discard');
 
 // Capture Electron's genuine unmodified User-Agent before any per-session customization.
 // Measured in 2026 Electron testing (stablyai/orca#11518): laundering the UA to byte-match stock
@@ -4501,8 +4504,14 @@ async function createMainWindow(): Promise<void> {
     });
     mainWindow.on('show', () => layoutActiveView(true));
     mainWindow.on('restore', () => layoutActiveView(true));
-    mainWindow.on('hide', () => layoutActiveView(false));
-    mainWindow.on('minimize', () => layoutActiveView(false));
+    mainWindow.on('hide', () => {
+      layoutActiveView(false);
+      trimAllRendererMemory(true);
+    });
+    mainWindow.on('minimize', () => {
+      layoutActiveView(false);
+      trimAllRendererMemory(true);
+    });
     mainWindow.on('focus', () => {
       // Forward focus into active chat/app (or active companion view) so keyboard shortcuts work immediately after Alt-Tab
       if (contentVisible && activeViewServiceId) {
@@ -4772,6 +4781,31 @@ ipcMain.on('tabby:service-notification-close', (event, rawNotifId: unknown) => {
   }
 });
 
+const recentNotificationDedup = new Map<string, number>();
+
+function getNotificationIcon(): Electron.NativeImage | string {
+  const pngPath = resolveAssetPath('icon.png');
+  if (process.platform === 'win32' && fs.existsSync(pngPath)) {
+    return pngPath;
+  }
+  return createTabbyIcon();
+}
+
+function formatServiceAccountPrefix(svc: ServiceInstance): string {
+  const stack = svc.stackId ? workspaceState.stacks?.find((st) => st.id === svc.stackId) : undefined;
+  const stackTag = stack?.badgeTag || (stack ? stack.name.slice(0, 14) : '');
+  if (stackTag && svc.badgeTag && stackTag !== svc.badgeTag) {
+    return `[${stackTag} · ${svc.badgeTag}] ${svc.name}`;
+  }
+  if (svc.badgeTag) {
+    return `[${svc.badgeTag}] ${svc.name}`;
+  }
+  if (stackTag) {
+    return `[${stackTag}] ${svc.name}`;
+  }
+  return svc.name;
+}
+
 function handleIncomingServiceNotification(
   svc: ServiceInstance,
   data: {
@@ -4799,20 +4833,41 @@ function handleIncomingServiceNotification(
   const targetUrl =
     typeof data?.targetUrl === 'string' && isAllowedWebUrl(data.targetUrl) ? data.targetUrl : undefined;
 
-  // Always distinguish multi-account Gmail / Client O365 alerts with the account badge tag + name
-  const accountPrefix = svc.badgeTag ? `[${svc.badgeTag}] ${svc.name}` : svc.name;
+  // Always distinguish multi-account Gmail / Client O365 alerts with stack + account tag & name
+  const accountPrefix = formatServiceAccountPrefix(svc);
   const otpEligible = isOtpAutoCopyEligible(svc);
+  const otpCode = otpEligible ? extractOtpCode(title, body) : null;
+
+  // Deduplicate rapid native + DOM-fallback alerts for the same email/OTP within 6s
+  const nowMs = Date.now();
+  const dedupKey = otpCode
+    ? `${svc.id}:otp:${otpCode}`
+    : `${svc.id}:msg:${`${title}|${body}`.toLowerCase().replace(/\s+/g, ' ').slice(0, 96)}`;
+  const prevDedupAt = recentNotificationDedup.get(dedupKey);
+  if (prevDedupAt && nowMs - prevDedupAt < 6000) return;
+  recentNotificationDedup.set(dedupKey, nowMs);
+  if (recentNotificationDedup.size > 120) {
+    for (const [k, ts] of recentNotificationDedup.entries()) {
+      if (nowMs - ts > 15_000) recentNotificationDedup.delete(k);
+    }
+  }
 
   if (!IS_DOCKER) {
     // Native Windows/macOS desktop mode:
     // 1. Auto-copy MFA/2FA codes ONLY from eligible messaging/mail services (and auto-clear after clipboardAutoClearSeconds!)
-    // 2. Show ONE crisp native OS notification clearly labeled with the exact account/tenant
-    // 3. Clicking the notification verifies the live service/partition, brings Tabby to front, switches to that exact
-    //    account/portal, AND triggers the web app's own notification onclick handler to open that specific chat/email!
-    const otpCode = otpEligible ? extractOtpCode(title, body) : null;
+    // 2. Show ONE crisp native OS notification clearly labeled with stack + account/tenant
+    // 3. Emit in-app OTP copy strip so users actively working inside Tabby can copy/open in 1 click
     if (otpCode) {
       clipboard.writeText(otpCode);
       scheduleVaultClipboardClearForText(otpCode);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tabby:otp-detected', {
+          code: otpCode,
+          serviceId: svc.id,
+          accountLabel: accountPrefix,
+          preview: (body || title).slice(0, 140),
+        });
+      }
     }
     if (!Notification.isSupported()) return;
 
@@ -4837,10 +4892,14 @@ function handleIncomingServiceNotification(
         ? title
         : `${accountPrefix} · ${title}`;
 
+    const displayBody = otpCode
+      ? `Copied to clipboard (click to re-copy & open) · ${body || title}`
+      : body || title;
+
     const osNotif = new Notification({
       title: displayTitle,
-      body: body || title,
-      icon: createTabbyIcon(),
+      body: displayBody,
+      icon: getNotificationIcon(),
       silent,
     });
 
@@ -5096,6 +5155,7 @@ ipcMain.handle('tabby:patch-state', (event, patch: Partial<TabbyWorkspaceState>)
       next.workspaces = cleanWorkspaces;
     }
   }
+  const prevStacks = workspaceState.stacks || [];
   if ('stacks' in patch) {
     next.stacks = sanitizeIncomingStacks(patch.stacks);
   }
@@ -5103,6 +5163,24 @@ ipcMain.handle('tabby:patch-state', (event, patch: Partial<TabbyWorkspaceState>)
   saveWorkspaceState(next);
   if (prevKeepCookies && workspaceState.keepSessionCookies === false) {
     void demotePromotedSessionCookies();
+  }
+  if ('stacks' in patch && Array.isArray(workspaceState.stacks)) {
+    const newlyOnDemandIds = new Set<string>();
+    for (const st of workspaceState.stacks) {
+      if (st.keepAlive === false) {
+        const prev = prevStacks.find((p) => p.id === st.id);
+        if (!prev || prev.keepAlive !== false) {
+          newlyOnDemandIds.add(st.id);
+        }
+      }
+    }
+    if (newlyOnDemandIds.size > 0) {
+      for (const svc of workspaceState.services) {
+        if (svc.stackId && newlyOnDemandIds.has(svc.stackId) && svc.id !== activeViewServiceId && serviceViews.has(svc.id)) {
+          destroyServiceView(svc.id);
+        }
+      }
+    }
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('tabby:state-updated', workspaceState);
@@ -6789,6 +6867,40 @@ ipcMain.handle('tabby:refresh-all-icons', async (event) => {
   return { ok: true, count, state: workspaceState };
 });
 
+function trimAllRendererMemory(includeActive = false): number {
+  let trimmed = 0;
+  for (const [id, view] of serviceViews.entries()) {
+    if (!includeActive && id === activeViewServiceId && mainWindow?.isVisible() && !mainWindow.isMinimized()) {
+      continue;
+    }
+    if (!view.webContents.isDestroyed()) {
+      try {
+        view.webContents.send('tabby:trim-memory');
+        trimmed += 1;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  for (const [id, entry] of companionViews.entries()) {
+    const isActiveCompanion =
+      id === activeViewServiceId && entry.active && mainWindow?.isVisible() && !mainWindow.isMinimized();
+    if (!includeActive && isActiveCompanion) continue;
+    if (!entry.view.webContents.isDestroyed()) {
+      try {
+        entry.view.webContents.send('tabby:trim-memory');
+        trimmed += 1;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (badgeOverlayCache.size > 16) {
+    badgeOverlayCache.clear();
+  }
+  return trimmed;
+}
+
 ipcMain.handle('tabby:sleep-inactive-tabs', (event) => {
   assertMainWindowSender(event);
   let slept = 0;
@@ -6805,6 +6917,48 @@ ipcMain.handle('tabby:sleep-inactive-tabs', (event) => {
     }
   }
   return { ok: true, slept };
+});
+
+ipcMain.handle('tabby:trim-memory', (event) => {
+  assertMainWindowSender(event);
+  const trimmed = trimAllRendererMemory(false);
+  return { ok: true, trimmed };
+});
+
+ipcMain.handle('tabby:test-notification', (event) => {
+  assertMainWindowSender(event);
+  const sampleCode = String(crypto.randomInt(100000, 999999));
+  const supported = Notification.isSupported();
+  const activeSvc = workspaceState.services.find((s) => s.id === activeViewServiceId) ?? workspaceState.services[0];
+  const label = activeSvc ? formatServiceAccountPrefix(activeSvc) : 'Tabby Mail';
+
+  if (!IS_DOCKER) {
+    clipboard.writeText(sampleCode);
+    scheduleVaultClipboardClearForText(sampleCode);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('tabby:otp-detected', {
+        code: sampleCode,
+        serviceId: activeSvc?.id || '',
+        accountLabel: `${label} (Test)`,
+        preview: `Verification code ${sampleCode} copied to clipboard`,
+      });
+    }
+    if (supported) {
+      const testNotif = new Notification({
+        title: `${label} · Code Copied: ${sampleCode}`,
+        body: `Windows notifications & 2FA auto-copy are working! Click to re-copy ${sampleCode}.`,
+        icon: getNotificationIcon(),
+        silent: false,
+      });
+      testNotif.on('click', () => {
+        clipboard.writeText(sampleCode);
+        scheduleVaultClipboardClearForText(sampleCode);
+        showAndFocusWindow();
+      });
+      testNotif.show();
+    }
+  }
+  return { ok: true, supported, code: sampleCode };
 });
 
 ipcMain.handle('tabby:get-memory-stats', (event): TabbyMemorySnapshot => {

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webFrame } from 'electron';
 
 function isGoogleAuthHost(): boolean {
   try {
@@ -245,8 +245,13 @@ function validateSameOriginTargetUrl(raw: unknown): string | undefined {
   return undefined;
 }
 
-function forwardNotification(payload: ForwardedNotificationPayload) {
+let lastNativeNotifAt = 0;
+
+function forwardNotification(payload: ForwardedNotificationPayload, isDomFallback = false) {
   try {
+    if (!isDomFallback) {
+      lastNativeNotifAt = Date.now();
+    }
     const safeTargetUrl = validateSameOriginTargetUrl(payload.targetUrl);
     ipcRenderer.send('tabby:service-notification', {
       notifId: String(payload.notifId || '').slice(0, 64),
@@ -674,18 +679,201 @@ function isSupportedWebmailHost(): boolean {
   }
 }
 
+interface DetectedInboxEmail {
+  fingerprint: string;
+  sender: string;
+  subject: string;
+  snippet: string;
+}
+
+function normalizeEmailFingerprint(raw: string): string {
+  return raw
+    .replace(/\b\d{1,2}:\d{2}\s*(?:AM|PM)?\b/gi, '')
+    .replace(/\b(?:just now|\d+\s*(?:s|m|min|mins|h|hr|hrs)\s*ago)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .slice(0, 140);
+}
+
+function extractTopUnreadWebmailItems(): DetectedInboxEmail[] {
+  if (isGoogleAuthHost()) return [];
+  const items: DetectedInboxEmail[] = [];
+  try {
+    const host = (window.location?.hostname || '').toLowerCase();
+    if (host === 'mail.google.com') {
+      const rows = Array.from(document.querySelectorAll('[role="main"] tr.zE, tr.zE')).slice(0, 8);
+      for (const row of rows) {
+        const senderEl = row.querySelector('.yW span[email], .yW .zF, .yW');
+        const subjectEl = row.querySelector('.bog, .bqe');
+        const snippetEl = row.querySelector('.y2');
+        const sender = (senderEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const subject = (subjectEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+        const snippet = (snippetEl?.textContent || '')
+          .replace(/^\s*[-–—]\s*/, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 260);
+        if (!sender && !subject) continue;
+        const fp = normalizeEmailFingerprint(`${sender}|${subject}|${snippet.slice(0, 60)}`);
+        if (fp) items.push({ fingerprint: fp, sender, subject, snippet });
+      }
+    } else if (
+      host === 'outlook.office.com' ||
+      host === 'outlook.office365.com' ||
+      host === 'outlook.cloud.microsoft' ||
+      host === 'outlook.live.com'
+    ) {
+      const rows = Array.from(
+        document.querySelectorAll(
+          '[role="option"][aria-label*="Unread" i], [data-convid][aria-label*="Unread" i], div[role="listbox"] [aria-label^="Unread" i]'
+        )
+      ).slice(0, 8);
+      for (const row of rows) {
+        const aria = (row.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (!aria) continue;
+        const cleaned = aria.replace(/^unread\s+/i, '').trim();
+        if (!cleaned) continue;
+        const senderEl = row.querySelector('span[title*="@"], span[title]');
+        const sender = (senderEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const subject = cleaned.slice(0, 140);
+        const snippet = cleaned.slice(0, 320);
+        const fp = normalizeEmailFingerprint(cleaned.slice(0, 140));
+        if (fp) items.push({ fingerprint: fp, sender, subject, snippet });
+      }
+    }
+  } catch {
+    // ignore transient DOM mutations in Gmail / Outlook SPAs
+  }
+  return items;
+}
+
+// Baseline existing unread emails on page load so we NEVER spam notifications for old inbox items,
+// then fire Windows popup notifications & OTP auto-copy for brand-new emails even if webmail's own
+// internal "Desktop notifications" toggle was never enabled!
+const webmailBootAt = Date.now();
+let webmailBaselineReady = false;
+const seenWebmailFingerprints = new Set<string>();
+
+function rememberWebmailFingerprint(fp: string): void {
+  if (seenWebmailFingerprints.size >= 250) {
+    const oldest = seenWebmailFingerprints.values().next().value;
+    if (oldest) seenWebmailFingerprints.delete(oldest);
+  }
+  seenWebmailFingerprints.add(fp);
+}
+
+function scanWebmailNewEmails(): void {
+  if (!isSupportedWebmailHost() || isGoogleAuthHost()) return;
+  const items = extractTopUnreadWebmailItems();
+  if (items.length === 0) return;
+
+  if (!webmailBaselineReady) {
+    for (const item of items) rememberWebmailFingerprint(item.fingerprint);
+    // Allow 12s after boot for SPA hydration before emitting new-mail notifications
+    if (Date.now() - webmailBootAt >= 12_000) {
+      webmailBaselineReady = true;
+    }
+    return;
+  }
+
+  const fresh: DetectedInboxEmail[] = [];
+  for (const item of items.slice(0, 3)) {
+    if (!seenWebmailFingerprints.has(item.fingerprint)) {
+      rememberWebmailFingerprint(item.fingerprint);
+      fresh.push(item);
+    }
+  }
+  // Record remaining visible rows silently
+  for (const item of items.slice(3)) {
+    rememberWebmailFingerprint(item.fingerprint);
+  }
+
+  if (fresh.length === 0) return;
+
+  // Wait 1.5s so if Gmail/Outlook's own Notification fired natively, we skip the fallback (zero duplicates)
+  for (const item of fresh.slice(0, 2)) {
+    const detectedAt = Date.now();
+    setTimeout(() => {
+      if (lastNativeNotifAt >= detectedAt - 4000) return;
+      const title = item.sender && item.subject && !item.subject.toLowerCase().startsWith(item.sender.toLowerCase())
+        ? `${item.sender} — ${item.subject}`
+        : item.subject || item.sender || 'New Email';
+      const body = item.snippet && item.snippet !== item.subject
+        ? (item.subject ? `${item.subject} — ${item.snippet}` : item.snippet)
+        : item.subject || item.sender;
+      forwardNotification(
+        {
+          notifId: `dom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          title: title.slice(0, 180),
+          body: body.slice(0, 500),
+          tag: `dom-mail:${item.fingerprint.slice(0, 64)}`,
+          silent: false,
+        },
+        true
+      );
+    }, 1500);
+  }
+}
+
+function setupRendererMemoryTrimmer(): void {
+  if (isGoogleAuthHost()) return;
+  let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const trimBlinkCache = () => {
+    try {
+      webFrame.clearCache();
+    } catch {
+      // ignore if webFrame unavailable
+    }
+  };
+
+  ipcRenderer.on('tabby:trim-memory', () => {
+    if (document.hidden) {
+      trimBlinkCache();
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (hiddenTrimTimer) {
+      clearTimeout(hiddenTrimTimer);
+      hiddenTrimTimer = null;
+    }
+    if (document.hidden) {
+      // Purge Blink decoded image/font/CSS cache 20s after tab is backgrounded (~40–100 MB freed per heavy SPA)
+      hiddenTrimTimer = setTimeout(() => {
+        hiddenTrimTimer = null;
+        if (document.hidden) trimBlinkCache();
+      }, 20_000);
+    }
+  });
+
+  // Periodic gentle cache purge while backgrounded so long-running mail/chat tabs don't bloat indefinitely
+  setInterval(() => {
+    if (document.hidden) trimBlinkCache();
+  }, 8 * 60 * 1000);
+}
+
 function startTitleReporting() {
   reportTitle();
+  setupRendererMemoryTrimmer();
   const trackWebmailDom = isSupportedWebmailHost();
   if (trackWebmailDom) {
     probeWebmailInboxUnread();
+    scanWebmailNewEmails();
   }
   let titleObserver: MutationObserver | null = null;
   const attachTitleObserver = () => {
     titleObserver?.disconnect();
     const titleEl = document.querySelector('title');
     if (titleEl) {
-      titleObserver = new MutationObserver(() => reportTitle());
+      titleObserver = new MutationObserver(() => {
+        reportTitle();
+        if (trackWebmailDom) {
+          probeWebmailInboxUnread();
+          scanWebmailNewEmails();
+        }
+      });
       titleObserver.observe(titleEl, { subtree: true, characterData: true, childList: true });
     }
   };
@@ -706,19 +894,23 @@ function startTitleReporting() {
     let hiddenTick = 0;
     setInterval(() => {
       if (document.hidden) {
-        hiddenTick = (hiddenTick + 1) % 4;
+        hiddenTick = (hiddenTick + 1) % 3;
         if (hiddenTick !== 0) return;
       } else {
         hiddenTick = 0;
       }
       probeWebmailInboxUnread();
-    }, 6000);
+      scanWebmailNewEmails();
+    }, 5000);
   }
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       reportTitle();
-      if (trackWebmailDom) probeWebmailInboxUnread();
+      if (trackWebmailDom) {
+        probeWebmailInboxUnread();
+        scanWebmailNewEmails();
+      }
     }
   });
 }

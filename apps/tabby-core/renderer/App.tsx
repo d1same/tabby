@@ -28,7 +28,7 @@ const DEFAULT_SYNC_STATUS: ServerSyncStatus = {
 };
 
 const DEFAULT_UPDATE_STATUS: AppUpdateStatus = {
-  currentVersion: '1.3.9',
+  currentVersion: '1.4.0',
   latestVersion: null,
   status: 'idle',
   progress: 0,
@@ -55,6 +55,12 @@ export const App: React.FC = () => {
   const [findQuery, setFindQuery] = useState('');
   const [findMatch, setFindMatch] = useState<{ activeMatchOrdinal: number; matches: number } | null>(null);
   const [downloadBanner, setDownloadBanner] = useState<{ fileName: string; absPath?: string } | null>(null);
+  const [otpBanner, setOtpBanner] = useState<{
+    code: string;
+    serviceId: string;
+    accountLabel: string;
+    preview: string;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -65,6 +71,7 @@ export const App: React.FC = () => {
   const showFindBarRef = useRef(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const downloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const otpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastedUpdateVersionRef = useRef<string | null>(null);
   stateRef.current = state;
   lastActiveByStackRef.current = lastActiveByStack;
@@ -84,6 +91,7 @@ export const App: React.FC = () => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (downloadTimerRef.current) clearTimeout(downloadTimerRef.current);
+      if (otpTimerRef.current) clearTimeout(otpTimerRef.current);
     };
   }, []);
 
@@ -390,6 +398,15 @@ export const App: React.FC = () => {
       });
     });
 
+    const offOtpDetected = window.tabbyAPI.onOtpDetected((info) => {
+      if (otpTimerRef.current) clearTimeout(otpTimerRef.current);
+      setOtpBanner(info);
+      otpTimerRef.current = setTimeout(() => {
+        otpTimerRef.current = null;
+        setOtpBanner(null);
+      }, 45_000);
+    });
+
     return () => {
       offRuntime();
       offCompanion();
@@ -403,6 +420,7 @@ export const App: React.FC = () => {
       offSyncStatus();
       offUpdateStatus();
       offFocusService();
+      offOtpDetected();
     };
   }, [showToast, switchServiceByShortcut, toggleTopBar]);
 
@@ -417,7 +435,7 @@ export const App: React.FC = () => {
       observer.disconnect();
       window.removeEventListener('resize', syncBounds);
     };
-  }, [syncBounds, state?.sidebarCollapsed, state?.showTopBar, hasStackBar, showFindBar, downloadBanner, toast]);
+  }, [syncBounds, state?.sidebarCollapsed, state?.showTopBar, hasStackBar, showFindBar, downloadBanner, otpBanner, toast]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -729,6 +747,41 @@ export const App: React.FC = () => {
                 </button>
               )}
               <button className="utility-mini-btn" onClick={() => setDownloadBanner(null)}>
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {otpBanner && !hasOverlayOpen && (
+          <div className="utility-strip toast-strip" role="status" aria-live="polite">
+            <span className="download-strip-text">
+              2FA Code <strong style={{ fontFamily: 'var(--font-mono)', letterSpacing: '0.06em' }}>{otpBanner.code}</strong> copied from{' '}
+              <strong>{otpBanner.accountLabel}</strong>
+              {otpBanner.preview ? ` — ${otpBanner.preview}` : ''}
+            </span>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <button
+                className="utility-mini-btn accent"
+                onClick={() => {
+                  void window.tabbyAPI.copyText(otpBanner.code);
+                  showToast(`Copied code ${otpBanner.code} to clipboard`);
+                }}
+              >
+                Copy {otpBanner.code}
+              </button>
+              {otpBanner.serviceId && (
+                <button
+                  className="utility-mini-btn"
+                  onClick={() => {
+                    handleSelectService(otpBanner.serviceId);
+                    setOtpBanner(null);
+                  }}
+                >
+                  Open
+                </button>
+              )}
+              <button className="utility-mini-btn" onClick={() => setOtpBanner(null)}>
                 Dismiss
               </button>
             </div>
