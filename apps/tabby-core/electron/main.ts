@@ -71,6 +71,7 @@ import {
   sanitizeStackId,
   scoreFaviconCandidate,
   shouldUseNativeGoogleUa,
+  shouldUseStrictChromeUa,
 } from './securityPolicy';
 import {
   GITHUB_RELEASES_BASE,
@@ -113,6 +114,7 @@ if (IS_DOCKER) {
 }
 
 // Persist all Chromium cookies, IndexedDB & sessions in the data directory
+app.setName('Tabby');
 app.setPath('userData', PROFILES_DIR);
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.d1same.tabby');
@@ -140,30 +142,57 @@ if (IS_DOCKER) {
 app.commandLine.appendSwitch('js-flags', '--optimize-for-size --max-semi-space-size=4');
 app.commandLine.appendSwitch('aggressive-cache-discard');
 
-// Capture Electron's genuine unmodified User-Agent before any per-session customization.
-// Measured in 2026 Electron testing (stablyai/orca#11518): laundering the UA to byte-match stock
-// Google Chrome triggers Google's Chrome-only checks (/v3/signin/rejected). Keeping Electron's
-// untouched native UA on Google sessions (persist:group-google) passes Google Sign-In & 2FA,
-// while non-Google sessions use a clean Chrome UA (for WhatsApp/Cloudflare) paired with the
-// window.chrome.{csi,loadTimes,app} shim in servicePreload.ts.
-const NATIVE_ELECTRON_UA = app.userAgentFallback;
+function getUaPlatformFragment(): string {
+  if (process.platform === 'win32') return 'Windows NT 10.0; Win64; x64';
+  if (process.platform === 'darwin') return 'Macintosh; Intel Mac OS X 10_15_7';
+  return 'X11; Linux x86_64';
+}
 
 function buildChromeUserAgent(): string {
   const chromeVersion = process.versions.chrome || '156.0.8078.109';
-  if (process.platform === 'win32') {
-    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
-  }
-  if (process.platform === 'darwin') {
-    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
-  }
-  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
+  return `Mozilla/5.0 (${getUaPlatformFragment()}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
+}
+
+// Clean Tabby browser UA (omits Electron/<ver> and @tabby/core while preserving a genuine Tabby/<ver>
+// browser token). Empirically measured on Electron 45.5.0:
+// - Passes Google Sign-In (/v3/signin/identifier -> normal lookup; bare CHROME_UA triggers /v3/signin/rejected)
+// - Avoids exposing Electron/<ver> or @tabby/core to Google Gemini / WAA BotGuard / Google AI
+// - Passes ChatGPT, Claude, Notion, Outlook, Discord, Slack, Telegram, X, Spotify, Netflix, and Twitch
+// Only WhatsApp Web strictly demands bare CHROME_UA (handled by shouldUseStrictChromeUa).
+function buildTabbyBrowserUserAgent(): string {
+  const chromeVersion = process.versions.chrome || '156.0.8078.109';
+  const appVersion = (app.getVersion() || '1.4.2').replace(/[^0-9A-Za-z._-]/g, '') || '1.4.2';
+  return `Mozilla/5.0 (${getUaPlatformFragment()}) AppleWebKit/537.36 (KHTML, like Gecko) Tabby/${appVersion} Chrome/${chromeVersion} Safari/537.36`;
 }
 
 const CHROME_UA = buildChromeUserAgent();
+const TABBY_BROWSER_UA = buildTabbyBrowserUserAgent();
+
+function getAcceptLanguages(): string {
+  try {
+    const raw = (app.getLocale() || 'en-US').trim();
+    if (!raw) return 'en-US,en';
+    const base = raw.split('-')[0]?.toLowerCase();
+    if (base && base !== raw.toLowerCase()) {
+      return `${raw},${base}`;
+    }
+    return raw.toLowerCase() === 'en' ? 'en-US,en' : `${raw},en-US,en`;
+  } catch {
+    return 'en-US,en';
+  }
+}
 
 function getUserAgentForPartition(partition: string, serviceUrl?: string): string {
   const services = typeof workspaceState !== 'undefined' ? workspaceState.services : undefined;
-  return shouldUseNativeGoogleUa(partition, serviceUrl, services) ? NATIVE_ELECTRON_UA : CHROME_UA;
+  return shouldUseStrictChromeUa(partition, serviceUrl, services) ? CHROME_UA : TABBY_BROWSER_UA;
+}
+
+function getUserAgentForPopup(partition: string, targetUrl?: string, ownerUrl?: string, startedBlank = false): string {
+  if (startedBlank) return TABBY_BROWSER_UA;
+  if (targetUrl && (isGoogleAuthUrl(targetUrl) || isTrustedOAuthHost(targetUrl))) {
+    return TABBY_BROWSER_UA;
+  }
+  return getUserAgentForPartition(partition, targetUrl || ownerUrl);
 }
 
 function createStarterState(): TabbyWorkspaceState {
@@ -1254,15 +1283,61 @@ function installDockerLoopbackBlocker(ses: Electron.Session): void {
   });
 }
 
+const geminiHygieneCheckedPartitions = new Set<string>();
+
+function runOneTimeGeminiHygieneIfNeeded(ses: Electron.Session, partition: string, serviceUrl?: string): void {
+  if (geminiHygieneCheckedPartitions.has(partition)) return;
+  const isGoogle = shouldUseNativeGoogleUa(partition, serviceUrl, workspaceState.services);
+  if (!isGoogle) return;
+  geminiHygieneCheckedPartitions.add(partition);
+
+  const safePartKey = partition.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const markerPath = path.join(CONFIG_DIR, `.gemini-hygiene-v1-${safePartKey}`);
+  if (fs.existsSync(markerPath)) return;
+
+  // One-time safe cleanup after upgrading from <= v1.4.1:
+  // Clears ONLY host-scoped gemini.google.com cookies (which <= v1.4.0's cookie promoter could have
+  // rewritten to 30-day persistent cookies) and gemini.google.com SW/CacheStorage, while leaving
+  // .google.com / accounts.google.com login cookies 100% untouched so Gmail/Drive/Calendar stay signed in.
+  void (async () => {
+    try {
+      const cookies = await ses.cookies.get({});
+      let removedAny = false;
+      for (const c of cookies) {
+        const cleanDom = (c.domain || '').replace(/^\./, '').toLowerCase();
+        if (cleanDom === 'gemini.google.com') {
+          const proto = c.secure ? 'https' : 'http';
+          const cookiePath = c.path || '/';
+          const cookieUrl = `${proto}://${cleanDom}${cookiePath.startsWith('/') ? cookiePath : `/${cookiePath}`}`;
+          await ses.cookies.remove(cookieUrl, c.name).catch(() => {});
+          removedAny = true;
+        }
+      }
+      await ses.clearStorageData({
+        origin: 'https://gemini.google.com',
+        storages: ['serviceworkers', 'cachestorage'],
+      }).catch(() => {});
+      if (removedAny) {
+        await ses.cookies.flushStore().catch(() => {});
+      }
+      fs.writeFileSync(markerPath, new Date().toISOString(), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // non-fatal; retry on next startup if disk write failed
+    }
+  })();
+}
+
 function configurePartitionSession(partition: string, serviceUrl?: string): Electron.Session {
   const ses = session.fromPartition(partition);
-  // Keep Electron's native untouched UA on Google sessions/accounts; use clean Chrome UA on other sessions.
-  ses.setUserAgent(getUserAgentForPartition(partition, serviceUrl));
+  ses.setUserAgent(getUserAgentForPartition(partition, serviceUrl), getAcceptLanguages());
   if (configuredPartitions.has(partition)) return ses;
   configuredPartitions.add(partition);
 
   const isExternalPartition = partition === EXTERNAL_LINKS_PARTITION;
   installDockerLoopbackBlocker(ses);
+  if (!isExternalPartition) {
+    runOneTimeGeminiHygieneIfNeeded(ses, partition, serviceUrl);
+  }
 
   // "Keep Session Cookies Across Restarts" (Electron 45 compatible):
   // Promotes newly inserted session-only cookies to 30-day persistent cookies via a race-free 200ms debounce
@@ -1344,11 +1419,17 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
         });
       }
       const attachedSwIds = new Set<number>();
+      const boundSwIpcs = new WeakSet<object>();
       const bindWorker = (versionId: number) => {
         if (attachedSwIds.has(versionId)) return;
         const worker = ses.serviceWorkers?.getWorkerFromVersionID?.(versionId);
         if (!worker || worker.isDestroyed()) return;
         attachedSwIds.add(versionId);
+        // Electron reuses the same worker.ipc EventEmitter across SW stop/restart cycles;
+        // guard with a WeakSet so tabby:sw-notification / tabby:sw-badge-update listeners never stack.
+        const ipcTarget = worker.ipc as unknown as object | undefined;
+        if (!ipcTarget || boundSwIpcs.has(ipcTarget)) return;
+        boundSwIpcs.add(ipcTarget);
 
         let trustedSwOrigin = '';
         try {
@@ -1426,7 +1507,7 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
 
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
     const isMainFrame = details?.isMainFrame !== false;
-    const requestingUrl = details?.requestingUrl || wc.getURL() || '';
+    const requestingUrl = details?.requestingUrl || wc?.getURL() || '';
     const origin = (() => {
       try {
         return requestingUrl ? new URL(requestingUrl).origin : '';
@@ -1441,9 +1522,11 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
         return '';
       }
     })();
-    const svc = isExternalPartition ? undefined : resolveServiceForWc(wc);
+    const svc = isExternalPartition
+      ? undefined
+      : (resolveServiceForWc(wc) ?? (origin ? resolveServiceForPartitionOrigin(partition, origin) : undefined));
     const isSameApp = Boolean(svc && origin && isSameAppOrOrigin(origin, svc.url, partition));
-    const isOAuthHost = Boolean(requestingUrl && isTrustedOAuthHost(requestingUrl));
+    const isOAuthHost = Boolean(requestingUrl && (isTrustedOAuthHost(requestingUrl) || isGoogleAuthUrl(requestingUrl)));
 
     // Always grant 'notifications' to registered web apps so DND never poisons Gmail/Outlook's own notification setting;
     // Tabby enforces DND + per-account mute inside handleIncomingServiceNotification().
@@ -1471,16 +1554,15 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
       callback(isMainFrame && isSafeExternalProtocol(extUrl) && checkExternalOpenRateLimit());
       return;
     }
-    // Passkeys / Windows Hello / Bitwarden WebAuthn: allow on main-frame same-app OR trusted OAuth IdP (never external-links)
+    // Passkeys / Windows Hello / Bitwarden WebAuthn: allow on same-app OR trusted OAuth IdP (including embedded OAuth iframes, never external-links)
     const permName = String(permission);
     if (permName === 'publickey-credentials-get' || permName === 'publickey-credentials-create') {
-      callback(!isExternalPartition && isMainFrame && (isSameApp || isOAuthHost));
+      callback(!isExternalPartition && (isMainFrame ? isSameApp || isOAuthHost : Boolean(svc) && (isSameApp || isOAuthHost)));
       return;
     }
-    // Storage access (M365 silent token refresh) & background sync
+    // Storage access (Google One Tap / OAuth iframes / M365 silent token refresh) & background sync
     if (permission === 'storage-access' || permission === 'top-level-storage-access') {
-      const allowM365Refresh = Boolean(svc && isMicrosoft365Url(svc.url) && isOAuthHost);
-      callback(!isExternalPartition && Boolean(svc) && (isSameApp || allowM365Refresh));
+      callback(!isExternalPartition && Boolean(svc) && (isSameApp || isOAuthHost));
       return;
     }
     if (
@@ -1497,13 +1579,15 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
     callback(basicAllowed.has(permission) && (isMainFrame || isSameApp));
   });
 
-  // Feature detection for Passkeys / Windows Hello, Persistent Storage, Storage Access (M365 silent refresh), & Media
+  // Feature detection for Passkeys / Windows Hello, Persistent Storage, Storage Access (OAuth/M365/Google silent refresh), & Media
   ses.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
     const isMainFrame = details?.isMainFrame !== false;
-    const svc = isExternalPartition ? undefined : resolveServiceForWc(wc);
     const origin = requestingOrigin || '';
+    const svc = isExternalPartition
+      ? undefined
+      : (resolveServiceForWc(wc) ?? (origin ? resolveServiceForPartitionOrigin(partition, origin) : undefined));
     const isSameApp = Boolean(svc && origin && isSameAppOrOrigin(origin, svc.url, partition));
-    const isOAuthHost = Boolean(origin && isTrustedOAuthHost(origin));
+    const isOAuthHost = Boolean(origin && (isTrustedOAuthHost(origin) || isGoogleAuthUrl(origin)));
 
     if (permission === 'notifications') {
       return !isExternalPartition && Boolean(svc) && (isMainFrame || isSameApp);
@@ -1515,11 +1599,10 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
     }
     const permName = String(permission);
     if (permName === 'publickey-credentials-get' || permName === 'publickey-credentials-create') {
-      return !isExternalPartition && isMainFrame && (isSameApp || isOAuthHost);
+      return !isExternalPartition && (isMainFrame ? isSameApp || isOAuthHost : Boolean(svc) && (isSameApp || isOAuthHost));
     }
     if (permission === 'storage-access' || permission === 'top-level-storage-access') {
-      const allowM365Refresh = Boolean(svc && isMicrosoft365Url(svc.url) && isOAuthHost);
-      return !isExternalPartition && Boolean(svc) && (isSameApp || allowM365Refresh);
+      return !isExternalPartition && Boolean(svc) && (isSameApp || isOAuthHost);
     }
     if (
       permission === 'display-capture' ||
@@ -2166,18 +2249,27 @@ function attachChildWindowGuards(
   ownerUrl: string,
   accountLabel?: string,
   ownerServiceId?: string,
-  startedBlank = false
+  startedBlank = false,
+  initialTargetUrl?: string
 ): void {
   const cwc = childWin.webContents;
   trackPopupWindow(childWin, partition, ownerServiceId);
-  cwc.setUserAgent(getUserAgentForPartition(partition, ownerUrl));
+  cwc.setUserAgent(getUserAgentForPopup(partition, initialTargetUrl, ownerUrl, startedBlank));
   attachRemoteFilePicker(cwc, {
     id: ownerServiceId || 'popup-child',
     name: accountLabel || 'Popup',
-    url: ownerUrl,
+    url: initialTargetUrl || ownerUrl,
     isPopup: true,
     popupWindow: childWin,
   });
+
+  // Track whether this popup is still waiting for its initial navigation out of about:blank,
+  // and whether it has legitimately entered a trusted OAuth/IdP chain (so corporate SAML/ADFS
+  // and multi-hop OAuth callbacks work without killing the popup!).
+  let awaitingInitialBlankNav = startedBlank;
+  let enteredTrustedIdp = Boolean(
+    initialTargetUrl && (isTrustedOAuthHost(initialTargetUrl) || isGoogleAuthUrl(initialTargetUrl))
+  );
 
   const guardNavigation = (event: Electron.Event, targetUrl: string) => {
     if (targetUrl === 'about:blank') return;
@@ -2185,14 +2277,25 @@ function attachChildWindowGuards(
       event.preventDefault();
       return;
     }
-    if (partition !== EXTERNAL_LINKS_PARTITION && !isUrlAllowedInPartition(targetUrl, ownerUrl, partition)) {
-      // Allow corporate SAML/ADFS SSO hops ONLY when already inside a trusted IdP redirect chain (never from about:blank!)
+    if (partition !== EXTERNAL_LINKS_PARTITION) {
+      if (isUrlAllowedInPartition(targetUrl, ownerUrl, partition)) {
+        awaitingInitialBlankNav = false;
+        if (isTrustedOAuthHost(targetUrl) || isGoogleAuthUrl(targetUrl)) {
+          enteredTrustedIdp = true;
+        }
+        return;
+      }
+      // Allow corporate SAML/ADFS SSO hops ONLY once inside a trusted IdP chain (never directly from about:blank!)
       const currentUrl = cwc.getURL() || '';
-      const fromTrustedIdp = Boolean(currentUrl && currentUrl !== 'about:blank' && isTrustedOAuthHost(currentUrl));
-      if (!fromTrustedIdp || startedBlank) {
+      const fromTrustedIdp = Boolean(
+        currentUrl &&
+          currentUrl !== 'about:blank' &&
+          (isTrustedOAuthHost(currentUrl) || isGoogleAuthUrl(currentUrl))
+      );
+      if (awaitingInitialBlankNav || (!fromTrustedIdp && !enteredTrustedIdp) || isOutboundRedirectorUrl(currentUrl)) {
         event.preventDefault();
         openExternalLink(targetUrl, partition, accountLabel);
-        if (startedBlank && !childWin.isDestroyed()) {
+        if (awaitingInitialBlankNav && !childWin.isDestroyed()) {
           childWin.close();
         }
       }
@@ -2284,7 +2387,7 @@ function openPopupWindow(
   });
   trackPopupWindow(popup, partition, ownerServiceId);
   const pwc = popup.webContents;
-  pwc.setUserAgent(getUserAgentForPartition(partition, url));
+  pwc.setUserAgent(getUserAgentForPopup(partition, url));
   attachRemoteFilePicker(pwc, {
     id: ownerServiceId || 'popup',
     name: accountLabel || 'Popup',
@@ -2302,15 +2405,22 @@ function openPopupWindow(
     });
   }
 
+  let enteredTrustedIdp = Boolean(isTrustedOAuthHost(url) || isGoogleAuthUrl(url));
   const guardPopupNav = (event: Electron.Event, targetUrl: string) => {
     if (!isAllowedWebUrl(targetUrl) || (IS_DOCKER && isLoopbackUrl(targetUrl))) {
       event.preventDefault();
       return;
     }
-    if (partition !== EXTERNAL_LINKS_PARTITION && !isUrlAllowedInPartition(targetUrl, url, partition)) {
+    if (partition !== EXTERNAL_LINKS_PARTITION) {
+      if (isUrlAllowedInPartition(targetUrl, url, partition)) {
+        if (isTrustedOAuthHost(targetUrl) || isGoogleAuthUrl(targetUrl)) {
+          enteredTrustedIdp = true;
+        }
+        return;
+      }
       const currentUrl = pwc.getURL() || '';
-      const fromTrustedIdp = Boolean(currentUrl && isTrustedOAuthHost(currentUrl));
-      if (!fromTrustedIdp || isOutboundRedirectorUrl(currentUrl)) {
+      const fromTrustedIdp = Boolean(currentUrl && (isTrustedOAuthHost(currentUrl) || isGoogleAuthUrl(currentUrl)));
+      if ((!fromTrustedIdp && !enteredTrustedIdp) || isOutboundRedirectorUrl(currentUrl)) {
         event.preventDefault();
         openExternalLink(targetUrl, partition, accountLabel);
       }
@@ -2320,7 +2430,8 @@ function openPopupWindow(
   pwc.on('will-redirect', guardPopupNav);
 
   let lastChildWasBlank = false;
-  pwc.setWindowOpenHandler(({ url: childUrl, disposition }) => {
+  let lastChildUrl: string | undefined;
+  pwc.setWindowOpenHandler(({ url: childUrl, disposition, features }) => {
     const isBlankPopup = childUrl === 'about:blank' || childUrl === '';
     if (!isBlankPopup && isSafeExternalProtocol(childUrl)) {
       openExternalLink(childUrl, partition, accountLabel);
@@ -2329,12 +2440,18 @@ function openPopupWindow(
     if (!isBlankPopup && (!isAllowedWebUrl(childUrl) || (IS_DOCKER && isLoopbackUrl(childUrl)))) {
       return { action: 'deny' };
     }
+    const isExplicitPopup =
+      isBlankPopup ||
+      disposition === 'new-window' ||
+      /width=|height=|popup/i.test(features || '');
+    const isSameApp = !isBlankPopup && isSameAppOrOrigin(childUrl, url, partition);
     const canSpawnOAuthChild =
       partition !== EXTERNAL_LINKS_PARTITION &&
       countOpenPopups() < MAX_OPEN_POPUPS &&
-      (isBlankPopup || isTrustedOAuthHost(childUrl));
+      (isBlankPopup || isTrustedOAuthHost(childUrl) || isGoogleAuthUrl(childUrl) || (isExplicitPopup && isSameApp));
     if (canSpawnOAuthChild) {
       lastChildWasBlank = isBlankPopup;
+      lastChildUrl = isBlankPopup ? undefined : childUrl;
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -2355,7 +2472,7 @@ function openPopupWindow(
         },
       };
     }
-    if (!isBlankPopup && isSameAppOrOrigin(childUrl, url, partition)) {
+    if (isSameApp) {
       if (disposition === 'foreground-tab' || disposition === 'background-tab') {
         openPopupWindow(childUrl, partition, accountLabel, ownerServiceId);
       } else {
@@ -2370,8 +2487,10 @@ function openPopupWindow(
   });
   pwc.on('did-create-window', (childWin) => {
     const startedBlank = lastChildWasBlank;
+    const childTargetUrl = lastChildUrl;
     lastChildWasBlank = false;
-    attachChildWindowGuards(childWin, partition, url, accountLabel, ownerServiceId, startedBlank);
+    lastChildUrl = undefined;
+    attachChildWindowGuards(childWin, partition, url, accountLabel, ownerServiceId, startedBlank, childTargetUrl);
   });
   pwc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
@@ -3030,6 +3149,7 @@ function ensureServiceView(
   // - External links from WhatsApp, Telegram, Discord, Gmail, Outlook NEVER hijack your tab — they open in
   //   your Default Browser (or a standalone ephemeral Tabby Popup window if configured / in Docker).
   let lastServiceChildWasBlank = false;
+  let lastServiceChildUrl: string | undefined;
   wc.setWindowOpenHandler(({ url, disposition, features }) => {
     const svc = getLiveService();
     const isBlankPopup = url === 'about:blank' || url === '';
@@ -3046,8 +3166,9 @@ function ensureServiceView(
       disposition === 'new-window' ||
       /width=|height=|popup/i.test(features || '');
 
-    const isSameGoogleFlow =
+    const isSameGoogleTabFlow =
       !isBlankPopup &&
+      !isExplicitPopup &&
       shouldUseNativeGoogleUa(svc.sessionPartition, svc.url, workspaceState.services) &&
       (isGoogleAuthUrl(url) || isGoogleSuiteUrl(url));
 
@@ -3060,13 +3181,14 @@ function ensureServiceView(
     const isSameApp = !isBlankPopup && isSameAppOrOrigin(url, svc.url, svc.sessionPartition);
 
     const canSpawnOAuthOrSameAppPopup =
-      !isSameGoogleFlow &&
+      !isSameGoogleTabFlow &&
       !isSameM365TabFlow &&
       countOpenPopups() < MAX_OPEN_POPUPS &&
-      (isBlankPopup || isTrustedOAuthHost(url) || (isExplicitPopup && isSameApp));
+      (isBlankPopup || isTrustedOAuthHost(url) || isGoogleAuthUrl(url) || (isExplicitPopup && isSameApp));
 
     if (canSpawnOAuthOrSameAppPopup) {
       lastServiceChildWasBlank = isBlankPopup;
+      lastServiceChildUrl = isBlankPopup ? undefined : url;
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -3074,7 +3196,6 @@ function ensureServiceView(
           height: 700,
           center: true,
           parent: mainWindow ?? undefined,
-          alwaysOnTop: true,
           autoHideMenuBar: true,
           backgroundColor: '#0c0f14',
           icon: getWindowIconPath(),
@@ -3116,8 +3237,10 @@ function ensureServiceView(
   wc.on('did-create-window', (childWin) => {
     const svc = getLiveService();
     const startedBlank = lastServiceChildWasBlank;
+    const childTargetUrl = lastServiceChildUrl;
     lastServiceChildWasBlank = false;
-    attachChildWindowGuards(childWin, svc.sessionPartition, svc.url, svc.name, svc.id, startedBlank);
+    lastServiceChildUrl = undefined;
+    attachChildWindowGuards(childWin, svc.sessionPartition, svc.url, svc.name, svc.id, startedBlank, childTargetUrl);
   });
 
   // True fullscreen video support (WhatsApp, Telegram, YouTube, Discord, X, Netflix, Twitch)
@@ -3604,6 +3727,7 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
   cwc.on('will-redirect', guardCompanionNav);
 
   let lastCompChildWasBlank = false;
+  let lastCompChildUrl: string | undefined;
   cwc.setWindowOpenHandler(({ url: childUrl, disposition, features }) => {
     const live = getLiveSvc();
     const isBlankPopup = childUrl === 'about:blank' || childUrl === '';
@@ -3621,9 +3745,10 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
     const isSameApp = !isBlankPopup && isSameAppOrOrigin(childUrl, entry.url || live.url, live.sessionPartition);
     const canSpawnChild =
       countOpenPopups() < MAX_OPEN_POPUPS &&
-      (isBlankPopup || isTrustedOAuthHost(childUrl) || (isExplicitPopup && isSameApp));
+      (isBlankPopup || isTrustedOAuthHost(childUrl) || isGoogleAuthUrl(childUrl) || (isExplicitPopup && isSameApp));
     if (canSpawnChild) {
       lastCompChildWasBlank = isBlankPopup;
+      lastCompChildUrl = isBlankPopup ? undefined : childUrl;
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -3631,7 +3756,6 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
           height: 700,
           center: true,
           parent: mainWindow ?? undefined,
-          alwaysOnTop: true,
           autoHideMenuBar: true,
           backgroundColor: '#0c0f14',
           icon: getWindowIconPath(),
@@ -3661,14 +3785,17 @@ function openCompanionView(serviceId: string, targetUrl: string, explicitKind?: 
   cwc.on('did-create-window', (childWin) => {
     const live = getLiveSvc();
     const startedBlank = lastCompChildWasBlank;
+    const childTargetUrl = lastCompChildUrl;
     lastCompChildWasBlank = false;
+    lastCompChildUrl = undefined;
     attachChildWindowGuards(
       childWin,
       live.sessionPartition,
       entry.url || live.url,
       live.name,
       live.id,
-      startedBlank
+      startedBlank,
+      childTargetUrl
     );
   });
 

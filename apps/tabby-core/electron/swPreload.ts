@@ -44,11 +44,15 @@ import { ipcRenderer } from 'electron';
   const lockedOrigin = SafeString(g.location?.origin || '').slice(0, 256);
   const lockedHref = SafeString(g.location?.href || '');
 
+  const googleRegionalAuthRe = /^accounts\.google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/;
   if (
     lockedHost === 'accounts.google.com' ||
     lockedHost.endsWith('.accounts.google.com') ||
+    safeTest(googleRegionalAuthRe, lockedHost) ||
     lockedHost === 'accounts.youtube.com' ||
     lockedHost === 'oauth2.googleapis.com' ||
+    lockedHost === 'gds.google.com' ||
+    lockedHost === 'consent.google.com' ||
     lockedHost === 'gemini.google.com' ||
     lockedHost.endsWith('.gemini.google.com') ||
     lockedHost === 'aistudio.google.com' ||
@@ -67,6 +71,7 @@ import { ipcRenderer } from 'electron';
     lockedHost === 'auth.openai.com' ||
     lockedHost === 'claude.ai' ||
     lockedHost.endsWith('.claude.ai') ||
+    lockedHost === 'auth.anthropic.com' ||
     lockedHost === 'perplexity.ai' ||
     lockedHost === 'www.perplexity.ai' ||
     lockedHost === 'grok.com' ||

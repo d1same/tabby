@@ -1223,5 +1223,88 @@ describe('Tabby Core — Cloudflare Security Audit Hardening Guards', () => {
       );
     }
   });
+
+  it('enforces clean Tabby UA routing, regional Google auth, expanded OAuth IdPs, SW WeakSet dedupe, popup window.opener & null-wc permission fixes', () => {
+    const waService = makeService({
+      id: 'svc-wa',
+      presetId: 'whatsapp',
+      name: 'WhatsApp',
+      url: 'https://web.whatsapp.com',
+      sessionPartition: 'persist:service-whatsapp',
+    });
+    const chatgptService = makeService({
+      id: 'svc-chatgpt',
+      presetId: 'chatgpt',
+      name: 'ChatGPT',
+      url: 'https://chatgpt.com/',
+      sessionPartition: 'persist:service-chatgpt',
+    });
+    const geminiService = makeService({
+      id: 'svc-gemini',
+      presetId: 'gemini',
+      name: 'Gemini',
+      url: 'https://gemini.google.com/app',
+      sessionPartition: 'persist:group-google',
+    });
+
+    // Only WhatsApp uses strict bare Chrome UA; Google, Gemini, ChatGPT, Claude, and OAuth popups use Tabby browser UA (no Electron/)
+    assert.equal(securityPolicy.shouldUseStrictChromeUa('persist:service-whatsapp', 'https://web.whatsapp.com', [waService]), true);
+    assert.equal(securityPolicy.shouldUseStrictChromeUa('persist:service-whatsapp-2', undefined, []), true);
+    assert.equal(securityPolicy.shouldUseStrictChromeUa('persist:service-whatsapp', 'https://accounts.google.com/v3/signin', [waService]), false);
+    assert.equal(securityPolicy.shouldUseStrictChromeUa('persist:group-google', 'https://gemini.google.com/app', [geminiService]), false);
+    assert.equal(securityPolicy.shouldUseStrictChromeUa('persist:service-chatgpt', 'https://chatgpt.com/', [chatgptService]), false);
+
+    // Regional Google ccTLD auth hosts (SetSID cookie sync) allowed; lookalikes rejected
+    for (const regional of [
+      'https://accounts.google.de/accounts/SetSID',
+      'https://accounts.google.co.uk/accounts/SetSID',
+      'https://accounts.google.com.tr/accounts/SetSID',
+      'https://accounts.google.ca/accounts/SetSID',
+      'https://accounts.google.co.jp/accounts/SetSID',
+      'https://gds.google.com/web/chip',
+      'https://consent.google.com/m',
+    ]) {
+      assert.equal(securityPolicy.isGoogleAuthUrl(regional), true, `Expected Google auth URL: ${regional}`);
+      assert.equal(securityPolicy.isTrustedOAuthHost(regional), true, `Expected trusted OAuth URL: ${regional}`);
+      assert.equal(securityPolicy.isUntouchedMainWorldHost(regional), true, `Expected untouched main world: ${regional}`);
+    }
+    for (const spoofed of [
+      'https://accounts.google.evil.com/v3/signin',
+      'https://accounts.google.com.attacker.test/SetSID',
+      'http://accounts.google.de/accounts/SetSID',
+    ]) {
+      assert.equal(securityPolicy.isTrustedOAuthHost(spoofed), false, `Must reject spoofed/HTTP Google host: ${spoofed}`);
+    }
+    assert.equal(securityPolicy.isSelfPersistingCookieDomain('.google.co.uk'), true);
+    assert.equal(securityPolicy.isSelfPersistingCookieDomain('accounts.google.de'), true);
+
+    // Modern OAuth IdPs allowed while arbitrary multi-tenant Firebase pages remain blocked
+    for (const idp of [
+      'https://auth.anthropic.com/authorize',
+      'https://id.apple.com/auth/authorize',
+      'https://login.x.com/i/oauth2/authorize',
+      'https://team.cloudflareaccess.com/cdn-cgi/access/login',
+      'https://clerk.my-app.clerk.accounts.dev/v1/oauth',
+      'https://myapp.firebaseapp.com/__/auth/handler',
+      'https://myapp.web.app/__/auth/handler',
+    ]) {
+      assert.equal(securityPolicy.isTrustedOAuthHost(idp), true, `Expected trusted IdP: ${idp}`);
+    }
+    assert.equal(securityPolicy.isTrustedOAuthHost('https://evil.firebaseapp.com/phish'), false);
+    assert.equal(securityPolicy.isTrustedOAuthHost('https://evil.web.app/login'), false);
+
+    // Systemic invariants in main.ts and servicePreload.ts
+    const mainSrc = readRepoFile('apps/tabby-core/electron/main.ts');
+    const servicePreloadSrc = readRepoFile('apps/tabby-core/electron/servicePreload.ts');
+    assert.ok(mainSrc.includes("app.setName('Tabby')"), 'main.ts must set canonical app name Tabby');
+    assert.ok(mainSrc.includes('const TABBY_BROWSER_UA = buildTabbyBrowserUserAgent()'), 'main.ts must define TABBY_BROWSER_UA');
+    assert.ok(mainSrc.includes('const boundSwIpcs = new WeakSet<object>()'), 'main.ts must deduplicate SW worker.ipc listeners with WeakSet');
+    assert.ok(mainSrc.includes('let awaitingInitialBlankNav = startedBlank'), 'attachChildWindowGuards must clear blank-popup state after first allowed navigation');
+    assert.ok(mainSrc.includes('const isSameGoogleTabFlow =\n      !isBlankPopup &&\n      !isExplicitPopup &&'), 'Explicit Google popups must preserve window.opener');
+    assert.ok(mainSrc.includes('resolveServiceForWc(wc) ?? (origin ? resolveServiceForPartitionOrigin(partition, origin) : undefined)'), 'Permission handlers must fall back when wc is null');
+    assert.ok(mainSrc.includes('runOneTimeGeminiHygieneIfNeeded'), 'main.ts must run one-time safe Gemini host hygiene');
+    assert.ok(servicePreloadSrc.includes('!/Electron\\//i.test(navigator.userAgent) &&\n    !isUntouchedMainWorldHost()'), 'servicePreload.ts must skip window.chrome shim on untouched hosts');
+  });
 });
+
 

@@ -83,6 +83,8 @@ export const UNTOUCHED_MAIN_WORLD_EXACT_HOSTS: readonly string[] = [
   'accounts.google.com',
   'accounts.youtube.com',
   'oauth2.googleapis.com',
+  'gds.google.com',
+  'consent.google.com',
   'gemini.google.com',
   'aistudio.google.com',
   'notebooklm.google.com',
@@ -95,6 +97,7 @@ export const UNTOUCHED_MAIN_WORLD_EXACT_HOSTS: readonly string[] = [
   'chat.openai.com',
   'auth.openai.com',
   'claude.ai',
+  'auth.anthropic.com',
   'perplexity.ai',
   'www.perplexity.ai',
   'grok.com',
@@ -236,13 +239,20 @@ const TRUSTED_OAUTH_EXACT_HOSTS = new Set([
   'accounts.google.com',
   'accounts.youtube.com',
   'oauth2.googleapis.com',
+  'gds.google.com',
+  'myaccount.google.com',
+  'consent.google.com',
+  'ogs.google.com',
   'login.microsoftonline.com',
+  'login.microsoftonline.us',
+  'login.microsoftonline.de',
   'login.live.com',
   'login.microsoft.com',
   'login.windows.net',
   'sts.windows.net',
   'appleid.apple.com',
   'idmsa.apple.com',
+  'id.apple.com',
   'github.com',
   'login.yahoo.com',
   'id.atlassian.com',
@@ -251,7 +261,12 @@ const TRUSTED_OAUTH_EXACT_HOSTS = new Set([
   'discord.com',
   'slack.com',
   'auth.openai.com',
+  'auth.anthropic.com',
   'login.salesforce.com',
+  'login.x.com',
+  'api.x.com',
+  'api.twitter.com',
+  'accounts.spotify.com',
 ]);
 
 const TRUSTED_OAUTH_SUFFIXES: readonly string[] = [
@@ -263,7 +278,23 @@ const TRUSTED_OAUTH_SUFFIXES: readonly string[] = [
   '.duosecurity.com',
   '.pingidentity.com',
   '.b2clogin.com',
+  '.cloudflareaccess.com',
+  '.clerk.accounts.dev',
+  '.clerk.com',
+  '.workos.com',
+  '.jumpcloud.com',
+  '.awsapps.com',
+  '.amazoncognito.com',
+  '.kinde.com',
+  '.stytch.com',
 ];
+
+const GOOGLE_REGIONAL_AUTH_HOST_RE = /^accounts\.google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/;
+const GOOGLE_REGIONAL_COOKIE_DOMAIN_RE = /^(?:[a-z0-9-]+\.)*google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/;
+
+export function isGoogleRegionalAuthHost(hostname: string): boolean {
+  return GOOGLE_REGIONAL_AUTH_HOST_RE.test(hostname.trim().toLowerCase());
+}
 
 const MAIL_OR_CHAT_HOSTS = new Set([
   'mail.google.com',
@@ -549,16 +580,24 @@ export function isTrustedOAuthHost(rawUrl: string): boolean {
     if (parsed.protocol !== 'https:') return false;
     const host = parsed.hostname.toLowerCase();
     if (TRUSTED_OAUTH_EXACT_HOSTS.has(host)) return true;
-    return TRUSTED_OAUTH_SUFFIXES.some((suffix) => host.endsWith(suffix));
+    if (isGoogleRegionalAuthHost(host)) return true;
+    if (TRUSTED_OAUTH_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
+    // Firebase Auth OAuth handler path only (never trust arbitrary *.firebaseapp.com / *.web.app apps)
+    if (
+      (host.endsWith('.firebaseapp.com') || host.endsWith('.web.app')) &&
+      parsed.pathname.startsWith('/__/auth/')
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
 /**
- * Determines whether a partition/service should keep Electron's untouched native UA
- * (required for Google Sign-In & 2FA without triggering /v3/signin/rejected), covering
- * both shared Google groups AND any isolated Gmail / Google Workspace / Google Admin account.
+ * Determines whether a partition/service is a Google session/app (shared Google groups or isolated
+ * Gmail / Google Workspace / Google Admin / Gemini / YouTube account).
  */
 export function shouldUseNativeGoogleUa(
   partition: string,
@@ -577,6 +616,47 @@ export function shouldUseNativeGoogleUa(
   return false;
 }
 
+function isWhatsAppHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === 'web.whatsapp.com' || host === 'whatsapp.com' || host.endsWith('.whatsapp.com');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Determines whether a partition/URL strictly requires a bare stock Chrome User-Agent without a
+ * Tabby/<ver> browser token. Empirically, WhatsApp Web rejects any custom browser token while
+ * Google Sign-In (/v3/signin/rejected) rejects bare stock Chrome UA in Electron — so only
+ * WhatsApp uses bare CHROME_UA, and every other app + every Google/OAuth flow uses TABBY_BROWSER_UA
+ * (which omits Electron/<ver> while passing Google Sign-In, Gemini, ChatGPT, Claude, Notion, etc.).
+ */
+export function shouldUseStrictChromeUa(
+  partition: string,
+  serviceUrl?: string,
+  services?: readonly ServiceInstance[]
+): boolean {
+  if (serviceUrl && (isGoogleAuthUrl(serviceUrl) || isTrustedOAuthHost(serviceUrl))) {
+    return false;
+  }
+  if (serviceUrl && isWhatsAppHost(serviceUrl)) return true;
+  const lowerPart = (partition || '').toLowerCase();
+  if (
+    lowerPart === 'persist:service-whatsapp' ||
+    lowerPart.startsWith('persist:service-whatsapp-') ||
+    lowerPart.startsWith('persist:service-whatsapp_')
+  ) {
+    return true;
+  }
+  if (services) {
+    return services.some(
+      (s) => s.sessionPartition === partition && (s.presetId === 'whatsapp' || isWhatsAppHost(s.url))
+    );
+  }
+  return false;
+}
+
 export function isGoogleAuthUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -584,8 +664,11 @@ export function isGoogleAuthUrl(rawUrl: string): boolean {
     if (
       host === 'accounts.google.com' ||
       host.endsWith('.accounts.google.com') ||
+      isGoogleRegionalAuthHost(host) ||
       host === 'accounts.youtube.com' ||
-      host === 'oauth2.googleapis.com'
+      host === 'oauth2.googleapis.com' ||
+      host === 'gds.google.com' ||
+      host === 'consent.google.com'
     ) {
       return true;
     }
@@ -723,6 +806,7 @@ export function isAdminPortalDomain(domain: string | undefined): boolean {
 export function isSelfPersistingCookieDomain(domain: string | undefined): boolean {
   if (!domain) return false;
   const clean = domain.replace(/^\./, '').toLowerCase();
+  if (GOOGLE_REGIONAL_COOKIE_DOMAIN_RE.test(clean)) return true;
   return NO_PROMOTE_SELF_PERSISTING_DOMAINS.some((d) => clean === d || clean.endsWith(`.${d}`));
 }
 
@@ -738,6 +822,7 @@ export function isUntouchedMainWorldHost(rawHostOrUrl: string | undefined): bool
   }
   if (!host) return false;
   if (UNTOUCHED_MAIN_WORLD_EXACT_HOSTS.includes(host)) return true;
+  if (isGoogleRegionalAuthHost(host)) return true;
   return UNTOUCHED_MAIN_WORLD_SUFFIXES.some((suffix) => host.endsWith(suffix));
 }
 

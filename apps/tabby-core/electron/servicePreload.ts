@@ -1,32 +1,34 @@
 import { contextBridge, ipcRenderer, webFrame } from 'electron';
 
+const GOOGLE_REGIONAL_AUTH_HOST_RE = /^accounts\.google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/;
+
 function isGoogleAuthHost(): boolean {
   try {
     const host = (window.location?.hostname || '').toLowerCase();
     return (
       host === 'accounts.google.com' ||
+      host.endsWith('.accounts.google.com') ||
+      GOOGLE_REGIONAL_AUTH_HOST_RE.test(host) ||
       host === 'accounts.youtube.com' ||
       host === 'oauth2.googleapis.com' ||
-      host.endsWith('.accounts.google.com')
+      host === 'gds.google.com' ||
+      host === 'consent.google.com'
     );
   } catch {
     return false;
   }
 }
 
-// Keep main-world JS prototypes (Notification, Navigator.setAppBadge, ServiceWorkerRegistration)
-// 100% untouched on Google Sign-In, Google AI (Gemini / AI Studio / NotebookLM / Labs running
-// Google Web App Attestation / BotGuard), Google Admin, and AI assistant apps so anti-bot /
-// integrity checks never flag monkey-patched globals.
+// Keep main-world JS prototypes (Notification, Navigator.setAppBadge, ServiceWorkerRegistration,
+// and window.chrome) 100% untouched on Google Sign-In, Google AI (Gemini / AI Studio / NotebookLM /
+// Labs running Google Web App Attestation / BotGuard), Google Admin, and AI assistant apps so
+// anti-bot / integrity checks never flag monkey-patched globals.
 function isUntouchedMainWorldHost(): boolean {
   try {
+    if (isGoogleAuthHost()) return true;
     const host = (window.location?.hostname || '').toLowerCase();
     if (!host) return false;
     return (
-      host === 'accounts.google.com' ||
-      host.endsWith('.accounts.google.com') ||
-      host === 'accounts.youtube.com' ||
-      host === 'oauth2.googleapis.com' ||
       host === 'gemini.google.com' ||
       host.endsWith('.gemini.google.com') ||
       host === 'aistudio.google.com' ||
@@ -45,6 +47,7 @@ function isUntouchedMainWorldHost(): boolean {
       host === 'auth.openai.com' ||
       host === 'claude.ai' ||
       host.endsWith('.claude.ai') ||
+      host === 'auth.anthropic.com' ||
       host === 'perplexity.ai' ||
       host === 'www.perplexity.ai' ||
       host === 'grok.com' ||
@@ -56,12 +59,15 @@ function isUntouchedMainWorldHost(): boolean {
   }
 }
 
-// For non-Google sessions using a cleaned Chrome UA (for WhatsApp/Cloudflare compatibility),
-// provide the standard window.chrome.{csi,loadTimes,app} stubs that Google Sign-In expects
-// when a browser presents a stock Chrome User-Agent (matches camber@ddf6935, Nov 2026).
-// On Google sessions (untouched native Electron UA), leave globals 100% untouched.
+// For non-untouched web apps (e.g. WhatsApp/Cloudflare compatibility), provide the standard
+// window.chrome.{csi,loadTimes,app} stubs. Strictly skip untouched hosts (Google Sign-In,
+// Gemini/WAA, ChatGPT, Claude) so their main JS world stays 100% unmodified.
 try {
-  if (/^https?:$/.test(window.location?.protocol || '') && !/Electron\//i.test(navigator.userAgent)) {
+  if (
+    /^https?:$/.test(window.location?.protocol || '') &&
+    !/Electron\//i.test(navigator.userAgent) &&
+    !isUntouchedMainWorldHost()
+  ) {
     contextBridge.executeInMainWorld({
       func: () => {
         try {
