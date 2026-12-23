@@ -39,6 +39,7 @@ import type {
 import {
   MAX_ICON_BYTES,
   NO_BADGE_PRESETS,
+  SW_PRELOAD_EXCLUDE_MATCHES,
   buildPersistedCookieDetails,
   detectCompanionKind,
   detectSafeImageMime,
@@ -1339,11 +1340,7 @@ function configurePartitionSession(partition: string, serviceUrl?: string): Elec
           id: `tabby-sw-${partition}`,
           type: 'service-worker',
           filePath: path.join(__dirname, 'swPreload.js'),
-          excludeMatches: [
-            'https://accounts.google.com/*',
-            'https://accounts.youtube.com/*',
-            'https://oauth2.googleapis.com/*',
-          ],
+          excludeMatches: [...SW_PRELOAD_EXCLUDE_MATCHES],
         });
       }
       const attachedSwIds = new Set<number>();

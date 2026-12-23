@@ -37,13 +37,109 @@ export const ADMIN_PORTAL_NO_PROMOTE_DOMAINS: readonly string[] = [
   'endpoint.microsoft.com',
 ];
 
-// Transient OAuth / OIDC handshake cookies that must NEVER be promoted to 30-day persistent cookies
-// (persisting them on Microsoft 365 / Entra ID bloats headers and causes HTTP 400 "Request Header or Cookie Too Large").
+// Domains whose real login/auth cookies already carry explicit long-term expirations and therefore
+// NEVER need Tabby's 30-day session-cookie promotion. Any cookie these domains mark as session-only
+// is intentionally ephemeral (per-session routing, WAA/BotGuard attestation, CSRF/handshake state);
+// promoting or rewriting it via cookies.set() freezes stale state across restarts and strips
+// Chromium-internal cookie metadata (sourceScheme, priority, sameParty, DBSC binding).
+export const NO_PROMOTE_SELF_PERSISTING_DOMAINS: readonly string[] = [
+  'google.com',
+  'youtube.com',
+  'googleapis.com',
+  'gstatic.com',
+  'withgoogle.com',
+  'labs.google',
+];
+
+// Transient OAuth / OIDC / CSRF / anti-bot handshake cookies that must NEVER be promoted to 30-day
+// persistent cookies (persisting them bloats headers, breaks Cloudflare/WAA checks, or causes
+// HTTP 400 "Request Header or Cookie Too Large" on Microsoft 365 / Entra ID).
 export const TRANSIENT_AUTH_COOKIE_PREFIXES: readonly string[] = [
   'openidconnect.nonce.',
   'openidconnect.codeverifier.',
   'esctx',
   'x-ms-cpim-trans',
+  '__cf_bm',
+  'cf_clearance',
+  '__cflb',
+  '__cfwaitingroom',
+  '__host-next-auth.csrf-token',
+  '__secure-next-auth.callback-url',
+  'next-auth.csrf-token',
+  'next-auth.pkce.',
+  'next-auth.state',
+  '__host-authjs.csrf-token',
+  'authjs.csrf-token',
+  'xsrf-token',
+  'csrftoken',
+  '_csrf',
+];
+
+// Hosts whose main JS world & ServiceWorker globals must stay 100% unmodified by Tabby's
+// Notification / Badging prototype hooks (Google Sign-In, Google AI / Gemini / WAA BotGuard,
+// Google Admin, and AI assistant apps that run strict environment/bot attestation and don't
+// use Tabby's chat/mail notification bridge).
+export const UNTOUCHED_MAIN_WORLD_EXACT_HOSTS: readonly string[] = [
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'oauth2.googleapis.com',
+  'gemini.google.com',
+  'aistudio.google.com',
+  'notebooklm.google.com',
+  'labs.google',
+  'jules.google.com',
+  'stitch.withgoogle.com',
+  'opal.google',
+  'admin.google.com',
+  'chatgpt.com',
+  'chat.openai.com',
+  'auth.openai.com',
+  'claude.ai',
+  'perplexity.ai',
+  'www.perplexity.ai',
+  'grok.com',
+  'deepseek.com',
+  'chat.deepseek.com',
+];
+
+export const UNTOUCHED_MAIN_WORLD_SUFFIXES: readonly string[] = [
+  '.accounts.google.com',
+  '.gemini.google.com',
+  '.aistudio.google.com',
+  '.notebooklm.google.com',
+  '.labs.google',
+  '.chatgpt.com',
+  '.claude.ai',
+];
+
+export const SW_PRELOAD_EXCLUDE_MATCHES: readonly string[] = [
+  'https://accounts.google.com/*',
+  'https://*.accounts.google.com/*',
+  'https://accounts.youtube.com/*',
+  'https://oauth2.googleapis.com/*',
+  'https://gemini.google.com/*',
+  'https://*.gemini.google.com/*',
+  'https://aistudio.google.com/*',
+  'https://*.aistudio.google.com/*',
+  'https://notebooklm.google.com/*',
+  'https://*.notebooklm.google.com/*',
+  'https://labs.google/*',
+  'https://*.labs.google/*',
+  'https://jules.google.com/*',
+  'https://stitch.withgoogle.com/*',
+  'https://opal.google/*',
+  'https://admin.google.com/*',
+  'https://chatgpt.com/*',
+  'https://*.chatgpt.com/*',
+  'https://chat.openai.com/*',
+  'https://auth.openai.com/*',
+  'https://claude.ai/*',
+  'https://*.claude.ai/*',
+  'https://perplexity.ai/*',
+  'https://www.perplexity.ai/*',
+  'https://grok.com/*',
+  'https://deepseek.com/*',
+  'https://chat.deepseek.com/*',
 ];
 
 const COOKIE_INSERT_CAUSES = new Set([
@@ -624,6 +720,27 @@ export function isAdminPortalDomain(domain: string | undefined): boolean {
   return ADMIN_PORTAL_NO_PROMOTE_DOMAINS.some((d) => clean === d || clean.endsWith(`.${d}`));
 }
 
+export function isSelfPersistingCookieDomain(domain: string | undefined): boolean {
+  if (!domain) return false;
+  const clean = domain.replace(/^\./, '').toLowerCase();
+  return NO_PROMOTE_SELF_PERSISTING_DOMAINS.some((d) => clean === d || clean.endsWith(`.${d}`));
+}
+
+export function isUntouchedMainWorldHost(rawHostOrUrl: string | undefined): boolean {
+  if (!rawHostOrUrl) return false;
+  let host = rawHostOrUrl.trim().toLowerCase();
+  if (host.includes('://')) {
+    try {
+      host = new URL(host).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+  if (!host) return false;
+  if (UNTOUCHED_MAIN_WORLD_EXACT_HOSTS.includes(host)) return true;
+  return UNTOUCHED_MAIN_WORLD_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
 export interface PersistedCookiePlan {
   dedupeKey: string;
   details: Electron.CookiesSetDetails;
@@ -646,6 +763,7 @@ export function buildPersistedCookieDetails(
   }
   if (isVaultPartitionOrDomain(partition, services, cookie.domain)) return null;
   if (isAdminPortalDomain(cookie.domain)) return null;
+  if (isSelfPersistingCookieDomain(cookie.domain)) return null;
 
   const lowerName = cookie.name.toLowerCase();
   if (TRANSIENT_AUTH_COOKIE_PREFIXES.some((prefix) => lowerName.startsWith(prefix))) {

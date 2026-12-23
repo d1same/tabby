@@ -1134,4 +1134,94 @@ describe('Tabby Core — Cloudflare Security Audit Hardening Guards', () => {
     assert.throws(() => securityPolicy.normalizeSyncServerUrl('http://example.com:8088', true), /HTTPS is required/i);
     assert.throws(() => securityPolicy.normalizeSyncServerUrl('http://1.1.1.1:8088', true), /HTTPS is required/i);
   });
+
+  it('skips 30-day cookie promotion on self-persisting Google domains & transient anti-bot/CSRF cookies and keeps Google AI / AI assistant main worlds & SWs untouched', () => {
+    const baseCookie = {
+      name: 'S',
+      value: 'ephemeral_tok',
+      path: '/',
+      secure: true,
+      httpOnly: true,
+      sameSite: 'no_restriction',
+      session: true,
+      hostOnly: false,
+    };
+
+    // Google/YouTube real login cookies already carry explicit expirations; session-only cookies must NEVER be rewritten/promoted
+    for (const domain of ['.google.com', 'gemini.google.com', 'accounts.google.com', 'mail.google.com', '.youtube.com', 'labs.google']) {
+      assert.equal(
+        securityPolicy.buildPersistedCookieDetails({ ...baseCookie, domain }, 'persist:group-google', []),
+        null,
+        `Must not promote ephemeral session cookie on self-persisting domain ${domain}`
+      );
+    }
+
+    // Transient Cloudflare / CSRF / NextAuth handshake cookies must NEVER be promoted on any domain
+    for (const name of ['__cf_bm', 'cf_clearance', '__Host-next-auth.csrf-token', 'next-auth.pkce.code_verifier', 'XSRF-TOKEN', '_csrf']) {
+      assert.equal(
+        securityPolicy.buildPersistedCookieDetails(
+          { ...baseCookie, name, domain: 'chatgpt.com', hostOnly: true },
+          'persist:service-chatgpt',
+          []
+        ),
+        null,
+        `Must not promote transient cookie ${name}`
+      );
+    }
+
+    // Untouched main-world & SW host policy covers Gemini, Google AI, Google Auth, Google Admin, and AI assistants
+    for (const host of [
+      'https://gemini.google.com/app',
+      'https://aistudio.google.com/prompts',
+      'https://notebooklm.google.com/',
+      'https://labs.google/fx',
+      'https://accounts.google.com/v3/signin',
+      'https://admin.google.com/',
+      'https://chatgpt.com/',
+      'https://claude.ai/new',
+      'https://www.perplexity.ai/',
+      'https://grok.com/',
+      'https://chat.deepseek.com/',
+    ]) {
+      assert.equal(
+        securityPolicy.isUntouchedMainWorldHost(host),
+        true,
+        `Expected ${host} to keep an untouched main JS world`
+      );
+    }
+
+    // Messaging & webmail hosts MUST keep Tabby's notification/badge bridge active
+    for (const host of [
+      'https://mail.google.com/mail/u/0/',
+      'https://messages.google.com/web',
+      'https://calendar.google.com/calendar/r',
+      'https://web.whatsapp.com/',
+      'https://outlook.office.com/mail/',
+      'https://discord.com/app',
+      'https://web.telegram.org/k/',
+      'https://app.slack.com/client',
+    ]) {
+      assert.equal(
+        securityPolicy.isUntouchedMainWorldHost(host),
+        false,
+        `Expected ${host} to keep Tabby notification/badge bridge enabled`
+      );
+    }
+
+    // Verify sandboxed preloads (servicePreload.ts, swPreload.ts) and main.ts SW excludeMatches stay in sync
+    const servicePreloadSrc = readRepoFile('apps/tabby-core/electron/servicePreload.ts');
+    const swPreloadSrc = readRepoFile('apps/tabby-core/electron/swPreload.ts');
+    const mainSrc = readRepoFile('apps/tabby-core/electron/main.ts');
+    assert.ok(servicePreloadSrc.includes('if (!isUntouchedMainWorldHost())'));
+    assert.ok(mainSrc.includes('excludeMatches: [...SW_PRELOAD_EXCLUDE_MATCHES]'));
+    for (const requiredHost of ['gemini.google.com', 'aistudio.google.com', 'notebooklm.google.com', 'chatgpt.com', 'claude.ai']) {
+      assert.ok(servicePreloadSrc.includes(`'${requiredHost}'`), `servicePreload.ts missing ${requiredHost}`);
+      assert.ok(swPreloadSrc.includes(`'${requiredHost}'`), `swPreload.ts missing ${requiredHost}`);
+      assert.ok(
+        securityPolicy.SW_PRELOAD_EXCLUDE_MATCHES.includes(`https://${requiredHost}/*`),
+        `SW_PRELOAD_EXCLUDE_MATCHES missing https://${requiredHost}/*`
+      );
+    }
+  });
 });
+

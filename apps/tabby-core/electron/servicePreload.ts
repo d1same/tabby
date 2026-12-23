@@ -14,6 +14,48 @@ function isGoogleAuthHost(): boolean {
   }
 }
 
+// Keep main-world JS prototypes (Notification, Navigator.setAppBadge, ServiceWorkerRegistration)
+// 100% untouched on Google Sign-In, Google AI (Gemini / AI Studio / NotebookLM / Labs running
+// Google Web App Attestation / BotGuard), Google Admin, and AI assistant apps so anti-bot /
+// integrity checks never flag monkey-patched globals.
+function isUntouchedMainWorldHost(): boolean {
+  try {
+    const host = (window.location?.hostname || '').toLowerCase();
+    if (!host) return false;
+    return (
+      host === 'accounts.google.com' ||
+      host.endsWith('.accounts.google.com') ||
+      host === 'accounts.youtube.com' ||
+      host === 'oauth2.googleapis.com' ||
+      host === 'gemini.google.com' ||
+      host.endsWith('.gemini.google.com') ||
+      host === 'aistudio.google.com' ||
+      host.endsWith('.aistudio.google.com') ||
+      host === 'notebooklm.google.com' ||
+      host.endsWith('.notebooklm.google.com') ||
+      host === 'labs.google' ||
+      host.endsWith('.labs.google') ||
+      host === 'jules.google.com' ||
+      host === 'stitch.withgoogle.com' ||
+      host === 'opal.google' ||
+      host === 'admin.google.com' ||
+      host === 'chatgpt.com' ||
+      host.endsWith('.chatgpt.com') ||
+      host === 'chat.openai.com' ||
+      host === 'auth.openai.com' ||
+      host === 'claude.ai' ||
+      host.endsWith('.claude.ai') ||
+      host === 'perplexity.ai' ||
+      host === 'www.perplexity.ai' ||
+      host === 'grok.com' ||
+      host === 'deepseek.com' ||
+      host === 'chat.deepseek.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
 // For non-Google sessions using a cleaned Chrome UA (for WhatsApp/Cloudflare compatibility),
 // provide the standard window.chrome.{csi,loadTimes,app} stubs that Google Sign-In expects
 // when a browser presents a stock Chrome User-Agent (matches camber@ddf6935, Nov 2026).
@@ -288,8 +330,9 @@ if (!isGoogleAuthHost()) {
 // (navigator.setAppBadge / clearAppBadge) across contextIsolation so Outlook Web (M365), Gmail,
 // Android SMS, WhatsApp, Telegram, Discord & Slack show live unread badges AND native Windows
 // notifications where clicking opens that exact chat/thread!
-// Strictly skip Google sign-in pages so accounts.google.com sees a 100% unmodified browser environment.
-if (!isGoogleAuthHost()) {
+// Strictly skip Google Sign-In, Google AI (Gemini / AI Studio / NotebookLM / Labs), Google Admin,
+// and AI assistant hosts so anti-bot / WAA BotGuard checks see a 100% unmodified browser environment.
+if (!isUntouchedMainWorldHost()) {
   try {
     const IS_DOCKER_RUNTIME = typeof process !== 'undefined' && process.env?.TABBY_DOCKER === '1';
     // Use separate directional nonces so preload-to-main click events never broadcast the main-to-preload nonce

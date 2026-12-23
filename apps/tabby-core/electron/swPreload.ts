@@ -48,7 +48,30 @@ import { ipcRenderer } from 'electron';
     lockedHost === 'accounts.google.com' ||
     lockedHost.endsWith('.accounts.google.com') ||
     lockedHost === 'accounts.youtube.com' ||
-    lockedHost === 'oauth2.googleapis.com'
+    lockedHost === 'oauth2.googleapis.com' ||
+    lockedHost === 'gemini.google.com' ||
+    lockedHost.endsWith('.gemini.google.com') ||
+    lockedHost === 'aistudio.google.com' ||
+    lockedHost.endsWith('.aistudio.google.com') ||
+    lockedHost === 'notebooklm.google.com' ||
+    lockedHost.endsWith('.notebooklm.google.com') ||
+    lockedHost === 'labs.google' ||
+    lockedHost.endsWith('.labs.google') ||
+    lockedHost === 'jules.google.com' ||
+    lockedHost === 'stitch.withgoogle.com' ||
+    lockedHost === 'opal.google' ||
+    lockedHost === 'admin.google.com' ||
+    lockedHost === 'chatgpt.com' ||
+    lockedHost.endsWith('.chatgpt.com') ||
+    lockedHost === 'chat.openai.com' ||
+    lockedHost === 'auth.openai.com' ||
+    lockedHost === 'claude.ai' ||
+    lockedHost.endsWith('.claude.ai') ||
+    lockedHost === 'perplexity.ai' ||
+    lockedHost === 'www.perplexity.ai' ||
+    lockedHost === 'grok.com' ||
+    lockedHost === 'deepseek.com' ||
+    lockedHost === 'chat.deepseek.com'
   ) {
     return;
   }
